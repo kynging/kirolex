@@ -560,7 +560,9 @@ describe('历史重建占着会话时选的切换：重建结束（正常 / Stop
     const head = sliceFrom('const primed = await primeHistoryNow(sessionId);', 1500);
     assert.ok(/if \(attempt === 0 && \(pendingSwitchRunner\.isApplying\(sessionId\) \|\| pendingSwitches\.has\(sessionId\)\)\) \{\s*const beforeSwitch = sessionClients\.get\(sessionId\);\s*await pendingSwitchRunner\.settle\(sessionId\);\s*if \(sessionClients\.get\(sessionId\) !== beforeSwitch\) \{[\s\S]{0,200}return sendPromptOnce\(sessionId, prompt, projectId, display, _model, attempt\);/.test(head));
     /* 重走之前没有落盘：用户消息的 appendMessage 在这段之后 */
-    const fn = sliceFrom('async function sendPromptOnce(', 20000);
+    /* 窗口 24000：忙闸之前多了「远程会话图片先传到远端」那一步（stagePromptImages），20000 装不下 appendMessage 了 */
+    const fn = sliceFrom('async function sendPromptOnce(', 24000);
+    assert.ok(fn.indexOf('store.appendMessage(sessionId, {') > 0, 'appendMessage 要在窗口里');
     assert.ok(fn.indexOf('return sendPromptOnce(sessionId, prompt, projectId, display, _model, attempt)') < fn.indexOf('store.appendMessage(sessionId, {'));
   });
 });

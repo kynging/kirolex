@@ -308,4 +308,5 @@ export const ZH_INDEX_B: Record<string, string> = {
   'Global memory is not compacted here.': '全局记忆不在这里整理。',
   'Not a memory backup.': '这不是记忆整理的备份。',
   'The backup file is gone.': '备份文件已经不在了。',
+  'The image could not be sent to {host}: {why}': '图片没能传到 {host}：{why}',
 };

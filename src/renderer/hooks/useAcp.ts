@@ -1874,7 +1874,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // 先拿到真正会写出去的文字（大图路径换成缩小副本，见主进程 acp:cap-steer-text），登记和对账都用它：
     // kiro 回报「吃掉了」时带的就是这份，精确比较才能分清「同样的话、不同的图」。拿不到就用原文。
     if (sent.includes('/') || sent.includes('\\')) {
-      try { sent = ((await window.kiroApi.capSteerText?.(sent)) || sent).trim(); } catch { /* 用原文 */ }
+      /* 带上会话：远程会话的图片要先传到那台机器、换成远端路径（主进程 steerTextFor） */
+      try { sent = ((await window.kiroApi.capSteerText?.(sent, sid)) || sent).trim(); } catch { /* 用原文 */ }
     }
 
     const msgId = opts?.msgId || `steer_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;

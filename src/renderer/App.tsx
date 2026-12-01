@@ -321,7 +321,7 @@ declare global {
       takePendingHandoffs?: () => Promise<{ recover: Record<string, Array<{ id: string; content: string; attachments?: any[]; pastes?: any[]; ts: number }>>; live: Record<string, Array<{ id: string; content: string; attachments?: any[]; pastes?: any[]; ts: number }>> }>;
       ackHandoffFailed?: (sessionId: string, messageId: string) => Promise<{ ok: boolean }>;
       onHandoffFailed?: (cb: (d: { sessionId: string; messageId?: string; notStarted: boolean; error: string; content?: string; attachments?: any[]; pastes?: any[] }) => void) => () => void;
-      capSteerText?: (message: string) => Promise<string>;
+      capSteerText?: (message: string, sessionId?: string) => Promise<string>;
       /** Claude Code / Codex 的下拉清单 + 忙时 Enter 交给谁（`busyEnter`，main/busyEnterCaps.ts）；kiro 会话回 null */
       engineModels?: (sessionId: string) => Promise<{ sessionId: string; busyEnter?: string } | null>;
       onEngineModels?: (cb: (d: { sessionId: string; busyEnter?: string }) => void) => () => void;

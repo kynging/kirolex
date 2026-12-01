@@ -28,6 +28,7 @@ import {
 } from './kiroConfig';
 import { createRemoteInstructionFs, listInstructionFiles, localInstructionFs, writeInstructionFile } from './instructionFiles';
 import { rewriteImagePaths } from './imagePaths';
+import { remoteAttachmentDir, restoreLocalRefs, stageImageRefs, uploadScript, uploadStdin, parseUploadOutput } from './remoteImageStage';
 import { steerRefusal } from './steerGate';
 import { HandoffRefused, detachedTurnMessageId, dropFollowUp, enlistFollowUp as enlistFollowUpTurn, handOverTurn as handOverFollowUp, holdTarget, keepsBusy, type FollowUp, type FollowUpDeps, type HandoffSpec } from './followUpTurns';
 import { contextLogLine } from './contextReminder';
@@ -1901,6 +1902,7 @@ function historyLine(m: {
   // 附件路径**原样**是用户机器上的绝对路径。远程会话里 kiro-cli 在另一台机器上，那个路径在它
   // 那儿不存在 —— 但它有 `local_read`（`localMcp.ts`），注入里也明说了"附件都在用户机器上，
   // 用 local_read 去读"。镜像时代这里要把路径改写成镜像路径，现在不需要了：不改写才是对的。
+  // 例外是图片：发出去之前 sendPromptOnce / 重建历史会把它们传到远端、改成远端路径（stageRemoteImages）。
   const refs = (m.attachments || []).filter((a) => a?.path).map((a) => `file:${forExecutor(safeImageRef(a.path))}`);
   const tail = refs.length
     ? `\n[本条消息附带的文件/图片，需要时可直接读取]\n${refs.join('\n')}`
@@ -2514,8 +2516,10 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           ? `以下是本会话之前对话历史的第 ${i + 1}/${totalNow} 部分（由 KiroLex 保存并恢复）。请只回复"OK"，不要复述、不要重新回答其中内容；全部部分接收完毕后把它们作为后续对话的已知上下文。`
           : `以下是本会话之前的完整对话历史（由 KiroLex 保存并恢复）。请只回复"OK"确认已读取，不要复述或重新回答其中内容；把它作为后续对话的已知上下文。`;
         try {
+          /* 远程会话：历史里附件的 `file:<本机图片>` 补传到远端（传过的按内容 hash 复用），见 stageRemoteImages */
+          const [chunkText] = await stageRemoteImages(sessionId, entry, [chunks[i]]);
           await entry.client.sendPrompt(entry.cliSessionId, [
-            { type: 'text', text: `<hidden>${head}\n\n${chunks[i]}</hidden>` },
+            { type: 'text', text: `<hidden>${head}\n\n${chunkText}</hidden>` },
           ]);
           logger.info('prime', `chunk ${i + 1}/${totalNow} ok sessionId=${sessionId} chars=${chunks[i].length}`);
           entry.primeCursor = i + 1;
@@ -3226,6 +3230,8 @@ function ensureLocalMcpServer(): Promise<LocalMcpServer> {
     /* 交给模型的工具输出上限（设置 → 会话「本机工具输出上限」，默认 24KB）；截断时完整输出落到会话 files 目录（toolOutputCap.ts） */
     outputCapBytes: () => normalizeToolOutputKb(readUiSettings().toolOutputKb) * 1024,
     outputDir: (sid) => sessionFilesDir(sid),
+    /* local_read 读到图片：先缩到 MAX_IMAGE_EDGE 以内再交回去（和 file: 引用同一层，§4.7） */
+    image: { cap: capImageFileForModel, log: (m) => logger.info('image', m) },
     onProxyOk: forwardRecovered,
     onProxyFail: httpForwardFailed,
     onProxyState: forwardProxyState,
@@ -4147,6 +4153,88 @@ function runLocalActions(sessionId: string, entry: SessionEntry, chunk: string):
       logger.info('remote', `本地动作 open ${a.target} sessionId=${sessionId}`);
     }
   }
+}
+
+/** 远程会话传过的图片：sshHost → 远端路径（名字是内容 hash，传过一次就复用，见 remoteImageStage.ts）。 */
+const stagedRemoteImages = new Map<string, Set<string>>();
+/** `sshHost|远端路径` → 当初的本机路径：显示 / 落盘时换回本机路径（`localImageRefs`）。 */
+const stagedLocalOf = new Map<string, string>();
+
+/** 文字里的 `file:<远端缓存路径>` 换回本机路径 —— 给人看、写进 transcript 的必须是本机原件（换机器重放时还要从本机重新传）。 */
+function localImageRefs(entry: SessionEntry | undefined, text: string): string {
+  const host = entry?.profile.remote?.sshHost;
+  return host ? restoreLocalRefs(text, (p) => stagedLocalOf.get(`${host}|${p}`)) : text;
+}
+
+/**
+ * **远程会话：`file:<本机图片>` 先传到远端会话缓存目录，再改成远端路径** —— 引擎在远端，本机路径它读不到
+ * （2026-12-01：远端 kiro 两次回「截图没能读出来」）。经这条会话的 ssh（`runRemoteCapture`，和 preflight 同一条），
+ * 落在 `<远端 cwd>/attachments/`。传不上的：会话里说一句，prompt 里那张图换成「未送达」的说明。
+ * 本机会话 / 没有图片引用：原样返回。不抛。
+ */
+async function stageRemoteImages(sessionId: string, entry: SessionEntry, texts: string[]): Promise<string[]> {
+  const remote = entry.profile.remote;
+  if (!remote?.sshHost || !entry.cwd || !texts.some((t) => !!t && t.includes('file:'))) return texts;
+  const host = remote.sshHost;
+  const dir = remoteAttachmentDir(entry.cwd);
+  let cache = stagedRemoteImages.get(host);
+  if (!cache) stagedRemoteImages.set(host, (cache = new Set()));
+  try {
+    const res = await stageImageRefs(texts, {
+      remoteDir: dir,
+      cache,
+      read: (p) => {
+        if (!fs.existsSync(p)) return null;
+        const src = safeImageRef(p);   // 已经缩过的这里是缓存命中；保险起见再过一遍（§4.7）
+        return fs.statSync(src).isFile() ? fs.readFileSync(src) : null;
+      },
+      upload: async (files) => parseUploadOutput(
+        await runRemoteCapture(remote, uploadScript(files, dir, shellQuote), 120_000, undefined, uploadStdin(files)), files),
+      onStaged: (f) => logger.info('image', `staged to remote sessionId=${sessionId} host=${host} bytes=${f.data.length} path=${f.remotePath} from=${f.localPath}`),
+    });
+    for (const p of res.staged) stagedLocalOf.set(`${host}|${p.remotePath}`, p.localPath);
+    if (res.reused.length) logger.info('image', `reused on remote sessionId=${sessionId} host=${host} count=${res.reused.length}`);
+    if (res.failed.length) {
+      const name = labelForHost(KIROLEX_CONFIG_PATH, host) || host;
+      for (const f of res.failed) {
+        logger.warn('image', `stage to remote FAILED sessionId=${sessionId} host=${host} file=${f.localPath}: ${f.reason}`);
+        const msg = tr('The image could not be sent to {host}: {why}', { host: name, why: f.reason });
+        noteInSession(sessionId, msg);
+        sessionNotice(sessionId, msg);
+      }
+    }
+    return res.texts;
+  } catch (err: any) {
+    logger.warn('image', `stage to remote errored sessionId=${sessionId} host=${host}: ${err?.message || err}`);
+    return texts;
+  }
+}
+
+/**
+ * steer 真正写出去的文字：缩图（§4.7）+ 远程会话把图片传到远端（`stageRemoteImages`）。
+ * 渲染端先经 acp:cap-steer-text 拿这份去登记（按它和 kiro 的「吃掉了」精确对账），再把**这份**交给 acp:steer；
+ * 里面已经是远端路径（本机没有这个文件），再过一遍原样不变 —— 两边写出去的是同一份。
+ */
+async function steerTextFor(sessionId: string | undefined, message: string): Promise<string> {
+  const capped = capImageRefsInText(message);
+  const entry = sessionId ? sessionClients.get(sessionId) : undefined;
+  if (!sessionId || !entry?.profile.remote?.sshHost) return capped;
+  const [out] = await stageRemoteImages(sessionId, entry, [capped]);
+  return out;
+}
+
+/**
+ * **sendPromptOnce 用：这一条的文字块 + 随它带的历史快照一起传** —— 新发送 / 排队 / 重发 / 重跑都经 sendPromptOnce，
+ * 所以图片引用在这里统一改成远端路径（`stageRemoteImages`）。同一张图在两处出现只传一次。
+ */
+async function stagePromptImages(sessionId: string, entry: SessionEntry, prompt: any[], rideAlong: string): Promise<{ prompt: any[]; rideAlong: string }> {
+  const isText = (b: any) => !!b && b.type === 'text' && typeof b.text === 'string';
+  const blocks = prompt || [];
+  const out = await stageRemoteImages(sessionId, entry, [...blocks.map((b: any) => (isText(b) ? b.text : '')), rideAlong]);
+  return {
+    prompt: blocks.map((b: any, i: number) => (isText(b) ? { ...b, text: out[i] } : b)),
+    rideAlong: rideAlong ? out[blocks.length] : rideAlong,
+  };
 }
 
 /**
@@ -5703,6 +5791,27 @@ function capImageRefsInText(text: string): string {
  *  original into its 1500px copy and returns anything else untouched. */
 function capImagePathsInText(text: string): string {
   return rewriteImagePaths(text, safeImageRef);
+}
+
+/** `local_read` 读到的图片交给模型之前过同一层（`safeImageRef`）。扩展名不是图片、只有文件头像图片的，
+ *  safeImageRef 不认 —— 解码一份、超了就缩到 capped/ 下（名字按路径+mtime+大小的 hash，和它一样可复用）。 */
+function capImageFileForModel(filePath: string): string {
+  if (IMAGE_PATH_RE.test(filePath)) return safeImageRef(filePath);
+  try {
+    const raw = nativeImage.createFromPath(filePath);
+    if (raw.isEmpty()) return filePath;
+    const capped = capImageSize(raw);
+    if (!capped.from) return filePath;
+    const st = fs.statSync(filePath);
+    const h = createHash('sha1').update(`${filePath}|${st.mtimeMs}|${st.size}`).digest('hex').slice(0, 16);
+    fs.mkdirSync(CAPPED_IMAGE_DIR, { recursive: true });
+    const out = path.join(CAPPED_IMAGE_DIR, `${h}_${MAX_IMAGE_EDGE}px.png`);
+    if (!fs.existsSync(out)) fs.writeFileSync(out, capped.img.toPNG());
+    return out;
+  } catch (err: any) {
+    logger.warn('image', `capImageFileForModel failed ${filePath}: ${err?.message}`);
+    return filePath;
+  }
 }
 
 const UI_STATE_PATH = path.join(os.homedir(), '.kirolex', 'ui-state.json');
@@ -12992,6 +13101,13 @@ ${hint}` : ''}` };
         logger.info('memory', `project / machine changed while reading memory sessionId=${sessionId} (${target.projectId || '(none)'} → ${want.projectId || '(none)'}) -> read again`);
       }
     }
+    /* 远程会话：这一条和历史快照里的本机图片先传到远端（stagePromptImages），和读记忆一样在忙闸之前 */
+    if (entry.profile.remote?.sshHost && (!entry.busy || handoff)) {
+      const st = await prepOnExecutor(sessionId, entry, prepDeps, () => stagePromptImages(sessionId, entry!, prompt, rideAlongBlock));
+      if (st.moved) return rerunOnCurrentExecutor('传图片', st.why);
+      if (rideAlongBlock && sentContextSnapshot === rideAlongBlock) sentContextSnapshot = st.value.rideAlong;
+      ({ prompt, rideAlong: rideAlongBlock } = st.value);
+    }
     if (!attempt) await onSendGate(display, !!((entry.busy || entry.autonomous) && !handoff));
     if (handoff?.kind === 'queued') regateQueuedHandoff(sessionId, entry);   // 读记忆期间可能变了：交出去之前再过一遍闸
     if (entry.busy && !handoff) {
@@ -13061,7 +13177,8 @@ ${hint}` : ''}` };
       store.appendMessage(sessionId, {
         id: userMessageId,
         role: 'user',
-        content: display?.displayText ?? promptText,
+        /* 兜底正文里的图片已经换成远端路径了（stagePromptImages）：落盘换回本机路径 */
+        content: display?.displayText ?? localImageRefs(entry, promptText),
         ts: Date.now(),
         /* KiroLex 自己补发的（「写成文字」的纠正）：显示成 KiroLex 提示，不算你的消息，也不进喂给模型的历史 */
         ...(display?.kirolexNote ? { kirolex: true as const } : {}),
@@ -14203,7 +14320,7 @@ ${hint}` : ''}` };
   /** 渲染端在登记一条 steer 之前先问「真正会写出去的是什么」：acp:steer 会把大图路径换成缩小后的副本，
    *  kiro 回报「吃掉了」时带的是换过的正文。渲染端拿它登记、按它精确对账 —— 图片的身份（哪张图）保留着。
    *  同一个函数、按路径+mtime+大小缓存，所以 acp:steer 再处理一遍得到的是同一份文字。 */
-  ipcMain.handle('acp:cap-steer-text', async (_event, message: string) => capImageRefsInText(String(message || '')));
+  ipcMain.handle('acp:cap-steer-text', async (_event, message: string, sessionId?: string) => steerTextFor(typeof sessionId === 'string' ? sessionId : undefined, String(message || '')));
 
   /**
    * **忙时 Enter 交给适配器排队**（适配器声明了 `agentCapabilities._meta.claudeCode.promptQueueing`，见 busyEnterCaps.ts）：
@@ -14326,6 +14443,8 @@ ${hint}` : ''}` };
     if (refused === 'priming') logger.info('prime', `steer REFUSED during rebuild sessionId=${sessionId} -> renderer should wait for it`);
     if (refused || !entry) return { steered: false, reason: refused || 'not-connected' };
     entry.lastUsedAt = Date.now();
+    /* 远程会话：图片传到远端、换成远端路径（steerTextFor）。渲染端先经 acp:cap-steer-text 换过了，这里原样不变、也不走 ssh；下面再缩一遍同样不变 */
+    message = await steerTextFor(sessionId, String(message || ''));
     /*
       **适配器声明了 `_meta.steering.supported`**（Claude Code / Codex，`busyEnterCaps.ts`）：`_session/steering` 请求，
       插进当前这一轮。没有在跑的一轮 → `idle`（渲染端改普通发送）；报错 → `unsupported`（渲染端排队，不标红）。
@@ -14362,7 +14481,8 @@ ${hint}` : ''}` };
         /* 由渲染端那条 steer 的 id 推出来（`steer_ctl_…` → `user_ctl_…_turn`）：控制入口发的照样带标记、落盘成 via:'control' */
         const turnMessageId = detachedTurnMessageId(typeof steerMsgId === 'string' && /^steer_[A-Za-z0-9_-]+$/.test(steerMsgId) ? steerMsgId : `steer_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
         /* 显示 / 落盘：渲染端拼的 steer 文字里带着附件引用块（steerRoute.steerPayload），拆回正文 + 附件，和普通消息一样 */
-        const shown = steerDisplay(message);
+        /* 显示 / 落盘用本机路径（message 里的图片已经换成远端路径了，只给执行器的 prompt 用） */
+        const shown = steerDisplay(localImageRefs(entry, message));
         void sendPromptOnce(sessionId, steeringPromptBlocks(capped), entry.profile.projectId, {
           messageId: turnMessageId,
           displayText: shown.text,

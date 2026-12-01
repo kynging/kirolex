@@ -259,10 +259,18 @@ export interface LocalMcpDeps {
   outputCapBytes?(): number;
   /** 截断时完整输出写到哪（会话的 files 目录，下面再建 `.kirolex-tool-output/`）。不给 = 这条会话的工作目录。 */
   outputDir?(sessionId: string): string;
+  /**
+   * `local_read` 读到图片时：`cap` 把文件换成给模型看的那份（主进程的 `safeImageRef`：长边 ≤ MAX_IMAGE_EDGE），
+   * `log` 记一行 `[image] …`。不给 = 原样读（只有测试会这样）。
+   */
+  image?: {
+    cap(file: string): string;
+    log(message: string): void;
+  };
 }
 
 export interface ToolResult {
-  content: Array<{ type: 'text'; text: string }>;
+  content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
   isError?: boolean;
 }
 
@@ -418,6 +426,46 @@ function clip(s: string, max = HARD_OUTPUT_BYTES): string {
   return `${utf8Head(b, max).toString('utf8')}\n…（输出被截断：共 ${b.length} 字节，上限 ${max}）`;
 }
 
+/**
+ * **local_read 遇到图片返回图片** —— 原来一律 `readFileSync(f).toString('utf8')`：PNG 被当文本，
+ * 模型拿到最多 64KB 乱码、看不到图，还白吃一大块上下文（远程会话的附件就是这么读的）。
+ * 扩展名是 png/jpg/jpeg/gif/webp/bmp，或者文件头是 PNG / JPEG / GIF / WEBP / BMP 的，按图片交回去。
+ */
+const IMAGE_EXT_MIME: Record<string, string> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
+};
+
+/**
+ * 按文件头认图片。BMP 的「BM」两个字节太容易撞上文本，所以要整个文件头都对得上：
+ * 保留字段（第 6–9 字节）是 0、像素数据偏移落在头之后、DIB 头长度是已知的那几种（12 / 40 / 52 / 56 / 64 / 108 / 124）。
+ */
+const BMP_DIB_SIZES = new Set([12, 40, 52, 56, 64, 108, 124]);
+
+export function sniffImageMime(head: Buffer): string | null {
+  if (head.length >= 8 && head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg';
+  if (head.length >= 6 && /^GIF8[79]a$/.test(head.subarray(0, 6).toString('latin1'))) return 'image/gif';
+  if (head.length >= 12 && head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  if (head.length >= 18 && head[0] === 0x42 && head[1] === 0x4d && head.readUInt32LE(6) === 0
+    && head.readUInt32LE(10) >= 26 && BMP_DIB_SIZES.has(head.readUInt32LE(14))) return 'image/bmp';
+  return null;
+}
+
+function readHead(f: string, n = 32): Buffer {
+  const fd = fs.openSync(f, 'r');
+  try {
+    const b = Buffer.alloc(n);
+    const got = fs.readSync(fd, b, 0, n, 0);
+    return b.subarray(0, got);
+  } finally { fs.closeSync(fd); }
+}
+
+/** 这是图片吗：是就给 mimeType（以文件头为准，扩展名兜底）。 */
+export function imageMimeOf(f: string, head: Buffer): string | null {
+  return sniffImageMime(head) || IMAGE_EXT_MIME[path.extname(f).toLowerCase()] || null;
+}
+
 function text(t: string, isError = false): ToolResult {
   return { content: [{ type: 'text', text: clip(t) }], isError: isError || undefined };
 }
@@ -505,6 +553,8 @@ export async function callTool(
       const limit = Number(args?.limit) > 0 ? Number(args.limit) : undefined;
       const ranged = offset !== undefined || limit !== undefined;
       const parts: string[] = [];
+      /* 图片紧跟在它那一段 `=== 路径 ===` 后面：记下是第几段，最后拼的时候插进去 */
+      const images = new Map<number, { type: 'image'; data: string; mimeType: string }>();
       /* 这次调用已经交出去的字节数：合计超过 MAX_READ_TOTAL_BYTES 的文件不读（一次读 10 个文件 = 640KB 那件事） */
       let used = 0;
       for (const p of paths) {
@@ -512,7 +562,22 @@ export async function callTool(
         try {
           const st = fs.statSync(f);
           if (st.isDirectory()) { parts.push(`=== ${f} ===\n（这是一个目录，用 local_glob）`); continue; }
-          const whole = fs.readFileSync(f).toString('utf8');
+          const mime = imageMimeOf(f, readHead(f));
+          if (mime) {
+            /* 先缩到 ≤ MAX_IMAGE_EDGE（Bedrock 2000px 那条，见 index.ts 的 safeImageRef）；缩过的副本是 PNG，mimeType 按它的文件头重认 */
+            let src = f;
+            try { src = deps.image?.cap(f) || f; } catch { src = f; }
+            const data = fs.readFileSync(src);
+            const mimeType = sniffImageMime(data.subarray(0, 32)) || mime;
+            parts.push(`=== ${f} ===（图片 ${mimeType}，${data.length} 字节${src !== f ? '，已缩到长边上限以内' : ''}）`);
+            images.set(parts.length - 1, { type: 'image', data: data.toString('base64'), mimeType });
+            deps.image?.log(`local_read returned image sessionId=${session.sessionId} file=${f}${src !== f ? ` capped=${src}` : ''} mime=${mimeType} bytes=${data.length}`);
+            continue;
+          }
+          const raw = fs.readFileSync(f);
+          /* 别的二进制（含 NUL）：说一句是什么，不吐乱码 */
+          if (raw.includes(0)) { parts.push(`=== ${f} ===\n（这是二进制文件（${raw.length} 字节），local_read 只读文本）`); continue; }
+          const whole = raw.toString('utf8');
           const sl = ranged ? sliceLines(whole, offset, limit) : null;
           const body = Buffer.from(sl ? sl.text : whole, 'utf8');
           const firstLine = sl ? sl.from : 1;
@@ -540,7 +605,20 @@ export async function callTool(
           parts.push(`=== ${f} ===\n（读不到：${err?.message || err}）`);
         }
       }
-      return text(parts.join('\n\n'));
+      if (!images.size) return text(parts.join('\n\n'));
+      /* 有图片：文字按段拼，每张图紧跟在它那一段后面 */
+      const content: ToolResult['content'] = [];
+      let pend: string[] = [];
+      parts.forEach((t, i) => {
+        pend.push(t);
+        const img = images.get(i);
+        if (!img) return;
+        content.push({ type: 'text', text: clip(pend.join('\n\n')) });
+        content.push(img);
+        pend = [];
+      });
+      if (pend.length) content.push({ type: 'text', text: clip(pend.join('\n\n')) });
+      return { content };
     }
     case 'local_write': {
       const f = abs(String(args?.path || ''));

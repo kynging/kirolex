@@ -365,8 +365,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   },
   /** The exact text acp:steer will write (oversized image paths swapped for their capped copies),
    *  so the renderer can match the CONSUMED snapshot against it exactly. */
-  capSteerText: (message: string) =>
-    ipcRenderer.invoke('acp:cap-steer-text', message),
+  capSteerText: (message: string, sessionId?: string) =>
+    ipcRenderer.invoke('acp:cap-steer-text', message, sessionId),
   /** Persist a steer the backend reported CONSUMED. Steers do not travel through
    *  `prompt`, so this is their only path to the durable transcript — and the
    *  transcript is what the context snapshot and history.md are rendered from. */

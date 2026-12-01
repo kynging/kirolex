@@ -18,6 +18,7 @@ import { localActionHelp } from './localAction.ts';
 import { localToolsHelp } from './remoteLocalTools.ts';
 import { forwardHelp, forwardHttpHelp, unavailableForwardHelp, type ForwardUnavailable } from './forwardMcp.ts';
 import { userMachineName } from './localMachine.ts';
+import { remoteAttachmentDir } from './remoteImageStage.ts';
 
 export interface RemoteContextInput {
   /** 给人看的机器名（设置里的 label）。 */
@@ -146,7 +147,9 @@ export function remoteContextBlock(input: RemoteContextInput): string {
       否则它会去找那个文件，然后把"读不到"当成"没有历史"。
     */
     '· 对话历史**随消息带给你**，这台机器上没有 history.md / transcript.jsonl 之类的文件，别去找；'
-      + '用户提到的**附件**在他机器上，用 `local_read` 去读（他会给出路径）。',
+      /* 图片附件发消息前已经传到这台机器的会话缓存目录（index.ts 的 stageRemoteImages），`file:` 引用给的就是这里的路径 */
+      + `**图片附件**已经放在这台机器上的 \`${remoteAttachmentDir(remoteDir)}/\` 里（消息里 \`file:\` 后面给的就是这台机器上的路径），直接读；`
+      + '其他附件在用户机器上，用 `local_read` 去读（他会给出路径）。',
     /*
       **默认在这台机器上干活** ——「在远程会话中记得默认是在远程做，除非文件在本地或提示词中
       用户让在本地操作」。

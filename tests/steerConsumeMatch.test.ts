@@ -96,15 +96,19 @@ describe('接线', () => {
   const ACP = read('renderer', 'hooks', 'useAcp.ts');
 
   test('主进程给出「会写出去的正文」，和 acp:steer 用同一个缩放函数', () => {
-    assert.match(MAIN, /ipcMain\.handle\('acp:cap-steer-text', async \(_event, message: string\) => capImageRefsInText\(String\(message \|\| ''\)\)\);/);
+    /* 带上会话 id：远程会话的图片先传到远端、换成远端路径（steerTextFor = 缩图 + 传图），acp:steer 也过它 */
+    assert.match(MAIN, /ipcMain\.handle\('acp:cap-steer-text', async \(_event, message: string, sessionId\?: string\) => steerTextFor\(/);
+    const tf = MAIN.slice(MAIN.indexOf('async function steerTextFor('), MAIN.indexOf('async function steerTextFor(') + 800);
+    assert.match(tf, /const capped = capImageRefsInText\(message\);/);
     const at = MAIN.indexOf("ipcMain.handle('acp:steer'");
     assert.match(MAIN.slice(at, MAIN.indexOf('\n  });', at)), /capImageRefsInText\(message\)/);
-    assert.match(read('main', 'preload.ts'), /capSteerText: \(message: string\) =>\s*\n\s*ipcRenderer\.invoke\('acp:cap-steer-text', message\)/);
+    assert.match(MAIN.slice(at, MAIN.indexOf('\n  });', at)), /message = await steerTextFor\(sessionId, String\(message \|\| ''\)\);/);
+    assert.match(read('main', 'preload.ts'), /capSteerText: \(message: string, sessionId\?: string\) =>\s*\n\s*ipcRenderer\.invoke\('acp:cap-steer-text', message, sessionId\)/);
   });
 
   test('useAcp 先拿到那份正文再登记、再发 —— 登记必须在发 IPC 之前（kiro 可能马上回报吃掉）', () => {
     const fn = ACP.slice(ACP.indexOf('const steerMessage = useCallback'), ACP.indexOf('const takeUnconsumedSteers = useCallback'));
-    const cap = fn.indexOf('await window.kiroApi.capSteerText?.(sent)');
+    const cap = fn.indexOf('await window.kiroApi.capSteerText?.(sent, sid)');
     const reg = fn.indexOf('pendingSteersRef.current.set(sid, [');
     const send = fn.indexOf('await window.kiroApi.steer(sid, sent, msgId)');
     assert.ok(cap > 0 && reg > cap && send > reg, `顺序不对：cap=${cap} reg=${reg} send=${send}`);
