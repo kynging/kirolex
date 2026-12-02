@@ -3047,6 +3047,7 @@ button, input, select, textarea {
 .subagent-run-line { display: flex; align-items: baseline; gap: 8px; padding: 0 12px 6px 28px; font-size: 12px; }
 .subagent-run-line .subagent-name { flex: none; color: var(--text-primary); font-weight: 600; }
 .subagent-output > summary { cursor: pointer; font-size: 11px; color: var(--text-muted); }
+.subagent-output-label { font-size: 11px; color: var(--text-muted); margin-bottom: 2px; }
 .subagent-reply { font-size: 12px; padding: 2px 8px; border-left: 2px solid var(--border); }
 
 /* Input area */
@@ -8279,6 +8280,10 @@ button, input, select, textarea {
 .chat-crew-count { flex: none; font-weight: 600; }
 /* 每个子代理一枚：名字实、状态淡。名字不许换行，状态可以被挤掉 —— 名字才是你要找的那个。 */
 .chat-crew-item { flex: 0 1 auto; min-width: 0; display: inline-flex; align-items: baseline; gap: 4px; }
+/* 每个子代理可点：滚到这一轮的子代理卡片并展开它那一行 */
+button.chat-crew-item { background: none; border: none; padding: 1px 4px; margin: -1px -4px; font: inherit; color: inherit; cursor: pointer; border-radius: 4px; text-align: left; }
+button.chat-crew-item:hover { background: var(--bg-hover, rgba(127, 127, 127, 0.15)); }
+button.chat-crew-item:hover b { text-decoration: underline; }
 .chat-crew-item b { flex: none; white-space: nowrap; color: var(--text-primary); font-weight: 500; }
 .chat-crew-item span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); }
 

@@ -84,6 +84,7 @@ import { effortPickerView } from '../effortPick.ts';
 import { engineModelPlaceholder, engineModelsReaskDelay, shouldReaskEngineModels } from '../engineModelView.ts';
 import { toolRowsOf, mainlineCommands, toolState, toolDuration, toolResultSummary, childProgress, isSubagentCall, toolsSummaryOf, callPreview } from '../toolRows.ts';
 import { subagentGroups, mergeTurnSubagents, currentStep, type SubagentGroup } from '../subagentGroups.ts';
+import { subagentFocusStore, panelMemo, subagentPanelView, togglePanel, toggleRow, toggleTask, setThinkingOpen, focusSubagent, takeScroll } from '../subagentFocus.ts';
 import type { CommandToolKind } from '../../main/toolTrace.ts';
 import { diffView, sumDiffStats } from '../diffView.ts';
 import { startupSteps, startupElapsedSeconds, type CreateStageInfo } from '../createStages.ts';
@@ -3886,12 +3887,24 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
 const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: boolean; autoFold?: boolean }>(({ calls, roster, live, autoFold = false }) => {
   const t = useT();
   const groups = useMemo(() => subagentGroups(calls, roster, !!live), [calls, roster, live]);
-  const [pinned, setPinned] = useState<SegmentFoldOverride | null>(null);
-  const foldState = panelFoldState(autoFold, !!live, pinned ?? undefined);
-  const collapsed = !foldState.open;
-  const togglePanel = () => setPinned(toggleSegmentFold(foldState));
-  const [openIds, setOpenIds] = useState<Set<string>>(new Set());
-  const [fullTask, setFullTask] = useState<Set<string>>(new Set());
+  const sids = useMemo(() => groups.map((g) => g.sessionId), [groups]);
+  /*
+    开合状态记在组件外面（`subagentFocus.ts`），按子代理的 id：这一轮还在跑时父回复每多一段，整个气泡就重新挂载一次 ——
+    放在 useState 里的话你刚点开，下一段一到就又折回去（2026-12-02「点不开看细节，只能看到工作状态」）。
+  */
+  useSyncExternalStore(subagentFocusStore.subscribe, subagentFocusStore.version);
+  const memoState = panelMemo(sids);
+  const view = subagentPanelView(groups, memoState, { live: !!live, autoFold });
+  const { foldState, collapsed } = view;
+  const onTogglePanel = () => togglePanel(sids, foldState);
+  const rootRef = useRef<HTMLDivElement>(null);
+  /* 顶部 crew bar 点过来的：在这条对话自己的滚动区里露出那一行（每次请求只滚一次，重新挂载不再滚；不用 scrollIntoView，见 revealInContainer） */
+  useEffect(() => {
+    const sid = takeScroll(memoState, sids);
+    if (!sid) return;
+    const row = rootRef.current?.querySelector(`[data-subagent-sid="${CSS.escape(sid)}"] > .files-item-row`) as HTMLElement | null;
+    requestAnimationFrame(() => revealInContainer(row || rootRef.current));
+  });
   const anyRunning = groups.some((g) => g.running);
   const [now, setNow] = useState(() => Date.now());
   /* 有子代理在跑：用时每秒走一下（跑完就停） */
@@ -3901,11 +3914,6 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
     return () => window.clearInterval(id);
   }, [live, anyRunning]);
   if (!groups.length) return null;
-  const flip = (set: React.Dispatch<React.SetStateAction<Set<string>>>, id: string) => set((prev) => {
-    const next = new Set(prev);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
-  });
   const totalCalls = groups.reduce((n, g) => n + g.calls.length, 0);
   const running = groups.filter((g) => g.running);
   const status = (g: SubagentGroup<ToolCall>) => (
@@ -3917,8 +3925,8 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
     </span>
   );
   return (
-    <div className="turn-panel subagents-panel">
-      <button className="turn-panel-head" onClick={togglePanel} aria-expanded={!collapsed}>
+    <div className="turn-panel subagents-panel" ref={rootRef}>
+      <button className="turn-panel-head" onClick={onTogglePanel} aria-expanded={!collapsed}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         <span className="turn-panel-label">{t('🤖 Subagents')}</span>
         <span className="turn-panel-count">{groups.length}</span>
@@ -3926,8 +3934,8 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
         <span className="tool-row-sub">{t('{n} tool calls', { n: totalCalls })}</span>
         {collapsed && !running.length && <span className="commands-preview">{groups.map((g) => g.name).join(' · ')}</span>}
       </button>
-      {/* 折叠着、这一轮还在跑：正在跑的子代理 + 它正在做的那一步（同「正在运行的那一个」口径） */}
-      {collapsed && running.map((g) => {
+      {/* 折叠着、这一轮还在跑：正在跑的子代理 + 它正在做的那一步（同「正在运行的那一个」口径）；点一下直接展开到它那一行 */}
+      {view.runLines.map((g) => {
         const step = currentStep(g);
         return (
           <div key={g.sessionId} className="subagent-run-line">
@@ -3937,22 +3945,21 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
               tag={step ? callPreview(step).tag : null}
               running={!!step && toolState(step.status) === 'running'}
               done={g.calls.filter((c) => toolState(c.status) !== 'running').length}
-              onOpen={togglePanel}
+              onOpen={() => focusSubagent(g.sessionId)}
             />
           </div>
         );
       })}
       {!collapsed && (
         <ul className="files-list">
-          {groups.map((g) => {
-            const open = openIds.has(g.sessionId);
+          {view.rows.map(({ group: g, open, fullTask, calls: shownCalls }) => {
             const took = toolDuration({ startedAt: g.startedAt, endedAt: g.endedAt }, now);
             const step = g.running ? currentStep(g) : undefined;
             return (
-              <li key={g.sessionId} className="files-item tool-row subagent-row" data-state={g.running ? 'running' : 'completed'}>
+              <li key={g.sessionId} className="files-item tool-row subagent-row" data-state={g.running ? 'running' : 'completed'} data-subagent-sid={g.sessionId}>
                 <div className="files-item-row">
                   {g.agentName && <span className="files-item-kind">{g.agentName}</span>}
-                  <button type="button" className="tool-row-title subagent-title" title={g.sessionId} onClick={() => flip(setOpenIds, g.sessionId)}>
+                  <button type="button" className="tool-row-title subagent-title" title={g.sessionId} aria-expanded={open} onClick={() => toggleRow(sids, g.sessionId)}>
                     <span className="turn-panel-caret">{open ? '▾' : '▸'}</span>{g.name}
                   </button>
                   {status(g)}
@@ -3961,21 +3968,21 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
                 </div>
                 {g.task && (
                   <div
-                    className={`subagent-task${fullTask.has(g.sessionId) ? ' full' : ''}`}
-                    title={fullTask.has(g.sessionId) ? t('Collapse') : t('Expand')}
-                    onClick={() => flip(setFullTask, g.sessionId)}
+                    className={`subagent-task${fullTask ? ' full' : ''}`}
+                    title={fullTask ? t('Collapse') : t('Expand')}
+                    onClick={() => toggleTask(sids, g.sessionId)}
                   >
                     <span className="tool-row-field-label">{t('Task')}</span> {g.task}
                   </div>
                 )}
                 {step && !open && (
-                  <RunPreview text={callPreview(step).text} tag={callPreview(step).tag} running={toolState(step.status) === 'running'} done={0} onOpen={() => flip(setOpenIds, g.sessionId)} />
+                  <RunPreview text={callPreview(step).text} tag={callPreview(step).tag} running={toolState(step.status) === 'running'} done={0} onOpen={() => toggleRow(sids, g.sessionId)} />
                 )}
                 {open && (
                   <div className="tool-row-detail">
-                    {g.calls.length > 0 ? (
+                    {shownCalls.length > 0 ? (
                       <ul className="tool-row-children">
-                        {g.calls.map((c) => {
+                        {shownCalls.map((c) => {
                           const shown = callPreview(c);
                           const cSummary = toolState(c.status) === 'running' ? '' : toolResultSummary(c.content);
                           const cTook = toolDuration(c, now);
@@ -3995,16 +4002,17 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
                       </ul>
                     ) : <span className="tool-row-sub">{t('No tool calls yet')}</span>}
                     {g.thinking && (
-                      <details className="subagent-output">
+                      <details className="subagent-output" open={memoState.thinkingOpen.has(g.sessionId)} onToggle={(e) => setThinkingOpen(sids, g.sessionId, (e.currentTarget as HTMLDetailsElement).open)}>
                         <summary>{t('💭 Thinking')}</summary>
                         <pre className="tool-row-output">{g.thinking}</pre>
                       </details>
                     )}
+                    {/* 它的回复：点开这一行就直接看得到（不再套一层要点开的折叠） */}
                     {g.text && (
-                      <details className="subagent-output">
-                        <summary>{t('Its reply')}</summary>
+                      <div className="subagent-output">
+                        <div className="subagent-output-label">{t('Its reply')}</div>
                         <div className="subagent-reply"><MarkdownView content={g.text} /></div>
-                      </details>
+                      </div>
                     )}
                   </div>
                 )}
@@ -5851,10 +5859,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         <div className="chat-crew-bar" role="status">
           <span className="chat-crew-count">🤖 {t('{n} subagents running', { n: activeSubagents(subagents).length })}</span>
           {activeSubagents(subagents).map((row) => (
-            <span className="chat-crew-item" key={row.name} title={t('{name} ({agent})', { name: row.name, agent: row.agentName || t('unknown agent') })}>
+            /* 点一下：滚到这一轮的「🤖 子代理」卡片，展开卡片和它那一行（`subagentFocus.ts`） */
+            <button
+              type="button"
+              className="chat-crew-item"
+              key={row.sessionId}
+              title={`${t('{name} ({agent})', { name: row.name, agent: row.agentName || t('unknown agent') })}
+${t('Click to see what it is doing')}`}
+              onClick={() => {
+                /* 你是要去看它：别再跟着最新输出往下滚（不然下一段一到，刚露出来的那一行又被推出视野） */
+                stickToBottomRef.current = false;
+                focusSubagent(row.sessionId);
+              }}
+            >
               <b>{row.name}</b>
               {row.statusMessage ? <span>{row.statusMessage}</span> : null}
-            </span>
+            </button>
           ))}
         </div>
       )}

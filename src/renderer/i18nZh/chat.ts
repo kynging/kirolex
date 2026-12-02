@@ -627,4 +627,5 @@ export const ZH_CHAT: Record<string, string> = {
   '⏳ Compacting the context; will switch to {target} once it finishes (waited {n}s).': '⏳ 正在压缩上下文，压完后切到 {target}（已等 {n} 秒）',
   'Compacting the context… {n}s': '正在压缩上下文… 已用 {n} 秒',
   'Stop waiting for compaction; queued messages send now': '停止等待压缩，排队的消息马上发出',
+  'Click to see what it is doing': '点一下看它在做什么',
 };
