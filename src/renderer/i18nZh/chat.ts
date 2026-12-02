@@ -627,5 +627,8 @@ export const ZH_CHAT: Record<string, string> = {
   '⏳ Compacting the context; will switch to {target} once it finishes (waited {n}s).': '⏳ 正在压缩上下文，压完后切到 {target}（已等 {n} 秒）',
   'Compacting the context… {n}s': '正在压缩上下文… 已用 {n} 秒',
   'Stop waiting for compaction; queued messages send now': '停止等待压缩，排队的消息马上发出',
+  'This message was not sent': '这条消息没发出去',
+  'It is saved in the chat but got no reply. Resend sends it again as it was.': '它在对话里，但没有得到回复。点「重发」原样再发一次。',
+  'Resend': '重发',
   'Click to see what it is doing': '点一下看它在做什么',
 };

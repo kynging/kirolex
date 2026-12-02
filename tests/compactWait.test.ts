@@ -340,6 +340,34 @@ describe('压缩的花费归属按协议关：下一轮出输出之前到的计�
     assert.equal(autoCompactNoteKind('notice', true), 'done');
   });
 
+  /*
+    实测（2026-12-02 07:59–08:16，「发票」）：kiro 发来的是 `{"status":{"type":"completed"},"summary":"…"}` —— status 是个对象，
+    原来只读字符串字段，记成 status=unrecognized，一直等到 1011 秒后超时才放行排着的消息（pct 38->38，没有骤降）。
+  */
+  test('status.type === completed（对象形状）→ 立刻结束压缩等待并放行队列，不靠占用骤降', () => {
+    const real = (type: string) => ({ sessionUpdate: '_kiro_internal', method: '_kiro.dev/compaction/status', status: { type }, summary: 'The user is working on invoices…' });
+    assert.equal(compactionStatusOf(real('completed')), 'completed');
+    assert.equal(compactionStatusOf(real('failed')), 'failed');
+    assert.equal(compactionStatusOf(real('error')), 'failed');
+    assert.equal(compactionStatusOf(real('started')), 'started');
+    /* 摘要里的字样不算状态 */
+    assert.equal(compactionStatusOf({ method: '_kiro.dev/compaction/status', status: {}, summary: 'completed the task' }), null);
+    const s = sim(38);
+    s.compactTurnEnd(130);
+    s.feed({ sessionUpdate: '_kiro_internal', method: '_kiro.dev/metadata', contextUsagePercentage: 38 }, 1_000);
+    assert.equal(compactHolds(s.st.w), true);
+    s.feed(real('completed'), 62_000);
+    assert.equal(compactHolds(s.st.w), false);
+    assert.equal(s.st.w!.finished?.by, 'notice');
+    assert.equal(s.st.released, 1);
+    /* failed / error 也结束等待（不再挡消息） */
+    const f = sim(38);
+    f.compactTurnEnd(130);
+    f.feed(real('error'), 5_000);
+    assert.equal(compactHolds(f.st.w), false);
+    assert.equal(f.st.released, 1);
+  });
+
   test('/compact 那一轮还没结束就报了完成：不提前放行，一轮结束时算完成', () => {
     const s = sim();
     s.feed({ sessionUpdate: '_kiro_internal', method: '_kiro.dev/compaction/status', status: 'completed' }, 100);

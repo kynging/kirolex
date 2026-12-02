@@ -35,6 +35,8 @@ import { insertOptimistic, isDuplicateMessageError, removeOptimistic } from '../
 import { isKirolexNote, normalizeLegacyNote } from '../../main/kirolexNote.ts';
 import { asVariants } from '../../main/uiText.ts';
 import { isSafeguardReport } from '../../main/safeguardError.ts';
+import { isUnsentReport } from '../../main/netOffline.ts';
+import { cancelMarksInterrupted } from '../unsentBar';
 import { withLiveNote, notesAfterReload } from '../noticeMerge.ts';
 import { cleanIpcError } from '../sessionRequestStatus.ts';
 import { firstUserText } from '../titleSource.ts';
@@ -1282,7 +1284,20 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     rerunOfferRef.current.add(sid);
     setRerunOffers((prev) => (prev[sid] === msgId ? prev : { ...prev, [sid]: msgId }));
   };
+  /**
+   * **这条消息没发出去**（主进程报的：断网时你停止了等待 / 恢复后重发一次又断了 / 重建历史没完成，`isUnsentReport`）：
+   * 同一个中断条，写「没发出去」、按钮是「重发」（原样再发那条）。不允许「会话空闲、消息没回复、也没提示」。
+   */
+  const [unsentSessionIds, setUnsentSessionIds] = useState<string[]>([]);
+  const markUnsent = (sid: string, msgId: string) => {
+    /* 不是「打断了一轮」：清掉中断覆盖状态（停止那一下可能已经标上了），底栏显示「没发出去 + 重发」（unsentBar.bottomBarFor） */
+    overwriteTargetRef.current.delete(sid);
+    setInterruptedSessionIds((prev) => (prev.includes(sid) ? prev.filter((id) => id !== sid) : prev));
+    offerRerun(sid, msgId);
+    setUnsentSessionIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]));
+  };
   const clearRerunOffer = (sid: string) => {
+    setUnsentSessionIds((prev) => (prev.includes(sid) ? prev.filter((id) => id !== sid) : prev));
     rerunOfferRef.current.delete(sid);
     setRerunOffers((prev) => {
       if (!(sid in prev)) return prev;
@@ -3292,6 +3307,12 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // The turn is being resent (stall retry / mid-flight model swap). Drop the
     // aborted attempt's partial assistant output, otherwise the retry's answer is
     // appended after it and the same paragraphs appear twice.
+    /* 本机连不上模型服务：会话上说「网络断开，恢复后自动重发」（主进程按退避探测，回来了自己重发） */
+    const removeNetStatus = window.kiroApi.onNetStatus?.(({ sessionId: sid, offline, text }) => {
+      if (!sid) return;
+      if (offline && text) setSessionActivity(sid, text);
+      else if (!offline && streamingIdsRef.current.has(sid)) setSessionActivity(sid, t('Sent, waiting for {engine} to respond…', { engine: engineLabel(sessionsRef.current.find((s) => s.id === sid)?.engine) }));
+    });
     const removeTurnRestart = window.kiroApi.onTurnRestart?.(({ sessionId: sid }) => {
       if (!sid) return;
       const dropPartial = (list: Message[]): Message[] => {
@@ -3546,6 +3567,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       removeMainTurn?.();
       removeSessionModel?.();
       removeTurnRestart?.();
+      removeNetStatus?.();
       removeTurnQuiet?.();
       removeTurnWedged?.();
       removeSessionBusy?.();
@@ -4675,6 +4697,10 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         // leaving a dead-looking chat. Its turn-end event clears this normally.
         if (!msg.includes('change to finish')) addStreaming(sid);
         setSessionActivity(sid, t('⏳ The current turn is still running (maybe compacting context); send after it finishes.'));
+      } else if (isUnsentReport(msg)) {
+        /* 主进程说这条没发出去（断网 / 重建历史没完成）：不再自己重连重发（主进程已经等过 / 试过了），标「没发出去」+「重发」 */
+        noteError(sid, msg);
+        markUnsent(sid!, userMessageId);
       } else if (isSafeguardReport(msg)) {
         /*
           **模型的安全过滤把整条会话标记了**（main 的 noteSafeguardBlock）：可操作的卡片已经落在会话里（换模型 / 换后端会话 / 申请链接），
@@ -4713,11 +4739,19 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           // line; the un-answered user message is already marked for overwrite,
           // so re-submitting reruns that turn.
           if (/active turn|context compaction|still (busy|running)|当前这一轮|上下文压缩/i.test(msg)) {
-            setSessionActivity(sid, t('⏳ The previous turn is still wrapping up, so this was not sent; resend it shortly'));
+            /* 状态行会在下面 finally 里清掉：消息上也标「没发出去」+「重发」，别让它悬着 */
+            noteError(sid, t('⏳ The previous turn is still wrapping up, so this was not sent; resend it shortly'));
+            markUnsent(sid!, userMessageId);
             removeStreaming(sid);
             return;
           }
           turnOutcomeRef.current.set(sid!, { kind: 'error', message: retryErr?.message || t('Failed to send message.') });
+          /* 重连后重发报的是「没发出去」（断网 / 重建历史没完成）：同上，标在消息上、给「重发」 */
+          if (isUnsentReport(msg)) {
+            noteError(sid, msg);
+            markUnsent(sid!, userMessageId);
+            return;
+          }
           /* 连不上是因为缺 Claude Code / Codex 的适配器：给「没连上」那条（带「安装」按钮），不给一个答不了的助手气泡 */
           /* 「没登录」同理（本机会话那条上有「登录」按钮） */
           if (adapterInstallOffer(cleanIpcError(retryErr)) || engineLoginOffer(cleanIpcError(retryErr))) {
@@ -5244,6 +5278,8 @@ ${text}`,
         || message.includes('change to finish')
         /* 安全过滤的会话级拦截：卡片已经在会话里，重连重发照样被拦（safeguardError.ts） */
         || isSafeguardReport(message)
+        /* 主进程说「没发出去」（断网时你停止了等待 / 恢复后又断了 / 重建历史没完成）：主进程已经等过 / 试过了，这里不再重连重发 */
+        || isUnsentReport(message)
       ) {
         deliveryError = firstError;
       } else {
@@ -5261,6 +5297,15 @@ ${text}`,
 
     /* 安全过滤拦下的那条同样已经在盘上了（卡片就挂在它后面）：气泡留着 */
     if (deliveryError && isSafeguardReport(String(deliveryError?.message || deliveryError))) throw deliveryError;
+    /*
+      **没发出去**（isUnsentReport）：气泡留着，标「没发出去」+「重发」（重发走 rerun，盘上有没有这条都行）；
+      抛给 App 的排空，它认得这句、不放回队列自动重试 —— 你按了停止就是不要它自己再发。
+    */
+    if (deliveryError && isUnsentReport(String(deliveryError?.message || deliveryError))) {
+      noteError(sessionId, String(deliveryError?.message || deliveryError));
+      markUnsent(sessionId, userMessageId);
+      throw deliveryError;
+    }
     if (deliveryError) {
       /* 主进程说这一条已经在盘上（答过了 / 上次已经开始执行）：气泡留着 —— 它就是盘上那条，不是这一次多插的 */
       if (!isDuplicateMessageError(String(deliveryError?.message || deliveryError))) undoOptimistic();
@@ -5314,6 +5359,8 @@ ${text}`,
       // that user message so the next submit OVERWRITES (reruns) this turn.
       // The interrupted bar explains this one, from the same flag that disables Rerun --
       // see the note in the disconnect handler for why not the error banner.
+      /* 停了等网络（stoppedNetWait）：那一轮根本没发出去，不是被打断 —— 不放回输入框、不标中断；随后到的「没发出去」标成「没发出去 + 重发」（markUnsent，见 unsentBar.ts） */
+      if (!cancelMarksInterrupted(res)) return;
       markTurnInterrupted(sessionForCancel);
     }
   }, []);
@@ -6217,6 +6264,7 @@ ${text}`,
     },
     interruptedSessionIds,
     rerunOffers,
+    unsentSessionIds,
     rerunInterruptedTurn,
     stopAndSwitchNow,
     connectingSessionIds,

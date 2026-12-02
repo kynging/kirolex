@@ -383,4 +383,9 @@ export const ZH_MODULES_B: Record<string, string> = {
   'Your AWS CLI is too old: `aws configure export-credentials` needs AWS CLI v2. Upgrade it, then retry.': 'aws CLI 版本太旧：`aws configure export-credentials` 需要 AWS CLI v2。升级后再试。',
   'No AWS credentials were found in the environment or ~/.aws/credentials, and the AWS CLI (aws) was not found on this computer. Install AWS CLI v2, then retry.': '环境变量和 ~/.aws/credentials 里都没有 AWS 凭证，这台电脑上也没找到 aws CLI。安装 AWS CLI v2 后再试。',
   'Profile {profile} has no static keys in ~/.aws/credentials, and the AWS CLI (aws) was not found on this computer. Install AWS CLI v2 (it handles SSO / assume-role / credential_process), then retry.': '~/.aws/credentials 里没有 profile {profile} 的静态 key，这台电脑上也没找到 aws CLI。安装 AWS CLI v2（SSO / assume-role / credential_process 都靠它）后再试。',
+  // ── netOffline.ts ──
+  '📡 Network is down; KiroLex will resend this message automatically once it is back (next check in {s}s). Press Stop to cancel.': '📡 网络断开，恢复后自动重发这条消息（{s} 秒后再检查）。按停止可取消。',
+  '📡 Network is down; rebuilding history resumes once it is back (next check in {s}s)': '📡 网络断开，恢复后继续重建历史（{s} 秒后再检查）',
+  'Network was down, so this message was not sent (you stopped waiting). Press Resend to send it again.': '网络断开，这条消息没发出去（你停止了等待）。点「重发」再发一次。',
+  'Network is still down, so this message was not sent ({err}). Press Resend once you are back online.': '网络还没恢复，这条消息没发出去（{err}）。网络恢复后点「重发」。',
 };

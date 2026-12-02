@@ -309,4 +309,5 @@ export const ZH_INDEX_B: Record<string, string> = {
   'Not a memory backup.': '这不是记忆整理的备份。',
   'The backup file is gone.': '备份文件已经不在了。',
   'The image could not be sent to {host}: {why}': '图片没能传到 {host}：{why}',
+  'Model "{model}" is unavailable and this machine has no other usable model to switch to; retrying it.': '模型「{model}」不可用，这台机器上也没有别的能换的模型；继续重试它。',
 };

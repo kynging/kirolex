@@ -53,6 +53,7 @@ import { newChatModel } from '../main/engineModelPick.ts';
 import { queuedBatch, joinQueuedBatch } from './queueBatch';
 import { pickQueuedBatch, sealRetryBatch, editQueuedItem, QueueBackoff, isDuplicateMessageError, type RetryBatch } from './queueRetry';
 import { isSafeguardReport } from '../main/safeguardError';
+import { isUnsentReport } from '../main/netOffline';
 import { noteSessionLocally } from './hooks/useSessionNotice';
 import { useFeatureFlags } from './hooks/useFeatureFlags';
 import type { BrowserDomainAsk, LocalBrowserStatusView } from './localBrowserView';
@@ -509,6 +510,7 @@ declare global {
       mcpUnavailable?: (sessionId: string) => Promise<McpUnavailableView | null>;
       onMcpUnavailable?: (callback: (data: McpUnavailableView & { sessionId: string }) => void) => () => void;
       onTurnRestart: (callback: (data: { sessionId: string }) => void) => () => void;
+      onNetStatus?: (callback: (data: { sessionId: string; offline: boolean; text?: string }) => void) => () => void;
       onTurnQuiet: (callback: (data: { sessionId: string; quietSeconds: number; openTools?: number; toolIdleSeconds?: number; interruptInSeconds?: number | null; boundBy?: 'tool' | 'quiet'; boundSeconds?: number }) => void) => () => void;
       onTurnWedged: (callback: (data: { sessionId: string; produced: boolean }) => void) => () => void;
       getBusyMap: () => Promise<Record<string, string>>;
@@ -1107,6 +1109,7 @@ const App: React.FC = () => {
     turnOutcomeOf,
     interruptedSessionIds,
     rerunOffers,
+    unsentSessionIds,
     rerunInterruptedTurn,
     stopAndSwitchNow,
     connectingSessionIds,
@@ -4286,6 +4289,15 @@ const App: React.FC = () => {
             queueBackoffRef.current.ok(sessionId);
             return;
           }
+          /*
+            **没发出去**（断网时你按了停止 / 恢复后又断了 / 重建历史没完成，netOffline.isUnsentReport）：消息已经标成「没发出去」+「重发」
+            （useAcp.sendQueuedMessage），不放回队列自动重发 —— 按了停止还自己再发，等于停止没用。
+          */
+          if (isUnsentReport(String(error?.message || error))) {
+            console.warn('Queued message not sent (network / stopped); marked for Resend, not re-queued:', error);
+            queueBackoffRef.current.ok(sessionId);
+            return;
+          }
           /* 等一等再试：退避到点叫醒这个 effect（不到点它会跳过这条会话） */
           const now = Date.now();
           const retryAt = queueBackoffRef.current.fail(sessionId, now);
@@ -4736,7 +4748,7 @@ const App: React.FC = () => {
         connectionError={(sid ? errorBySession[sid] : errorBySession[APP_ERROR_KEY]) || null}
         onDismissError={() => clearSessionError(sid)}
         turnInterrupted={!!sid && interruptedSessionIds.includes(sid)}
-        interruptedRerun={sid && rerunOffers[sid] ? { messageId: rerunOffers[sid], onRerun: () => { void rerunInterruptedTurn(sid, rerunOffers[sid]); } } : null}
+        interruptedRerun={sid && rerunOffers[sid] ? { messageId: rerunOffers[sid], unsent: unsentSessionIds.includes(sid), onRerun: () => { void rerunInterruptedTurn(sid, rerunOffers[sid]); } } : null}
         onStopAndSwitch={(target) => { if (sid) void stopAndSwitchNow(sid, target); }}
         attachedFiles={attachedFor(sid)}
         models={modelsFor(session)}

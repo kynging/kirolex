@@ -76,7 +76,8 @@ describe('接线', () => {
   });
 
   test('后端还在收尾不计入失败次数', () => {
-    assert.match(MAIN, /if \(stillBusy\) busyWaits\+\+;\s*else sameChunkFailures\+\+;/);
+    /* 计数在 notePrimeFailure（netOffline.ts）：stillBusy 只记 busyWaits（行为见 tests/netOffline.test.ts「后端还在收尾只记 busyWaits」）；断网 / 模型不可用同样不计入 */
+    assert.match(MAIN, /const step = notePrimeFailure\(\{ sameChunkFailures, busyWaits, offlineRounds, modelWaits \}, \{ stillBusy, kind \}\);/);
   });
 
   test('放弃时不清 needsHistoryPrime，并把原因留在 primeLastError', () => {

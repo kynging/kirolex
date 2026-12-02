@@ -134,7 +134,9 @@ export function noteCompactUsage(w: CompactWait, update: unknown, pct: number | 
  */
 export function compactionStatusOf(update: any): 'started' | 'completed' | 'failed' | null {
   if (!update || update.method !== '_kiro.dev/compaction/status') return null;
-  const words = [update.status, update.state, update.phase, update.type, update.event, update.result]
+  /* 实测的形状是 `{ status: { type: 'completed' }, summary }`（2026-12-02）：status 是对象，读它的 type / state */
+  const st = update.status && typeof update.status === 'object' ? update.status : null;
+  const words = [update.status, update.state, update.phase, update.type, update.event, update.result, st?.type, st?.state, st?.status]
     .filter((v) => typeof v === 'string').join(' ');
   if (/fail|error|cancel|abort/i.test(words)) return 'failed';
   if (/complet|success|succeed|done|finish|end/i.test(words)) return 'completed';

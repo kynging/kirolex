@@ -68,7 +68,8 @@ describe('① 定时任务结束那句：KiroLex 提示，不是助手的话', (
 
 describe('② 重建历史时换了模型：在会话里说一句', () => {
   test('primeHistoryNow 换模型成功后经 modelFallback 记下并写进对话记录', () => {
-    const at = MAIN.indexOf('const swapped = await swapSessionModel(sessionId, failedModel, `prime ${sessionId}`, tried);');
+    /* 候选按清单 / 死模型筛过之后，传进去的是 exclude（netOffline.pickSwapCandidates） */
+    const at = MAIN.indexOf('const swapped = await swapSessionModel(sessionId, failedModel, `prime ${sessionId}`, exclude);');
     assert.ok(at > 0, 'prime 那处换模型挪了 — 更新这条');
     const branch = MAIN.slice(at, MAIN.indexOf('return { ok: false, error:', at));
     assert.match(branch, /modelFallback\.note\(sessionId, failedModel, swapped,/);

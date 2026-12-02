@@ -99,6 +99,7 @@ import { PolicyBox, WebSearchToggle } from './BedrockIam';
 import { accentEngine } from '../engineTheme.ts';
 import { modeTone, permissionIcon, toneClass, type PermissionTone } from '../permissionTone';
 import { turnOriginOf, type TurnOrigin } from '../stopSwitchFollowUp';
+import { bottomBarFor } from '../unsentBar';
 
 // U+2318 has no glyph in the Windows/Linux font stack and renders as a tofu box,
 // so name the modifier for the actual platform instead of showing both.
@@ -4204,7 +4205,7 @@ interface ChatAreaProps {
   onRollbackToMessage?: (sessionId: string, messageId: string) => Promise<{ ok: boolean; removed?: number; error?: string }>;
   turnInterrupted?: boolean;
   /** 被中断的那一轮不是你打的（别的会话 / 定时 / 后台唤醒…）：那条消息的 id 和中断条上的「重跑」（useAcp.rerunInterruptedTurn） */
-  interruptedRerun?: { messageId: string; onRerun: () => void } | null;
+  interruptedRerun?: { messageId: string; onRerun: () => void; unsent?: boolean } | null;
   /** 提示卡上的「停止这一轮并立即切换」（useAcp.stopAndSwitchNow）—— 不是普通 Stop：切完在新设置上接着做 */
   onStopAndSwitch?: (target: string) => void;
   onSend: (text: string, pastes?: PastedBlock[]) => void;
@@ -5758,6 +5759,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [paneFocused, findSuspended, findOpen, closeFind]);
 
+  /* 底部那条：「没发出去 + 重发」优先于「被打断」（unsentBar.ts） */
+  const bar = bottomBarFor({ streaming: isStreaming, turnInterrupted: !!turnInterrupted, rerunOffer: !!interruptedRerun, unsent: !!interruptedRerun?.unsent });
   return (
     /* 消息里的文件链接按这条会话的目录解析（见 PathSessionContext） */
     <PathSessionContext.Provider value={currentSessionId || ''}>
@@ -6493,17 +6496,26 @@ ${t('Click to see what it is doing')}`}
           the disabled Rerun button explains itself in its own tooltip, and "this
           notice will disappear by itself" does not need saying -- it just does. */}
       {/* 被停那一轮是别处发来的：没放回输入框，这里给「重跑」原样再发（保留来源标记、call 编号） */}
-      {interruptedRerun && !turnInterrupted && !isStreaming && (
+      {(bar === 'rerun' || bar === 'unsent') && interruptedRerun && (
         <div className="interrupted-bar" role="region" aria-live="polite">
           <span className="interrupted-bar-icon" aria-hidden="true">↩</span>
           <div className="interrupted-bar-copy">
-            <strong>{t('The previous turn was interrupted')}</strong>
-            <span>{t('This turn came from {source}, so it was not put back in the composer. Rerun sends it again as it was.', { source: originForPeople(turnOriginOf(messages.find((m) => m.id === interruptedRerun.messageId)), t) })}</span>
+            {interruptedRerun.unsent ? (
+              <>
+                <strong>{t('This message was not sent')}</strong>
+                <span>{t('It is saved in the chat but got no reply. Resend sends it again as it was.')}</span>
+              </>
+            ) : (
+              <>
+                <strong>{t('The previous turn was interrupted')}</strong>
+                <span>{t('This turn came from {source}, so it was not put back in the composer. Rerun sends it again as it was.', { source: originForPeople(turnOriginOf(messages.find((m) => m.id === interruptedRerun.messageId)), t) })}</span>
+              </>
+            )}
           </div>
-          <button type="button" className="interrupted-bar-rerun" onClick={interruptedRerun.onRerun}>{t('Rerun')}</button>
+          <button type="button" className="interrupted-bar-rerun" onClick={interruptedRerun.onRerun}>{interruptedRerun.unsent ? t('Resend') : t('Rerun')}</button>
         </div>
       )}
-      {turnInterrupted && !isStreaming && (
+      {bar === 'interrupted' && (
         <div className="interrupted-bar" role="region" aria-live="polite">
           <span className="interrupted-bar-icon" aria-hidden="true">↩</span>
           <div className="interrupted-bar-copy">

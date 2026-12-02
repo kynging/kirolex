@@ -687,7 +687,50 @@ export class AcpClient extends EventEmitter {
     });
     this.noteConfigOptions(r?.configOptions);
     this.resetSteering();   // 新的后端会话：按能力声明重新判断
+    if (this.engine === 'kiro' && this.onNewSessionModel && r?.sessionId) await this.alignNewSessionModel(r);
     return r;
+  }
+
+  /**
+   * **新后端会话认准这个执行器的模型**（kiro，index.ts 起执行器时挂上 `onNewSessionModel` 才做）：
+   * 同一进程里 `session/new` 出来的会话用的是 agent 文件里写死的模型，不是进程启动时 `--model` 的那个
+   * （「发票」那次：进程按 deepseek-3.2 起，新会话跑 claude-opus-5.5）。session/new 报的实际模型（`models.currentModelId`）
+   * 和想要的一样就不设，否则 `session/set_model`；结果记在 `sessionModels`（`modelOfSession`），交给 `onNewSessionModel` 记日志。
+   */
+  onNewSessionModel?: (info: { sessionId: string; wanted: string; reported: string | null; actual: string | null; error?: string }) => void;
+  private sessionModels = new Map<string, string | null>();
+  /** 这个后端会话实际在用的模型（session/new 时读到 / 设好的）；不知道 = null。 */
+  modelOfSession(sessionId: string): string | null {
+    return this.sessionModels.get(sessionId) ?? null;
+  }
+  noteSessionModel(sessionId: string, model: string | null): void {
+    this.sessionModels.set(sessionId, model);
+  }
+  private async alignNewSessionModel(r: any): Promise<void> {
+    const sessionId = String(r.sessionId);
+    const wanted = this.model;
+    const reported = typeof r?.models?.currentModelId === 'string' && r.models.currentModelId ? r.models.currentModelId : null;
+    if (!wanted || reported === wanted) {
+      this.sessionModels.set(sessionId, reported);
+      this.onNewSessionModel?.({ sessionId, wanted, reported, actual: reported });
+      return;
+    }
+    try {
+      await this.setSessionModel(sessionId, wanted);
+      this.sessionModels.set(sessionId, wanted);
+      this.onNewSessionModel?.({ sessionId, wanted, reported, actual: wanted });
+    } catch (err: any) {
+      this.sessionModels.set(sessionId, reported);
+      this.onNewSessionModel?.({ sessionId, wanted, reported, actual: reported, error: String(err?.message || err) });
+    }
+  }
+
+  /**
+   * kiro：把一个后端会话的模型设成 `modelId`（ACP `session/set_model`）。同一进程里 `session/new` 出来的会话
+   * 用的是 agent 文件里写死的模型、不是进程启动时 `--model` 的那个，所以新会话要显式设一次（index.ts `alignBackendModel`）。
+   */
+  async setSessionModel(sessionId: string, modelId: string): Promise<void> {
+    await this.sendRequest('session/set_model', { sessionId, modelId }, 15_000);
   }
 
   /** initialize 回来的 `agentCapabilities`（没起来 / 老 agent 没给就是 undefined） */

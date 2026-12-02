@@ -128,6 +128,9 @@ import { taskkillTree } from './procTree.ts';
 import { staleVerdict, staleRecoveryNote, isBareInternalError, POISONED_AFTER, RECREATE_COOLDOWN_MS } from './staleSession.ts';
 import { stampCliSessionOwner, pinCliSessionOwnerBeforeRetarget, cliSessionOwnerMismatch } from './cliSessionOwner.ts';
 import { isTransientTransportError as isTransientTransportErrorImpl } from './transientError.ts';
+import { probeHttpsReachable } from './netProbe.ts';
+import { postPrimeAction, stopRoute, promptModelStep } from './netOffline.ts';
+import { classifyBackendError, classifyWithCliLog, notePrimeFailure, offlineRetryDelayMs, modelRetryDelayMs, modelNameInError, waitUntilOnline, cancellableSleep, pickSwapCandidates, modelSwapPlan, actualFailedModel, needsModelAlign, reportedModelOf, afterPrimeFailure, offlineResendAllowed, offlineWaitText, offlinePrimeText, offlineUnsentText, netOfflineLine, netBackOnlineLine } from './netOffline.ts';
 import { autoRecoveryCard, STUCK_NOTE_GROUP, rollbackBackupDir } from './sessionRecovery.ts';
 import { performRollback } from './sessionRollback.ts';
 import { isSafeguardBlock, isCompactCommand, isCompactionSignal, mentionsCompactionFailure, turnFailureCard, safeguardNoteGroup, COMPACT_FAILED_NOTE_GROUP, hasReplyBeyondCompaction, TURN_TEXT_HEAD_MAX } from './safeguardError.ts';
@@ -475,6 +478,12 @@ interface SessionEntry {
    *  manual rebuild) tries again and clears this. Without it the owed flag would
    *  re-queue the run within a second: the same endless loop by another door. */
   primeGaveUp?: boolean;
+  /** 后端会话实际在用的模型（session/new 之后设 / 读出来的，见 `alignBackendModel`）；不知道 = undefined（按 profile.model 算）。 */
+  backendModel?: string;
+  /** 重建历史正在等网络回来（断网，netOffline.ts）：这时按停止 = 停这次等待、这次发送不发（不是放弃重建）。 */
+  primeNetWaiting?: boolean;
+  /** 重建在等网络时你按了停止：等待马上结束，这次重建以 netStopped 收场。 */
+  primeNetWaitStopped?: boolean;
   /** Human-readable rebuild progress ("重建历史上下文 2/5"), surfaced to the
    *  renderer with the busy event so a long rebuild is visible, not a freeze. */
   primeDetail?: string;
@@ -850,6 +859,7 @@ async function connectWithModelFallback(
     if (sessionId) attachCheckpoints.get(sessionId)?.(`model candidate ${i + 1}/${candidates.length}`);
     if (sessionId && deletedSessionIds.has(sessionId)) throw new Error(tr('Session was deleted; not re-attaching.'));
     const client = new AcpClient(model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
+    armKiroModelAlign(client, sessionId);
     try {
       await client.connect();
       /*
@@ -1000,12 +1010,15 @@ async function swapSessionModel(sessionId: string, failedModel: string, label: s
     /* 换执行器 = 换 ssh = 换隧道：本地工具要重新备一次（token 和端口都跟着这次启动） */
     const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, entry));
     const client = new AcpClient(model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
+    armKiroModelAlign(client, sessionId);
     try {
       await client.connect();
       await withLoadTimeout(client.loadSession(cliSessionId, cwd), loadTimeoutFor(profile.remote));
       const next: SessionEntry = {
         ...entry, client, profile, lastUsedAt: Date.now(),
         assistantBuf: '', assistantMsgId: null, fileChanges: [],
+        /* 新进程按 --model 起的：旧执行器记的那个不作数 */
+        backendModel: undefined,
       };
       adoptExecutor(sessionId, next, 'model fallback');
       wireSession(sessionId, next);
@@ -1041,6 +1054,98 @@ async function swapSessionModel(sessionId: string, failedModel: string, label: s
   return null;
   } finally {
     reconfiguringSessions.delete(sessionId);
+  }
+}
+
+/**
+ * **本机连不上模型服务**（`netOffline.ts`）：等网络回来的那几处共用的东西。
+ * `netWaits`：正在等网络的会话（按停止 → `cancelled`）；`netResentPrompts`：这条消息已经因为断网自动重发过一次了。
+ */
+const netWaits = new Map<string, { cancelled: boolean }>();
+const netResentPrompts = new Set<string>();
+
+/** 网络回来了没有：本机会话探 kiro-cli 要连的端点（任何 HTTP 响应都算通）；远程会话问那台机器（preflight 能拿到模型清单 = 通）。 */
+async function netProbeFor(profile: AgentProfile): Promise<boolean> {
+  if (profile.remote?.sshHost) {
+    try {
+      const list = await remotePreflight(profile.remote, { force: true });
+      return Array.isArray(list) && list.length > 0;
+    } catch { return false; }
+  }
+  return probeHttpsReachable();
+}
+
+/** 告诉界面这条会话在等网络（`text` = 那句「网络断开，恢复后自动重发」）/ 不等了。 */
+function emitNetStatus(sessionId: string, offline: boolean, text?: string): void {
+  mainWindow?.webContents.send('acp:net-status', { sessionId, offline, ...(text ? { text } : {}) });
+}
+
+/**
+ * 按退避（5s→10s→30s→60s）探测网络，直到回来或者被取消。回来之后：断网期间问到的本机模型清单不可信，重取一次。
+ * 日志：`[net] offline …` / `[net] back online …`。
+ */
+async function waitForNetwork(
+  sessionId: string,
+  profile: AgentProfile,
+  where: 'prompt' | 'prime',
+  reason: string,
+  opts: { cancelled: () => boolean; onWait: (ms: number) => void },
+): Promise<'online' | 'cancelled'> {
+  logger.warn('net', netOfflineLine(sessionId, reason, where));
+  const started = Date.now();
+  const r = await waitUntilOnline({
+    probe: () => netProbeFor(profile),
+    sleep: (ms) => cancellableSleep(ms, opts.cancelled),
+    cancelled: opts.cancelled,
+    onWait: (ms, n) => {
+      logger.info('net', `[net] still offline sessionId=${sessionId} where=${where} next probe in ${Math.round(ms / 1000)}s (#${n + 1})`);
+      opts.onWait(ms);
+    },
+  });
+  if (r === 'online') {
+    logger.info('net', netBackOnlineLine(sessionId, where, Date.now() - started));
+    if (!profile.remote?.sshHost) {
+      localModelIdsCache = null;
+      void localModelIds();
+    }
+  } else {
+    logger.info('net', `[net] wait cancelled sessionId=${sessionId} where=${where} after=${Math.round((Date.now() - started) / 1000)}s`);
+  }
+  return r;
+}
+
+/** kiro 执行器：每次 session/new 之后把新后端会话设成这个执行器的模型（`AcpClient.alignNewSessionModel`），打 actual / profile 日志。 */
+function armKiroModelAlign(client: AcpClient, sessionId: string | undefined): void {
+  if (client.engine !== 'kiro') return;
+  client.onNewSessionModel = ({ sessionId: cli, wanted, reported, actual, error }) => {
+    if (error) logger.warn('model', `session/new sessionId=${sessionId ?? '-'} cli=${cli}: session/set_model FAILED actual=${actual ?? '?'} profile=${wanted}: ${error}`);
+    else logger.info('model', `session/new sessionId=${sessionId ?? '-'} cli=${cli}: backend session model actual=${actual ?? '?'} (reported ${reported ?? '?'}) profile=${wanted}`);
+  };
+}
+
+/**
+ * **新的后端会话认准 `entry.profile.model`**（kiro）：同一个 kiro-cli 进程里 `session/new` 出来的会话用的是 agent 文件里写死的模型
+ * （实测「发票」那次：进程按 deepseek-3.2 起，新会话却跑 claude-opus-5.5），之后报「模型不可用」就扣错了人。
+ * session/new 报了实际模型且和 profile 一样 → 不设；否则显式 `session/set_model`。设不上只记日志（照旧按报的那个记 `backendModel`）。
+ */
+async function alignBackendModel(sessionId: string, entry: SessionEntry, cliSessionId: string, newSessionResult: any, label: string): Promise<void> {
+  if (engineOf(entry.profile) !== 'kiro') return;
+  const wanted = entry.profile.model;
+  /* AcpClient 在 session/new 里已经按执行器的模型对齐过的话，记着的就是实际模型；没对齐过就看 session/new 报的 */
+  const reported = entry.client.modelOfSession(cliSessionId) ?? reportedModelOf(newSessionResult);
+  if (!needsModelAlign({ reported, wanted })) {
+    entry.backendModel = reported || undefined;
+    logger.info('model', `${label}: backend session model actual=${reported} profile=${wanted} (already aligned) sessionId=${sessionId}`);
+    return;
+  }
+  try {
+    await entry.client.setSessionModel(cliSessionId, wanted);
+    entry.backendModel = wanted;
+    entry.client.noteSessionModel(cliSessionId, wanted);
+    logger.info('model', `${label}: backend session model set actual=${wanted} (was ${reported ?? '?'}) profile=${wanted} sessionId=${sessionId}`);
+  } catch (err: any) {
+    entry.backendModel = reported || undefined;
+    logger.warn('model', `${label}: session/set_model FAILED actual=${reported ?? '?'} profile=${wanted} sessionId=${sessionId}: ${err?.message || err}`);
   }
 }
 
@@ -1643,6 +1748,8 @@ function busyReasonFor(sessionId: string): BusyReason {
   if (entry?.priming) return 'priming';
   /* 后端自己起的那一轮（autonomousTurn.ts）界面上也是一轮：渲染端接管它的流，结束信号就是这里不再报 turn */
   if (entry?.busy || entry?.autonomous) return 'turn';
+  /* 断网了、在等网络回来自动重发这一条（netOffline.ts）：这一轮还没完 */
+  if (netWaits.has(sessionId)) return 'turn';
   /* /compact 那一轮结束了、压缩本身还在后台跑（`compactWait.ts`）：占用 —— 新消息进排队，压完再发 */
   if (compactHolds(entry?.compactWait)) return 'compacting';
   // Context owed. This OCCUPIES the session on purpose: a chat whose backend has
@@ -1821,6 +1928,12 @@ function drainPrimeQueue(): void {
       .catch((err: any) => logger.warn('prime', `auto-start failed sessionId=${sessionId}: ${err?.message || err}`))
       .finally(() => {
         primeInFlight.delete(sessionId);
+        /*
+          **重建中换了模型（执行器换了）→ 新执行器还欠着重建，再排一次**：换的那一刻 emitSessionBusy 报 prime-pending 去排，
+          可这一次还在 primeInFlight 里，schedulePrime 直接返回了 —— 「发票」那次第二次换模型之后就再没 auto-start，消息一直悬着。
+        */
+        const now = sessionClients.get(sessionId);
+        if (now && now !== entry && now.needsHistoryPrime && !now.primeAbandoned && !now.primeGaveUp && !now.priming) schedulePrime(sessionId);
         setTimeout(drainPrimeQueue, 400);
       });
   }
@@ -1974,6 +2087,11 @@ const PRIME_MAX_MODEL_SWAPS = 2;
 /** Models already tried in the current rebuild cycle, so a swap never returns to
  *  one that just failed. Cleared when the rebuild finishes or is called off. */
 const primeModelsTried = new Map<string, Set<string>>();
+/** 重建历史里「模型不可用、又没有可换的」已经在会话里说过的（`${sessionId}|${模型}`），每条会话每个模型只说一次。 */
+const primeNoSwapNoted = new Set<string>();
+/** 重建中换了执行器（换模型）之后，等着的那条消息按新执行器重走了几次（`${sessionId}|${messageId}`）；上限 PRIME_SWAP_MAX_RESENDS。 */
+const primeSwapResends = new Map<string, number>();
+const PRIME_SWAP_MAX_RESENDS = 3;
 
 function contextEstablished(sessionId: string, entry: SessionEntry): boolean {
   try {
@@ -2490,6 +2608,12 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
       // "Backend still settling" retries: they drive the backoff but are NOT
       // failures, so they never count towards giving up.
       let busyWaits = 0;
+      /* 「报错点名的模型和 profile 对不上 → 设回 profile 的模型再发」这一次重建最多做几次（set_model 对坏 id 也静默回 {}，不限次会空转） */
+      let modelRealigns = 0;
+      /* 这一块连着报网络错的次数（探测说通了却还是网络错时，按它多退避一会儿；不设上限、不转成普通失败） */
+      let offlineRounds = 0;
+      /* 这一块「模型不可用、没换成」连着几次（只管退避，不计入失败） */
+      let modelWaits = 0;
       // Retry until every chunk is accepted, never truncating. A chunk that keeps
       // failing ends the run per `primeVerdict` (flag stays set, next use retries).
       // The user's other ways out are Stop (abandon) and clearing history.
@@ -2526,6 +2650,8 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           entry.primeLastError = undefined;
           sameChunkFailures = 0;
           busyWaits = 0;
+          offlineRounds = 0;
+          modelWaits = 0;
           continue;
         } catch (err: any) {
           // Surface WHY. kiro-cli answers many backend faults with a bare -32603
@@ -2539,9 +2665,58 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           // A turn is still settling in the backend (often context compaction).
           // Not an error state: wait it out and retry the SAME chunk.
           const stillBusy = /prompt already in progress|active turn|compaction/i.test(msg);
-          if (stillBusy) busyWaits++;
-          else sameChunkFailures++;
-          logger.info('prime', `chunk ${i + 1}/${totalNow} FAILED sessionId=${sessionId} chars=${chunks[i].length} tries=${sameChunkFailures} busyWaits=${busyWaits} err=${msg}`);
+          /*
+            分类（netOffline.ts）：ACP 自己认得出的用它；ACP 只给笼统的 Internal error 时，去 kiro-cli 日志里拿这次失败前后的那条（cliErrorContext）——
+            真话（dispatch failure / dns error / NoToken）常常只在那里。
+          */
+          let kind = stillBusy ? 'other' as const : classifyBackendError(msg);
+          if (!stillBusy && kind === 'other' && isBareInternalError(msg)) {
+            const cliWhy = await cliErrorContext(diagHost(entry.profile.remote)).catch(() => '');
+            kind = classifyWithCliLog(msg, cliWhy);
+            if (kind === 'offline') logger.info('prime', `kiro-cli log says offline sessionId=${sessionId}: ${cliWhy.replace(/s+/g, ' ').slice(0, 200)}`);
+          }
+          /* 断网 / 模型不可用都不计入这一块的失败次数（不会因此拆块 / 放弃），只有其他错误才交给 primeVerdict */
+          const step = notePrimeFailure({ sameChunkFailures, busyWaits, offlineRounds, modelWaits }, { stillBusy, kind });
+          ({ sameChunkFailures, busyWaits, offlineRounds, modelWaits } = step.counters);
+          const offline = step.route === 'net-wait';
+          logger.info('prime', `chunk ${i + 1}/${totalNow} FAILED sessionId=${sessionId} chars=${chunks[i].length} tries=${sameChunkFailures} busyWaits=${busyWaits} route=${step.route} err=${msg}`);
+
+          /*
+            **本机连不上模型服务**：拆小、换模型都没用（「发票」那次 16673 → 1991 字一路对半拆到 GAVE UP，又连换三次模型）。
+            不 SPLIT、不换模型、不计入换模型次数、不 GAVE UP —— 会话上说「网络断开」，按退避探测，回来了从**同一块**接着发。
+            等的时候你按停止（primeAbandoned）/ 执行器被换掉 → 回到循环顶上按原来的规则收场。
+          */
+          if (offline) {
+            const primeCancelled = () => !!entry.primeAbandoned || !!entry.primeNetWaitStopped || sessionClients.get(sessionId) !== entry;
+            entry.primeNetWaiting = true;
+            try {
+              await waitForNetwork(sessionId, entry.profile, 'prime', msg, {
+                cancelled: primeCancelled,
+                onWait: (ms) => { entry.primeDetail = offlinePrimeText(ms); emitSessionBusy(sessionId); },
+              });
+              /* 探测说通了、上一轮却还是网络错（探测的端点通、模型服务不通）：再按退避多等一会儿，照旧当断网 —— 不转成普通失败 */
+              const extra = offlineRetryDelayMs(offlineRounds);
+              if (extra > 0 && !primeCancelled()) {
+                logger.info('prime', `still offline after probe said online sessionId=${sessionId} round=${offlineRounds} -> waiting ${extra}ms more`);
+                entry.primeDetail = offlinePrimeText(extra);
+                emitSessionBusy(sessionId);
+                await cancellableSleep(extra, primeCancelled);
+              }
+            } finally {
+              entry.primeNetWaiting = false;
+            }
+            /*
+              **等网络时你按了停止**：这次重建到此为止，等着它的那条消息**不发**（sendPromptOnce 报「没发出去」、界面给「重发」）。
+              不当成放弃重建（病在网络、不在历史）：重建照旧欠着，只是这一次收场、不马上自动重排 —— 下一次发送 / 打开时再重建。
+            */
+            if (entry.primeNetWaitStopped) {
+              entry.primeNetWaitStopped = false;
+              entry.primeGaveUp = true;
+              logger.info('prime', `network wait STOPPED by user sessionId=${sessionId} cursor=${entry.primeCursor}/${chunks.length} — rebuild still owed, waiting prompt will NOT be sent`);
+              return { ok: false, error: offlineUnsentText('stopped', msg), netStopped: true } as any;
+            }
+            continue;
+          }
 
           // Model retired mid-rebuild: swapping replaces the executor, whose new
           // process is empty, so this run ends and the fresh one rebuilds from 0.
@@ -2549,13 +2724,55 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           // unbounded version ping-ponged between two unavailable models 16 times
           // and then succeeded on one it had rejected 8 times, i.e. the condition
           // was transient and switching was the wrong response.
-          if (isModelUnavailableError(msg)) {
+          if (step.route === 'model') {
+            /*
+              **认准后端实际在用的模型**：报错里点名的是 claude-opus-5.5、profile 记着 deepseek-3.2（同一进程里 session/new 出来的会话用了
+              agent 文件里写死的模型）—— 那不是 deepseek-3.2 不可用。对不上就不换模型：把后端会话设回 profile 的模型，再发这一块。
+            */
+            const errorModel = modelNameInError(msg);
+            const failedModel = actualFailedModel({ errorModel, backendModel: entry.backendModel ?? entry.client.modelOfSession(entry.cliSessionId), profileModel: entry.profile.model });
+            logger.info('prime', `model unavailable during rebuild sessionId=${sessionId} actual=${failedModel} profile=${entry.profile.model}`);
+            let realigned = false;
+            if (modelSwapPlan({ errorModel, profileModel: entry.profile.model }) === 'realign' && modelRealigns < 2) {
+              modelRealigns++;
+              try {
+                await entry.client.setSessionModel(entry.cliSessionId, entry.profile.model);
+                entry.backendModel = entry.profile.model;
+                realigned = true;
+                logger.info('prime', `backend session model set back sessionId=${sessionId} actual=${entry.profile.model} (was ${failedModel}) profile=${entry.profile.model} -> retrying same chunk, NOT swapping`);
+              } catch (setErr: any) {
+                logger.info('prime', `session/set_model FAILED sessionId=${sessionId} actual=${failedModel} profile=${entry.profile.model}: ${setErr?.message || setErr} -> NOT swapping (error names another model)`);
+              }
+            }
+            if (realigned) continue;
             const tried = primeModelsTried.get(sessionId) || new Set<string>();
-            tried.add(entry.profile.model);
-            primeModelsTried.set(sessionId, tried);
-            if (tried.size <= PRIME_MAX_MODEL_SWAPS) {
-              const failedModel = entry.profile.model;
-              const swapped = await swapSessionModel(sessionId, failedModel, `prime ${sessionId}`, tried);
+            /* 候选和 attach 同一口径：按那台机器的模型清单筛、跳过本次运行里已证实跑不了的（netOffline.pickSwapCandidates） */
+            const candidates = errorModel && errorModel !== entry.profile.model ? [] : pickSwapCandidates({
+              order: MODEL_FALLBACK_ORDER,
+              failed: failedModel,
+              tried,
+              listed: entry.profile.remote?.sshHost
+                ? await remotePreflight(entry.profile.remote).catch(() => [] as string[])
+                : await localModelIds(),
+              dead: deadModelsFor(machineKeyOf(entry.profile)),
+            });
+            if (candidates.length) {
+              tried.add(failedModel);
+              primeModelsTried.set(sessionId, tried);
+            } else {
+              logger.info('prime', `model unavailable during rebuild sessionId=${sessionId} NO swap candidate (not listed on ${machineKeyOf(entry.profile)} / known dead / tried) actual=${failedModel} profile=${entry.profile.model} -> backing off and retrying same model`);
+              entry.primeLastError = tr('Model "{model}" is unavailable and this machine has no other usable model to switch to; retrying it.', { model: failedModel });
+              /* 在会话里说一次（同一个模型每条会话只说一次 —— 重建每次重来都会走到这里） */
+              const notedKey = `${sessionId}|${failedModel}`;
+              if (!primeNoSwapNoted.has(notedKey)) {
+                primeNoSwapNoted.add(notedKey);
+                noteInSession(sessionId, trConcat(entry.primeLastError, NOTE_DETAIL_SEP, tr('Error while rebuilding history: {msg}', { msg })), undefined, `prime-no-swap:${failedModel}`);
+              }
+            }
+            if (candidates.length && tried.size <= PRIME_MAX_MODEL_SWAPS) {
+              /* swapSessionModel 按回退顺序挑：不在候选里的都排除掉 */
+              const exclude = new Set<string>([...tried, ...MODEL_FALLBACK_ORDER.filter((m) => !candidates.includes(m))]);
+              const swapped = await swapSessionModel(sessionId, failedModel, `prime ${sessionId}`, exclude);
               if (swapped) {
                 logger.info('prime', `model unavailable during rebuild sessionId=${sessionId} swapped=${swapped} tried=${Array.from(tried).join(',')}`);
                 /*
@@ -2571,7 +2788,16 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
                 return { ok: false, error: tr('Model unavailable, switched to {to}; rebuilding history starts over ({msg})', { msg, to: swapped }) };
               }
             }
-            logger.info('prime', `model unavailable during rebuild sessionId=${sessionId} NOT swapping (tried=${Array.from(tried).join(',')}) -> backing off and retrying same model`);
+            /*
+              **没换成（没候选 / 换的次数到顶 / 候选起不来）→ 按退避重试原模型**，不进 primeVerdict：拆小这一块治不了「模型不可用」，
+              一路拆到 GAVE UP 正是「发票」那次的样子。你按停止 / 执行器换了 → 回到循环顶上按原来的规则收场。
+            */
+            const wait = modelRetryDelayMs(modelWaits);
+            logger.info('prime', `model unavailable during rebuild sessionId=${sessionId} NOT swapping (tried=${Array.from(tried).join(',')}) -> retrying same model in ${wait}ms (#${modelWaits})`);
+            entry.primeDetail = tr('Rebuilding history {i}/{total} failed, retrying in {s}s', { i: i + 1, total: totalNow, s: Math.round(wait / 1000) });
+            emitSessionBusy(sessionId);
+            await cancellableSleep(wait, () => !!entry.primeAbandoned || sessionClients.get(sessionId) !== entry);
+            continue;
           }
           const verdict = primeVerdict({
             tries: sameChunkFailures,
@@ -2645,6 +2871,8 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
         e.busy = false;
         e.primeDetail = undefined;
         e.primePromise = undefined;
+        e.primeNetWaiting = false;
+        e.primeNetWaitStopped = false;   // 停的那次等待随这次重建一起结束，别留到下一次
         e.assistantBuf = '';
         e.assistantMsgId = null;
       }
@@ -6842,6 +7070,9 @@ async function recreateBackendSession(sessionId: string, entry: SessionEntry, tr
   if (engineOf(entry.profile) !== 'kiro') {
     entry.engineOptionsReady = applyEngineModel(sessionId, entry).catch(() => { /* 失败只记日志（applyEngineModel 里） */ });
     await entry.engineOptionsReady;
+  } else {
+    /* kiro：新会话用的是 agent 文件里写死的模型，不是这个进程 --model 的那个 —— 设回 entry.profile.model */
+    await alignBackendModel(sessionId, entry, made.sessionId, made, `recreate ${trigger}`);
   }
   /* 换完 id，那条旧对话的失败计数就没意义了 */
   cliFailStreak.delete(oldId);
@@ -13019,6 +13250,7 @@ ${hint}` : ''}` };
     markContextOwedIfUnverified(sessionId, 'prompt');
     if (handoff && (entry.priming || entry.needsHistoryPrime)) throw new HandoffRefused('priming');
     if (entry.priming || entry.needsHistoryPrime) {
+      const entryBeforePrime = entry;
       const primed = await primeHistoryNow(sessionId);
       /*
         **重建期间选的切换先落定，再发这一条** —— 开头那次 settle 因为重建占着（busy）什么都没做；
@@ -13035,11 +13267,39 @@ ${hint}` : ''}` };
         }
       }
       entry = sessionClients.get(sessionId) || entry;
+      /*
+        **重建期间换了模型（执行器被换掉了）：这条消息别悬着** —— 新执行器自己会重建，按它从头重走这一条（有次数上限，netOffline.afterPrimeFailure）；
+        用光了 / 不是换执行器 → 走下面那句「没发出去」（渲染端给「重发」）。到这里为止用户消息还没落盘，重走是干净的 ——
+        所以按**同一个 attempt** 重走（attempt > 0 不落盘），次数单独记在 primeSwapResends 里。
+      */
+      const primeResendKey = `${sessionId}|${display?.messageId || ''}`;
+      const primeResendsUsed = primeSwapResends.get(primeResendKey) || 0;
+      const afterPrime = postPrimeAction({
+        ok: primed.ok, skipped: primed.skipped, queued: (primed as any).queued, netStopped: (primed as any).netStopped,
+        abandoned: !!entry.primeAbandoned,
+        executorReplaced: !!sessionClients.get(sessionId) && sessionClients.get(sessionId) !== entryBeforePrime && !sessionClients.get(sessionId)!.primeAbandoned,
+        resendsUsed: primeResendsUsed,
+        maxResends: PRIME_SWAP_MAX_RESENDS,
+      });
+      /* 重建在等网络时你按了停止：这次发送到此为止，不发这条（界面认得这句「没发出去」，给「重发」） */
+      if (afterPrime === 'unsent-net-stopped') {
+        logger.info('prime', `NOT sending this prompt sessionId=${sessionId}: user stopped the network wait during rebuild`);
+        throw new Error(primed.error || offlineUnsentText('stopped', ''));
+      }
+      if (afterPrime === 'resend-on-new-executor') {
+        logger.info('prime', `rebuild ended on a replaced executor (model swap) -> resending this prompt on the new one sessionId=${sessionId} resend=${primeResendsUsed + 1}/${PRIME_SWAP_MAX_RESENDS}`);
+        primeSwapResends.set(primeResendKey, primeResendsUsed + 1);
+        try {
+          return await sendPromptOnce(sessionId, prompt, projectId, display, _model, attempt);
+        } finally {
+          primeSwapResends.delete(primeResendKey);
+        }
+      }
       // The user opted out (Stop). Respect it: send WITHOUT the history rather
       // than blocking the message -- they were told the context is incomplete.
-      if (entry.primeAbandoned) {
+      if (afterPrime === 'proceed-without-history') {
         logger.info('prime', `proceeding WITHOUT history sessionId=${sessionId} (user abandoned the rebuild)`);
-      } else if (!primed.ok && !primed.skipped) {
+      } else if (afterPrime === 'report-unsent') {
         // Do NOT silently continue on an empty backend. Surfacing this is the
         // whole point: the flag stays set, so the next send retries the rebuild.
         /* 两种情形合成一句带参数的：只差"重建还在不在自己重试"（docs/notices-audit.md） */
@@ -13438,6 +13698,8 @@ ${hint}` : ''}` };
         /* 空响应换模型**一轮最多一次** —— 真的整段时间都在返空响应时，把回退链全走一遍
            就是几分钟的静默；换一次够了，剩下的交给退避重发和那句说明。 */
         let emptySwaps = 0;
+        /* 「模型不可用、报错点名的和 profile 对不上 → 设回 profile 的模型重发」这一次发送做了几次（不算换模型） */
+        let modelRealigns = 0;
         // Every model already proven dead THIS turn. Without carrying this across
         // swaps the chain ping-pongs between the first two entries and never
         // reaches a working one (see the swap call below).
@@ -13795,6 +14057,25 @@ ${hint}` : ''}` };
              *   · 模型安全过滤的会话级拦截（适配器常把它包成 Internal error）不算 —— 交给外层那张卡片（safeguardError.ts）；
              *   · **这一轮什么都没产出** —— 跑过工具的轮子换模型重发等于把副作用再做一遍。
              */
+            /*
+              **先分类，再谈换模型**（netOffline.classifyWithCliLog）：断网时 ACP 常常也是一句笼统的 Internal error（带 dispatch failure，
+              或者真话只在 kiro-cli 日志里）。此前攒够了两次笼统失败的话，原来这里会先换模型、断开旧执行器、用掉换模型次数，外层才认出是断网。
+              offline → 原样交给外层的断网等待（不换模型、不计换模型次数，恢复后重发一次）。
+            */
+            let failKind = classifyBackendError(text);
+            if (engineOf(entry.profile) === 'kiro' && failKind === 'other' && isBareInternalError(text)) {
+              failKind = classifyWithCliLog(text, await cliErrorContext(diagHost(entry.profile.remote)).catch(() => ''));
+            }
+            if (engineOf(entry.profile) === 'kiro' && failKind === 'offline') {
+              logger.info('net', `prompt ${sessionId}: network error before any model swap -> handing to the network wait (no swap)`);
+              throw err;
+            }
+            /*
+              **报错点名了不可用的模型 → 先走下面「认准实际模型」那条，不走空响应换模型**：笼统 Internal error 里带着
+              「The model 'X' is not available」时 isBareInternalError 也成立；此前攒够两次笼统失败的话，原来会按 profile 的模型先换掉
+              （报错点名 claude-opus-5.5、profile 是 deepseek-3.2 → 换掉好好的 deepseek-3.2），绕过「对不上不换模型」。
+            */
+            if (failKind !== 'model-unavailable') {
             const bareStreak = bareFailStreak.get(sessionId) || 0;
             const producedThisTurn = !!entry.assistantBuf || (entry.toolsThisTurn || 0) > 0;
             if (engineOf(entry.profile) === 'kiro' && isBareInternalError(text) && bareStreak >= POISONED_AFTER && !producedThisTurn
@@ -13834,16 +14115,49 @@ ${hint}` : ''}` };
                 }
               }
             }
+            }   // failKind !== model-unavailable
             if (engineOf(entry.profile) === 'kiro' && isModelUnavailableError(text) && modelSwaps < MAX_MODEL_SWAPS) {
+              /*
+                认准后端**实际**在用的模型（报错里点名的那个）；和 profile 对不上 = 后端会话跑错了模型：设回去重发，**不换模型、不计换模型次数**
+                （netOffline.promptModelStep）；只有真要按回退链换时才 modelSwaps++。
+              */
+              const errorModel = modelNameInError(text);
+              const failedModel = actualFailedModel({ errorModel, backendModel: entry.backendModel ?? entry.client.modelOfSession(entry.cliSessionId), profileModel: entry.profile.model });
+              logger.warn('model', `prompt ${sessionId}: model unavailable actual=${failedModel} profile=${entry.profile.model}`);
+              const modelStep = promptModelStep({ kind: failKind, errorModel, profileModel: entry.profile.model, realigns: modelRealigns, maxRealigns: 2 });
+              /* 对齐过两次还对不上：照实报，仍不换（换了会把锅扣给 profile 那个好好的模型） */
+              if (modelStep === 'report') throw err;
+              if (modelStep === 'realign' && entry.cliSessionId) {
+                modelRealigns++;
+                let realigned = false;
+                try {
+                  await entry.client.setSessionModel(entry.cliSessionId, entry.profile.model);
+                  entry.backendModel = entry.profile.model;
+                  realigned = true;
+                } catch (setErr: any) {
+                  logger.warn('model', `prompt ${sessionId}: session/set_model FAILED actual=${failedModel} profile=${entry.profile.model}: ${setErr?.message || setErr}`);
+                }
+                if (realigned) {
+                  logger.warn('model', `prompt ${sessionId}: backend session was on '${failedModel}', set back to profile model -> resend actual=${entry.profile.model} profile=${entry.profile.model}`);
+                  entry.busy = true;
+                  entry.turnSeq = myTurn;
+                  entry.assistantBuf = '';
+                  entry.assistantMsgId = null;
+                  entry.fileChanges = [];
+                  mainWindow?.webContents.send('acp:turn-restart', { sessionId });
+                  continue;
+                }
+                /* 设不回去也不换模型（换了会把锅扣给 profile 那个好好的模型）：照实报 */
+                throw err;
+              }
               modelSwaps++;
               eventLog.appendEvent(sessionId, {
                 ts: Date.now(),
                 type: 'model_swap',
                 turn: turnKey,
-                model: entry.profile.model,
-                detail: `${entry.profile.model} 不可用，按回退链换模型重发`,
+                model: failedModel,
+                detail: `${failedModel} 不可用，按回退链换模型重发`,
               });
-              const failedModel = entry.profile.model;
               // An unavailable model CONNECTS fine and only fails once a turn runs,
               // so swapSessionModel cannot tell a dead candidate from a live one. It
               // therefore has to be told which ones already failed — otherwise it
@@ -14013,6 +14327,53 @@ ${hint}` : ''}` };
       // cannot be intercepted at all -- tool calls arrive as a `session/update`
       // NOTIFICATION (no response to veto) and KiroLex declares `capabilities: {}` so
       // reads never route through it. For that case the error is reported as-is.
+      /**
+       * **本机连不上模型服务**（`dispatch failure` / `dns error` / `NoToken` …，`netOffline.ts`）——「发票」那次断网 6 分钟：
+       * 连着两次被判成「历史坏了」换了后端会话，新会话又用错了模型，一路换下去，消息最后悬空。断网时换会话、换模型都没用。
+       * 所以：不计失败次数、不判 poisoned、不换后端会话；会话上说「网络断开，恢复后自动重发」，按退避探测网络，
+       * 回来了把这条重发**一次**（这一轮出过字 / 跑过工具的不重发，同 planRetry）。等的时候按停止 → 报「没发出去」，渲染端给「重发」。
+       */
+      const offlineText = `${err?.message || ''}${detail}`;
+      if (engineOf(entry.profile) === 'kiro' && !ownsHandOver && classifyWithCliLog(offlineText, cliWhy) === 'offline') {
+        const resendKey = `${sessionId}|${display?.messageId || ''}`;
+        const producedText = !!(entry.textThisTurn || entry.assistantBuf);
+        const toolsRan = entry.toolsThisTurn || 0;
+        if (offlineResendAllowed({ producedText, toolsRan, alreadyResent: netResentPrompts.has(resendKey) })) {
+          const wait = { cancelled: false };
+          /*
+            **等网络的整段时间里会话算占用**：内层 finally 已经把 busy 清掉了，不占住的话空闲回收（ensureExecutorCapacity / canEvict）
+            会把这个执行器当空闲的收掉，网络回来也没得重发；界面 / 等待退出也会当它空闲。用发送准备的那个占位（sendPrepHolds），
+            busyReasonFor / getBusySessions 看 netWaits。结束（回来了 / 你停了 / 会话没了）统一放开。
+          */
+          const releaseNetHold = sendPrepHolds.hold(sessionId);
+          netWaits.set(sessionId, wait);
+          emitSessionBusy(sessionId);
+          let back: 'online' | 'cancelled';
+          try {
+            back = await waitForNetwork(sessionId, entry.profile, 'prompt', cliWhy ? `${offlineText} | kiro-cli: ${cliWhy}` : offlineText, {
+              cancelled: () => wait.cancelled || !sessionClients.has(sessionId) || deletedSessionIds.has(sessionId),
+              onWait: (ms) => emitNetStatus(sessionId, true, offlineWaitText(ms)),
+            });
+          } finally {
+            if (netWaits.get(sessionId) === wait) netWaits.delete(sessionId);
+            releaseNetHold();
+            emitNetStatus(sessionId, false);
+            emitSessionBusy(sessionId);
+          }
+          if (back === 'cancelled') throw new Error(offlineUnsentText('stopped', offlineText));
+          logger.info('prompt', `网络恢复，自动重发一次 sessionId=${sessionId}`);
+          netResentPrompts.add(resendKey);
+          try {
+            return await sendPromptOnce(sessionId, prompt, projectId, display, _model, attempt + 1);
+          } finally {
+            netResentPrompts.delete(resendKey);
+          }
+        }
+        logger.warn('net', netOfflineLine(sessionId, offlineText, 'prompt') + ` (not resending: produced=${producedText} tools=${toolsRan} resent=${netResentPrompts.has(resendKey)})`);
+        /* 恢复后重发过一次又断了：照实报「没发出去」（渲染端给「重发」）；这一轮已经出过东西的照原样报错 */
+        if (netResentPrompts.has(resendKey)) throw new Error(offlineUnsentText('still-offline', offlineText));
+        throw err;
+      }
       /* 这条后端对话又坏了一次 —— 连着到阈值就当它毒了（判据在 `staleVerdict`） */
       const failKey = entry.cliSessionId || '';
       const streak = (cliFailStreak.get(failKey) || 0) + 1;
@@ -14237,7 +14598,20 @@ ${hint}` : ''}` };
     reason?: 'user',
   ) => {
     const entry = sessionClients.get(sessionId);
+    /* 正在等网络回来（断网，netOffline.ts）：按停止 = 不等了，那条消息回到可重发状态（sendPromptOnce 报「没发出去」） */
+    const netWait = netWaits.get(sessionId);
+    if (netWait) {
+      netWait.cancelled = true;
+      logger.info('net', `[net] wait stopped by user sessionId=${sessionId}`);
+      return { idle: true, stoppedNetWait: true };
+    }
     if (!entry) return { idle: true };
+    /* 重建历史在等网络：停的是这次等待（这次发送不发、报「没发出去」），不是放弃重建 —— 见 netOffline.stopRoute */
+    if (stopRoute({ promptNetWaiting: false, priming: !!entry.priming, primeNetWaiting: !!entry.primeNetWaiting }) === 'stop-prime-net-wait') {
+      entry.primeNetWaitStopped = true;
+      logger.info('net', `[net] prime network wait stopped by user sessionId=${sessionId}`);
+      return { idle: false, stoppedNetWait: true };
+    }
     /*
       **压缩中按停止 = 放弃等待**（/compact 那一轮已经结束，kiro 还在后台压，`compactWait.ts` `stopCompactWait`）：
       照常放行排队的消息、界面恢复空闲。没有一轮在跑，不发 cancel、也不算打断了一轮（渲染端看 `stoppedCompact`）。
@@ -16548,6 +16922,7 @@ ${hint}` : ''}` };
       const cliCwd = sessionCwd(profile, nextLocalDir);
       const localTools = await ensureLocalTools(sessionId, profile, nextLocalDir);
       const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
+      armKiroModelAlign(client, sessionId);
       try {
         await client.connect();
         /* 远端没有你选的模型（pickRemoteModel 挑了备用的）：连上了才说，说的是实际起来的那个 */
@@ -16847,6 +17222,7 @@ ${hint}` : ''}` };
     /* 换执行器 = 换 ssh = 换隧道：本地工具要重新备一次（token 和端口都跟着这次启动） */
     const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
     const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
+    armKiroModelAlign(client, sessionId);
     try {
       await client.connect();
       await withLoadTimeout(client.loadSession(cliSessionId, cwd), loadTimeoutFor(profile.remote));
@@ -16973,6 +17349,7 @@ ${hint}` : ''}` };
     /* 换执行器 = 换 ssh = 换隧道：本地工具要重新备一次（token 和端口都跟着这次启动） */
     const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
     const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
+    armKiroModelAlign(client, sessionId);
     try {
       await client.connect();
       const created = await client.newSession(live.cwd);
@@ -22204,6 +22581,8 @@ function getBusySessions(): BusySession[] {
   const turns = new Set<string>([...attachingSessions, ...reconfiguringSessions]);
   /* 后端自己起的那一轮（autonomousTurn.ts）也是在跑的一轮：等待退出要等它收尾落盘 */
   for (const [id, e] of sessionClients) if (e.busy || e.autonomous) turns.add(id);
+  /* 在等网络回来自动重发的那一条也是没跑完的一轮 */
+  for (const id of netWaits.keys()) turns.add(id);
   return collectBusySessions({
     turns,
     scheduleRuns: schedulesInFlight.values(),
