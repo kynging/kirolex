@@ -20,7 +20,8 @@ import { useLang, useT } from '../hooks/useLang';
 import { ContextReminder } from './ContextReminder.tsx';
 import { displayTitle, shownIn } from '../i18n';
 import { pickVariant } from '../../main/uiText.ts';
-import { engineCanSteer, steerFailureReasonKey } from '../steerRoute';
+import { busyEnterKind, engineCanSteer, steerFailureReasonKey } from '../steerRoute';
+import { queueUpMode, queueUpTitleKey } from '../queueSteer.ts';
 import { noteEngineSwitchResult } from '../engineSwitch';
 // 往输入框交接文本的语义：取走一次就清（见那个模块开头那段）
 import { shouldApplyHandoff } from '../handoffDraft';
@@ -2466,6 +2467,10 @@ const QueueStack = memo<{
   onCancelQueuedMessage: (queueId: string) => void;
   onEditQueuedMessage: (queueId: string, content: string) => void;
   onMoveQueuedMessage: (queueId: string, direction: -1 | 1) => void;
+  /** 第一条的 ↑：插进正在进行的这一轮（App `handleSteerQueuedMessage`，和忙时 Enter 同一套 steer 路由） */
+  onSteerQueuedMessage?: (queueId: string) => void;
+  /** 第一条的 ↑ 能不能 steer 要看的（`queueUpMode`）：这一轮在跑、正在重建历史、引擎能不能插进当前这一轮 */
+  steerState?: { running: boolean; rebuilding: boolean; enterKind: 'steer' | 'handoff' | 'queue'; steering?: boolean };
   /** Whether the whole queue will be sent as ONE merged turn (Settings toggle). */
   mergeQueued: boolean;
   /** 新建的会话引擎还没就绪：标题换成「排队中，<引擎> 就绪后自动发出」（引擎名） */
@@ -2474,7 +2479,7 @@ const QueueStack = memo<{
   waitingForConnection?: boolean;
   /** 压缩还在后台跑（主进程 compactWait.ts）：标题换成「正在压缩上下文，完成后自动发送」 */
   compacting?: boolean;
-}>(({ queuedMessages, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, mergeQueued, waitingForEngine, waitingForConnection, compacting }) => {
+}>(({ queuedMessages, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, onSteerQueuedMessage, steerState, mergeQueued, waitingForEngine, waitingForConnection, compacting }) => {
   const t = useT();
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
@@ -2501,6 +2506,16 @@ const QueueStack = memo<{
         {queuedMessages.map((item, index) => {
           /* 别的会话发来的（📨）：显示来源标签 + 正文，不露原始来源标记；编辑只改正文，保存时 App 把来源那一行原样接回去（`rejoinQueueEdit`） */
           const view = queueCardView(item.content);
+          /* 第一条的 ↑ 是 steer（插不进去时置灰、title 说原因），第 2 条以后是上移一位 */
+          const upMode = queueUpMode({
+            index,
+            running: !!steerState?.running && !!onSteerQueuedMessage,
+            rebuilding: !!steerState?.rebuilding,
+            compacting: !!compacting,
+            connecting: !!waitingForConnection || !!waitingForEngine,
+            enterKind: steerState?.enterKind ?? 'queue',
+            steering: !!steerState?.steering,
+          });
           return (
           <div key={item.id} className={`queue-card${view.from ? ' from-session' : ''}`}>
             <span className="queue-card-order">{index + 1}</span>
@@ -2559,12 +2574,21 @@ const QueueStack = memo<{
               ) : (
                 <>
                   {/* 都写 `type="button"`：`<button>` 默认是 submit，哪天被包进 `<form>` 点一下就成了提交 */}
-                  <button
-                    type="button"
-                    onClick={() => onMoveQueuedMessage(item.id, -1)}
-                    disabled={index === 0}
-                    title={t('Move up one')}
-                  >↑</button>
+                  {index === 0 ? (
+                    <button
+                      type="button"
+                      className="queue-card-steer"
+                      onClick={() => onSteerQueuedMessage?.(item.id)}
+                      disabled={upMode !== 'steer'}
+                      title={t(queueUpTitleKey(upMode, item.attachments.length > 0))}
+                    >↑</button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onMoveQueuedMessage(item.id, -1)}
+                      title={t('Move up one')}
+                    >↑</button>
+                  )}
                   <button
                     type="button"
                     onClick={() => onMoveQueuedMessage(item.id, 1)}
@@ -4236,6 +4260,12 @@ interface ChatAreaProps {
   onCancelQueuedMessage: (queueId: string) => void;
   onEditQueuedMessage: (queueId: string, content: string) => void;
   onMoveQueuedMessage: (queueId: string, direction: -1 | 1) => void;
+  /** 排队第一条的 ↑：插进正在进行的这一轮（steer） */
+  onSteerQueuedMessage?: (queueId: string) => void;
+  /** 正在后台重建历史（`isRebuildingHistory`）：第一条的 ↑ 置灰、说「完成后自动发送」 */
+  rebuildingHistory?: boolean;
+  /** 这条会话有一条排队卡片的 steer 正在等结果：第一条的 ↑ 置灰、说「等它有结果再点」 */
+  queueSteering?: boolean;
   importableSessions: { id: string; title: string }[];
   contextLinks: { sourceId: string; sourceTitle: string }[];
   onToggleContextSource: (sourceSessionId: string) => void;
@@ -4404,6 +4434,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onFailedSteer,
   onEditQueuedMessage,
   onMoveQueuedMessage,
+  onSteerQueuedMessage,
+  rebuildingHistory = false,
+  queueSteering = false,
   importableSessions,
   contextLinks,
   onToggleContextSource,
@@ -4873,6 +4906,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   type EngineSelect = { current: string; options: Array<{ value: string; name: string }> };
   /** 模型清单（`current`/`options`）+ effort + 权限模式 —— 三样都来自适配器的 configOptions。 */
   const [engineModels, setEngineModels] = useState<(EngineSelect & { effort?: EngineSelect | null; mode?: EngineSelect | null; /** Codex 的协作模式（default / plan） */ plan?: EngineSelect | null; /** 忙时 Enter 交给谁（main/busyEnterCaps.ts） */ busyEnter?: string }) | null>(null);
+  /* 排队第一条的 ↑ 能不能 steer（`queueUpMode`）：引擎能不能插进当前这一轮按能力声明（和忙时 Enter 同一个 `busyEnterKind`） */
+  const queueSteerState = React.useMemo(
+    () => ({ running: isStreaming, rebuilding: rebuildingHistory, enterKind: busyEnterKind(engine, engineModels?.busyEnter), steering: queueSteering }),
+    [isStreaming, rebuildingHistory, engine, engineModels?.busyEnter, queueSteering],
+  );
   /*
     **忙 / 失败原因按会话记**（sessionRequestStatus.ts）：在 A 发起切换、等待期间这一格换成 B，A 的结果（尤其是失败）
     写回 A，不落到 B 的模型栏上；切回 A 时 A 的状态原样回来。界面只读当前会话那一份。
@@ -6472,6 +6510,8 @@ ${t('Click to see what it is doing')}`}
           onCancelQueuedMessage={onCancelQueuedMessage}
           onEditQueuedMessage={onEditQueuedMessage}
           onMoveQueuedMessage={onMoveQueuedMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
+          steerState={queueSteerState}
           mergeQueued={mergeQueuedMessages}
           waitingForEngine={startup && startup.stage !== 'ready' ? engineDisplayName(startup.engine) : undefined}
           waitingForConnection={waitingForConnection}

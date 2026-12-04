@@ -45,7 +45,8 @@ import { MEMORY_FULL_INTERVAL_DEFAULT, normalizeMemoryFullInterval } from '../ma
 import { autoCompactNoteKind, COMPACT_WAIT_MAX_MS, type CompactFinishedBy } from '../main/compactWait.ts';
 import { AUTO_COMPACT_DEFAULT_PCT, compactCommandFor, normalizeAutoCompactPct, stepAutoCompact, type AutoCompactTrack } from '../main/contextReminder.ts';
 import { recoverPendingHandoffs, requeueFailedHandoff } from './handoffRequeue';
-import { busyEnterKind, busyEnterLogMode, busyEnterRoute, cacheableBusyEnter, composerRunning, enterRoute, resolveBusyEnter, steerFailureRoute, steerPayload, withAfterRebuild } from './steerRoute';
+import { busyEnterKind, busyEnterLogMode, busyEnterRoute, cacheableBusyEnter, composerRunning, enterRoute, isRebuildingHistory, resolveBusyEnter, steerFailureReasonKey, steerFailureRoute, steerPayload, withAfterRebuild } from './steerRoute';
+import { QueueSteerHold, queueSteerFailureKey, queueSteerOutcome, restoreQueuedAfterSteer, takeQueuedForSteer } from './queueSteer.ts';
 import { type ProfileSyncEntry } from '../main/profileSync.ts';
 import { carryControlMark, controlMessageId, isControlMessageId, type MarkOrigin } from '../main/controlSessions';
 import { isKirolexNote } from '../main/kirolexNote.ts';
@@ -4178,6 +4179,73 @@ const App: React.FC = () => {
     }));
   }, [currentSessionId]);
 
+  /**
+   * **排队卡片第一条的 ↑：插进当前这一轮**（`queueSteer.ts`）。判据和忙时 Enter 同一套（压缩中 / `busyEnterKind` / `busyEnterRoute`），
+   * 发的也是同一个 `steerMessage`（附件按 `steerPayload` 写进文字，粘贴块先展开）。插进去了就从队列里拿掉、按 steer 消息显示；
+   * 别的会话 / 控制入口发来的（📨）正文带着来源那一行原样发，steer 的 id 照样带标记（`carryControlMark`），发起方照样认回复。
+   * 点了先从队列拿掉（等结果期间自动发送不会再发它一遍）；没插进去就放回原位，会话上说一句原因 —— 不改走别的路、不标红、不丢。
+   */
+  /*
+    排队卡片的 steer 在等结果：这条会话的队列先不自动发送（`QueueSteerHold`），处理完叫醒排空（queueRetryTick）；
+    同一条会话同一时刻只有一条在插（`queueSteeringIds` 让第一条的 ↑ 置灰说明原因）—— 两条一起等、先后失败放回时会颠倒顺序。
+  */
+  const queueSteerHoldRef = useRef(new QueueSteerHold());
+  const [queueSteeringIds, setQueueSteeringIds] = useState<string[]>([]);
+  const handleSteerQueuedMessage = useCallback(async (queueId: string, paneSid?: string) => {
+    const sid = paneSid || currentSessionId;
+    if (!sid) return;
+    /* 和忙时 Enter 同一行日志（`[prompt] busy-enter … route=… reason=queue-card…`） */
+    const logBusyEnterLine = (sessionId: string, route: 'steered' | 'handoff' | 'failed', reason: string) => {
+      const engine = mainEngineRef.current[sessionId] || sessions.find((s) => s.id === sessionId)?.engine;
+      window.kiroApi.logBusyEnter?.({ sessionId, engine: engine || 'kiro', mode: busyEnterLogMode(engine, busyEnterRef.current[sessionId]), route, reason });
+    };
+    const fail = (reason: string) => {
+      logBusyEnterLine(sid, 'failed', `queue-card-${reason}`);
+      const key = queueSteerFailureKey(reason);
+      const why = key === queueSteerFailureKey() ? ` (${tRef.current(steerFailureReasonKey(reason))})` : '';
+      noteSessionLocally(sid, tRef.current(key) + why);
+    };
+    if (queueSteerHoldRef.current.held(sid)) { fail('steering'); return; }
+    queueSteerHoldRef.current.hold(sid);
+    try {
+      setQueueSteeringIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]));
+      if (loopingIds.includes(sid)) { fail('looping'); return; }
+      if (compactingRef.current.has(sid) || busyBySessionRef.current[sid] === 'compacting') { fail('unsupported'); return; }
+      if (!composerRunning(streamingIds.includes(sid), busyBySessionRef.current[sid])) { fail('idle'); return; }
+      const steerEngine = sessions.find((s) => s.id === sid)?.engine;
+      const enterKind = busyEnterKind(steerEngine, await busyEnterFor(sid, steerEngine));
+      const busyRoute = busyEnterRoute({ busy: busyBySessionRef.current[sid], canSteer: enterKind === 'steer' });
+      if (busyRoute === 'after-rebuild') { fail('priming'); return; }
+      if (busyRoute === 'queue') { fail('unsupported'); return; }
+
+      const taken = takeQueuedForSteer(queuesBySessionRef.current[sid] || [], queueId);
+      if (!taken || taken.item.afterRebuild) return;   // 已经被自动发走 / 撤回了
+      const item = taken.item;
+      queuesBySessionRef.current = { ...queuesBySessionRef.current, [sid]: taken.queue };
+      setQueuesBySession((prev) => ({ ...prev, [sid]: (prev[sid] || []).filter((i) => i.id !== queueId) }));
+      const content = (item.pastes?.length ? expandPastes(item.content, item.pastes) : item.content).trim();
+      let res: { steered: boolean; reason?: string };
+      try {
+        res = await steerMessage(content, sid, { attachments: item.attachments, sendText: steerPayload(content, item.attachments), msgId: carryControlMark(item.id, 'steer') });
+      } catch {
+        res = { steered: false, reason: 'ipc-error' };
+      }
+      const outcome = queueSteerOutcome(res);
+      if (outcome === 'steered') { logBusyEnterLine(sid, 'steered', 'queue-card'); return; }
+      /* 这一轮刚好结束、适配器自己起了一轮：消息已经在它手里（主进程把那一轮认成这条的），不放回去 */
+      if (outcome === 'handed-off') { logBusyEnterLine(sid, 'handoff', 'queue-card'); return; }
+      /* 先写进 ref 再放开：排空 effect 下一次跑时看到的就是放回原位的队列 */
+      const restored = restoreQueuedAfterSteer(queuesBySessionRef.current[sid] || [], taken);
+      queuesBySessionRef.current = { ...queuesBySessionRef.current, [sid]: restored };
+      setQueuesBySession((prev) => ({ ...prev, [sid]: restoreQueuedAfterSteer(prev[sid] || [], taken) }));
+      fail(res.reason || 'failed');
+    } finally {
+      queueSteerHoldRef.current.release(sid);
+      setQueueRetryTick((n) => n + 1);
+      if (!queueSteerHoldRef.current.held(sid)) setQueueSteeringIds((prev) => prev.filter((x) => x !== sid));
+    }
+  }, [currentSessionId, sessions, loopingIds, streamingIds, busyEnterFor, steerMessage]);
+
   const handleMoveQueuedMessage = useCallback((queueId: string, direction: -1 | 1, paneSid?: string) => {
     const sid = paneSid || currentSessionId;
     if (!sid) return;
@@ -4226,6 +4294,8 @@ const App: React.FC = () => {
         // this drain would fire and slip a queued message between two loop turns.
         loopingIds.includes(sessionId) ||
         queueSendingRef.current.has(sessionId) ||
+        /* 排队卡片的 steer 还在等结果：等它放回原位 / 拿掉再发，不然后面那条会越过它 */
+        queueSteerHoldRef.current.held(sessionId) ||
         /* 上一次没发出去，还在退避期内（远端连不上时不再每次渲染都去捅 attach → preflight） */
         queueBackoffRef.current.blocked(sessionId, Date.now()) ||
         /* 正在自动重发被打断的那一轮：等它发出去，排队的跟在后面（否则会把没答的问题顶掉） */
@@ -4849,6 +4919,9 @@ const App: React.FC = () => {
         onFailedSteer={(msgId, action) => handleFailedSteer(msgId, action, sid || undefined)}
         onEditQueuedMessage={(queueId, content) => handleEditQueuedMessage(queueId, content, sid || undefined)}
         onMoveQueuedMessage={(queueId, direction) => handleMoveQueuedMessage(queueId, direction, sid || undefined)}
+        onSteerQueuedMessage={(queueId) => { void handleSteerQueuedMessage(queueId, sid || undefined); }}
+        rebuildingHistory={!!sid && isRebuildingHistory(busyBySession[sid])}
+        queueSteering={!!sid && queueSteeringIds.includes(sid)}
         importableSessions={sessions
           .filter((s) => s.id !== sid && !s.id.startsWith('pending_') && !s.archived)
           .map((s) => ({ id: s.id, title: s.title }))}
