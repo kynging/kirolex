@@ -111,7 +111,9 @@ describe('渲染端按「最后一条用户消息」找这一轮边界的地方�
     assert.match(body, /current\[index\]\.role === 'user' && !isKirolexNote\(current\[index\]\)/);
   });
   test('重跑找不到原 id 时退回「最近一条用户消息」（rerunFromMessage）', () => {
-    assert.match(A, /if \(current\[i\]\.role === 'user' && !current\[i\]\.steer && !isKirolexNote\(current\[i\]\)\) \{ targetIndex = i; break; \}/);
+    /* 退回的那段挪进了 turnRecovery.rerunTargetIndex（rerunFromMessage 调它；自动恢复用 strict 不退回） */
+    assert.match(A, /rerunTargetIndex\(current, messageId, \{ strict \}\)/);
+    assert.match(read('src', 'renderer', 'turnRecovery.ts'), /if \(msgs\[i\]\.role === 'user' && !msgs\[i\]\.steer && !isKirolexNote\(msgs\[i\]\)\) \{ idx = i; break; \}/);
   });
   test('重跑时「后面还有你的消息」才要确认（handleRerunMessage）', () => {
     assert.match(read('src', 'renderer', 'App.tsx'), /laterRecords\.some\(\(message\) => message\.role === 'user' && !isKirolexNote\(message\)\)/);

@@ -141,7 +141,7 @@ describe('接线', () => {
   test('同一个 id 原样重发不截记录：切换提示和「重发了这条消息」留在会话里', () => {
     const at = hook.indexOf('const rerunFromMessage = useCallback');
     const fn = hook.slice(at, hook.indexOf('rerunFromMessageRef.current = rerunFromMessage', at));
-    assert.ok(fn.includes('if (!override?.sameId) await window.kiroApi.rewriteTranscript(sid, storedRetained);'), '不截记录');
+    assert.ok(fn.includes('if (!override?.sameId) await window.kiroApi.rewriteTranscript(sid, storedRetained, { cutAt: target.id });'), '不截记录');
     assert.ok(fn.includes('if (override?.sameId) mutateSessionMessages(sid, () => [...retained, ...current.slice(targetIndex + 1).filter((m) => isKirolexNote(m))]);'), '界面上留着这条之后的提示');
   });
   test('普通中断按来源决定放不放回输入框', () => {

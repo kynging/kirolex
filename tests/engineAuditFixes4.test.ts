@@ -140,7 +140,8 @@ describe('2.1 一轮结束 / 停止 / 断线时收掉还挂着的权限卡片', 
     assert.match(slice(ACP, 'const stopLoop = useCallback(', 600), /removeStreaming\(sessionId\);\s*dropPermissionCardIfEnded\(sessionId\);/);
     assert.match(ACP, /removeStreaming\(sessionForCancel\);\s*dropPermissionCardIfEnded\(sessionForCancel\);/);
     assert.match(ACP, /\.endAdopted\) \{\s*removeStreaming\(sid\);\s*dropPermissionCardIfEnded\(sid\);/);
-    assert.match(slice(ACP, 'const rerunFromMessage = useCallback(', 1200), /removeStreaming\(sid\);\s*dropPermissionCardIfEnded\(sid\);/);
+    /* 重跑前取消挪到了「先让主进程记下被取代」之后（resendSingleOwner.test.ts 守着这个顺序），离函数开头远了 */
+    assert.match(slice(ACP, 'const rerunFromMessage = useCallback(', 4000),/removeStreaming\(sid\);\s*dropPermissionCardIfEnded\(sid\);/);
     assert.match(slice(ACP, 'const removeDisconnected = window.kiroApi.onDisconnected(', 600), /setPermissionRequests\(\(current\) => withoutPermissionCard\(current, sid\)\)/);
   });
 

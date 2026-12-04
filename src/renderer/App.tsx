@@ -243,7 +243,7 @@ declare global {
       forkBackendForEdit?: (sessionId: string, keepIds: string[]) => Promise<{ mode: 'none' | 'fork' | 'fresh' | 'snapshot' | 'fallback'; reason?: string; newId?: string }>;
       newBackendSession?: (sessionId: string) => Promise<{ ok: boolean; newId?: string; error?: string }>;
       rollbackToMessage?: (sessionId: string, messageId: string) => Promise<{ ok: boolean; removed?: number; backupDir?: string; swapped?: boolean; error?: string; messages?: { id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }[] }>;
-      rewriteTranscript: (sessionId: string, messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }>) => Promise<{ ok: boolean }>;
+      rewriteTranscript: (sessionId: string, messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }>, opts?: { cutAt?: string }) => Promise<{ ok: boolean }>;
       listDurableSessions: () => Promise<{ id: string; title: string; projectId?: string; model?: string; createdAt: number; updatedAt: number; archived: boolean; pinned?: boolean; crossDevice?: boolean; remoteHost?: string; remoteId?: string; remoteMissing?: boolean }[]>;
       listSessions: () => Promise<any>;
       listKiroAgents: (machine?: string) => Promise<{ agents: Array<{ name: string; isDefault: boolean; source: 'built-in' | 'global' | 'local' }>; error?: string }>;
@@ -520,6 +520,11 @@ declare global {
       /** Is a turn running for this chat right now, and what has it produced? Lets a reloaded
        *  window adopt a turn that never stopped instead of resending the question. */
       peekTurn?: (sessionId: string) => Promise<{ live: boolean; messageId: string | null; text: string; startedAt: number | null }>;
+      /** 同一轮只许一条重发路径（main `resendLedger.ts`）：发起前先问主进程 */
+      resendGate?: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun', opts?: { claim?: boolean }) => Promise<{ verdict: 'granted' | 'main-owned' | 'held' | 'answered' | 'started'; sameId: boolean; status: string }>;
+      /** `liveTurn`：主进程这会儿正在跑原来那条的一轮（例如它自己的自动重发已经交出去了） */
+      resendNote?: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun', newId?: string) => Promise<{ ok: boolean; liveTurn?: boolean }>;
+      resendRelease?: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun') => Promise<{ ok: boolean }>;
       /** 这条会话的斜杠命令表（后端推过的原样那份），窗口重载后靠它补回来。 */
       sessionCommands?: (sessionId: string) => Promise<{ commands: any[] }>;
       onDisconnected: (callback: (data?: any) => void) => () => void;

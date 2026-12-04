@@ -10,6 +10,7 @@ import { lagPhases, yieldToLoop } from './mainLag.ts';
 import { parseTranscriptText, parseTranscriptTextChunked } from './transcriptParse.ts';
 import { carryReplyMarks, completedReplyInText, messageIdStatusInText, type MessageIdStatus } from './promptDedupe.ts';
 import { carryBackendAnchors, remapAnchorsToFork } from './editFork.ts';
+import { planTranscriptRewrite } from './transcriptRewrite.ts';
 import type { QuestionCard } from './elicitation.ts';
 import type { SessionCost } from './sessionCost.ts';
 import type { TurnUsage } from './turnUsage.ts';
@@ -965,11 +966,32 @@ export function remapBackendAnchors(id: string, keepIds: Iterable<string>, oldId
   return r.changed;
 }
 
+/**
+ * 整份重写前对着盘上那份把关（判据在 `transcriptRewrite.planTranscriptRewrite`）：盘上 replyComplete 的回复内容不许被改写，
+ * 盘上比这份列表更新的消息不许丢（截断点 `cutAt` 之后的除外）—— 两条重发并发时渲染层那份列表会错位，见那里的实测。
+ * 记一行前后条数和丢掉的 id；改写完整回复的记 WARN。
+ */
+function guardedRewriteList(id: string, onDisk: string, beforeIds: ReadonlySet<string>, messages: StoredMessage[], opts?: { cutAt?: string }): StoredMessage[] {
+  /* 逐行原样（不并 steer / 消耗补记事件）：保住的那几行要原样写回去 */
+  const diskMsgs: StoredMessage[] = [];
+  for (const line of onDisk.split('\n')) {
+    if (!line.trim()) continue;
+    try { const m = JSON.parse(line) as StoredMessage; if (m && typeof m === 'object' && !beforeIds.has(m.id)) diskMsgs.push(m); } catch { /* torn line */ }
+  }
+  const plan = planTranscriptRewrite(diskMsgs, messages, opts);
+  if (plan.protectedComplete.length) {
+    logger.warn('transcript', `rewrite sessionId=${id}: 盘上已完整收尾的回复内容和渲染层不同，保留盘上的 ids=${plan.protectedComplete.join(',')}`);
+  }
+  logger.info('transcript', `rewrite sessionId=${id} before=${diskMsgs.length} after=${plan.kept.length}`
+    + ` dropped=[${plan.dropped.join(',')}]${plan.keptNewer.length ? ` keptNewer=[${plan.keptNewer.join(',')}]` : ''}${plan.restoredReplies.length ? ` restored=[${plan.restoredReplies.join(',')}]` : ''}${plan.restoredUsers.length ? ` restoredUsers=[${plan.restoredUsers.join(',')}]` : ''}${opts?.cutAt ? ` cutAt=${opts.cutAt}` : ''}`);
+  return plan.kept;
+}
+
 /** Atomically overwrite the transcript with exactly the given messages. Robust
  *  alternative to truncateTranscriptBefore for edit-and-rerun: the renderer knows
  *  precisely which messages to retain, so no id lookup (which fails for un-persisted
  *  messages like mid-turn steers) is needed. */
-export function rewriteTranscript(id: string, messages: StoredMessage[]): void {
+export function rewriteTranscript(id: string, messages: StoredMessage[], opts?: { cutAt?: string }): void {
   refuseAdvancedOnlyWrite(id);
   ensureDir(id);
   const file = transcriptPath(id);
@@ -980,6 +1002,7 @@ export function rewriteTranscript(id: string, messages: StoredMessage[]): void {
   */
   const at = Number(readRecord(id)?.clearedAt);
   const before: string[] = [];
+  const beforeIds = new Set<string>();
   if (Number.isFinite(at) && at > 0 && fs.existsSync(file)) {
     // 渲染端缓存若还装着水位线之前的消息（例如自动清理时界面没清屏），它们已经在 messages 里，别写两遍
     const given = new Set(messages.map((m) => m.id));
@@ -988,13 +1011,15 @@ export function rewriteTranscript(id: string, messages: StoredMessage[]): void {
       try {
         const m = JSON.parse(line) as StoredMessage;
         const ts = Number(m.ts);
-        if (Number.isFinite(ts) && ts <= at && !given.has(m.id)) before.push(line);
+        if (Number.isFinite(ts) && ts <= at && !given.has(m.id)) { before.push(line); beforeIds.add(m.id); }
       } catch { /* torn line */ }
     }
   }
   /* 回复的去重标记（replyTo / replyComplete）以盘上为准补回去 —— 渲染层那一份可能没带（`carryReplyMarks`） */
   let onDisk = '';
   try { onDisk = fs.readFileSync(file, 'utf-8'); } catch { /* 还没有这份文件 */ }
+  /* 盘上完整收尾的回复不改、盘上比这份列表更新的不丢（截断点 `cutAt` 之后的除外，见 `guardedRewriteList`） */
+  messages = guardedRewriteList(id, onDisk, beforeIds, messages, opts);
   /* 分叉锚点同样以盘上为准补回去（`editFork.carryBackendAnchors`） */
   const kept = carryBackendAnchors(onDisk, carryReplyMarks(onDisk, messages));
   const body = [...before, ...kept.map((m) => JSON.stringify(m))].join('\n');

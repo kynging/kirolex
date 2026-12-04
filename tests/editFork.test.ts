@@ -140,7 +140,7 @@ describe('接线（源码扫描）', () => {
     const r = A.slice(A.indexOf('const rerunFromMessage = useCallback('), A.indexOf('const rerunFromMessage = useCallback(') + 9000);
     const fork = r.indexOf('window.kiroApi.forkBackendForEdit?.(sid, storedRetained.map((m) => m.id))');
     assert.ok(fork > 0);
-    assert.ok(fork < r.indexOf('await window.kiroApi.rewriteTranscript(sid, storedRetained);'), '必须在截短之前（主进程按没截短的记录找分叉点）');
+    assert.ok(fork < r.indexOf('await window.kiroApi.rewriteTranscript(sid, storedRetained, { cutAt: target.id });'), '必须在截短之前（主进程按没截短的记录找分叉点）');
     assert.match(r, /if \(!override\?\.carryMark && wantsEditFork\(sessionsRef\.current\.find\(\(s\) => s\.id === sid\)\?\.engine\)\)/);
   });
   test('主进程：fork → load → 换 cliSessionId、写记录、标上下文已建立、设回模型；fresh 换新后端；其余说一句', () => {

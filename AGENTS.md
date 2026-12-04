@@ -118,6 +118,7 @@ docs/            设计文档（§1）
 | `src/main/busySessions.ts` | `collectBusySessions`：忙的理由 `turn` / `schedule` / `revise` / `queued`；`blocksQuit`：只有 `queued` 不挡退出 |
 | `src/main/staleSession.ts` | `staleVerdict`：裸 `Internal error` 之后是重建执行器还是报错 |
 | `src/main/promptRetry.ts` | `planRetry`：只对瞬时传输错误自动重发；**已经出过文字或跑过任何工具就不重发**（避免重复副作用） |
+| `src/main/resendLedger.ts` | 同一轮被打断后只许一条重发路径（按 sessionId + 用户消息 id）：`decideResendGate`；IPC `acp:resend-gate / resend-note / resend-release`。主进程还在处理这一条（`promptsInFlight`）时渲染层自动恢复只接管 / 让位；放行时盘上还没开始做就沿用原 id（sameId） |
 | `src/main/transientError.ts`、`reachability.ts` | 错误分类、断路器 |
 | `src/main/modelAvailability.ts`、`modelMeta.ts`、`renderer/modelList.ts` | 模型清单 / 可用性 / 倍率缓存 |
 | `src/main/kiroAgentList.ts`、`kiroConfig.ts`、`skillDoc.ts`、`subagents.ts` | `~/.kiro/agents` 等 kiro 配置的读写 |
@@ -346,6 +347,7 @@ docs/            设计文档（§1）
 - `promptRetry.ts` 的 `planRetry`：只要这一轮**已经出过文字或跑过任何工具**就不自动重发。
 - 定时任务 / 循环轮次是**先记账（落盘）再发送**（`runScheduledJob`、`loopStore.beginRound`），崩溃后不会无限重跑。
 - 重载后的轮次恢复是**先接管活着的那一轮**，确认死了才重发（`turnRecovery.ts`）。
+- 同一轮只许一条重发路径：渲染层恢复 / 重跑发起前先问主进程账本（`resendLedger.ts`）；`rewriteTranscript` 不改盘上 replyComplete 回复的正文、不丢盘上比列表新的消息，只有截断点 `cutAt`（编辑重跑 / 覆盖 / 回滚）之后的才丢（`transcriptRewrite.ts`）。
 
 ### 4.9 其他
 

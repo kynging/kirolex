@@ -100,8 +100,8 @@ describe('接线：控制入口走 Enter 的同一套 handler', () => {
     const acp = read('renderer', 'hooks', 'useAcp.ts');
     // 落盘的待确认 steer 带着 id（启动时才认得出来）
     assert.match(acp, /attachments: s\.attachments \|\| \[\], msgId: s\.msgId \}\)\);/);
-    // 自动重发：要求带标记，重跑那边按被重发的那条算新 id，交给 sendMessage
-    assert.match(acp, /await rerunFromMessageRef\.current\?\.\(target\.id, resendText, \{ carryMark: true \}, sid\);/);
+    // 自动重发：要求带标记；沿用原 id（sameId）发的就是原来那条（带着它自己的标记），换 id 的重跑那边按被重发的那条算新 id
+    assert.match(acp, /await rerunFromMessageRef\.current\?\.\(target\.id, resendText, \{ carryMark: true, sameId: true \}, sid\);/);
     assert.match(acp, /const carried = override\?\.carryMark \? carryControlMark\(target\.id, 'user'\) : undefined;/);
     assert.match(acp, /\.\.\.\(carried \? \{ messageId: carried \} : \{\}\)/);
     assert.match(acp, /const userMessageId = display\?\.messageId \|\| `user_/);

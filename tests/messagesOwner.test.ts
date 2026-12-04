@@ -26,5 +26,5 @@ test('主进程：要保留的消息一条都不属于这条会话就拒绝重�
   const at = M.indexOf("ipcMain.handle('acp:rewrite-transcript'");
   const body = M.slice(at, at + 2000);
   assert.match(body, /if \(known === 0\)/);
-  assert.ok(body.indexOf('if (known === 0)') < body.indexOf('store.rewriteTranscript(sessionId, next)'));
+  assert.ok(body.indexOf('if (known === 0)') < body.indexOf('store.rewriteTranscript(sessionId, next'));
 });

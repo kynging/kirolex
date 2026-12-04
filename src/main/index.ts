@@ -136,6 +136,7 @@ import { performRollback } from './sessionRollback.ts';
 import { isSafeguardBlock, isCompactCommand, isCompactionSignal, mentionsCompactionFailure, turnFailureCard, safeguardNoteGroup, COMPACT_FAILED_NOTE_GROUP, hasReplyBeyondCompaction, TURN_TEXT_HEAD_MAX } from './safeguardError.ts';
 import { RemotePortRetry } from './remotePortRetry.ts';
 import { planRetry, retriesExhaustedNote, MAX_AUTO_RETRIES, maxRetriesFor } from './promptRetry.ts';
+import { ResendLedger, decideResendGate, resendLogLine, type ResendOrigin } from './resendLedger.ts';
 import { cliErrorContext, trimHugeCliLogs } from './kiroCliLog.ts';
 import { bundleOmitsSessionContent, diagnosticPromptText, writeFailureBundle } from './failureBundle.ts';
 import { hostFor, loadTimeoutFor, type HostOps } from './hostOps.ts';
@@ -7388,6 +7389,21 @@ const wakeHost: WakeHost = {
  */
 /** 按会话 + messageId 正在跑的发送 —— 同一次提交又来一次就合并到这一次（`promptDedupe.ts`）。 */
 const promptsInFlight = new InFlightPrompts<any>();
+/** 同一轮被打断后只许一条重发路径（按会话 + 用户消息 id，见 `resendLedger.ts`）：渲染层自动恢复 / 用户重跑发起前先来问（`acp:resend-gate`）。 */
+const resendLedger = new ResendLedger();
+
+/**
+ * 主进程自动重发前问一句账本：这一条已经被换成新 id 重发了（用户点了重跑 / 渲染层换 id 重跑）→ 让位（返回一个「这一轮被取消」的结果，
+ * 原来那次发送安静收场，渲染层不报错）；否则 null，照常重发。
+ */
+function mainRetryYield(sessionId: string, messageId: string): { stopReason: 'cancelled'; superseded: string } | null {
+  const by = resendLedger.supersededBy(sessionId, messageId);
+  const gate = decideResendGate({ origin: 'main-retry', mainInFlight: true, claim: resendLedger.get(sessionId, messageId), status: 'unanswered', superseded: !!by });
+  if (gate.verdict === 'granted') return null;
+  logger.warn('prompt', resendLogLine('main-retry', sessionId, messageId, by || undefined,
+    'yielded: 这一条已经换成新 id 重发了 —— 主进程不再自动重发'));
+  return { stopReason: 'cancelled', superseded: by || messageId };
+}
 
 /**
  * `sendPromptOnce` 开头那一问：**同一个 messageId 只落盘一次、只发一次**（判据在 `promptDedupe.ts`）。
@@ -13669,6 +13685,18 @@ ${hint}` : ''}` };
         throw err;
       }
     }
+    /*
+      **自动重发真正交出去之前最后问一次账本**（resendLedger.ts）：重发前那段 await（等切换、读历史快照 / 记忆）期间用户点了重跑、
+      这一条已经被换成新 id → 不发。从这里到下面 busy = true 之间没有 await，所以之后才到的「被取代」由渲染层按 liveTurn 停掉这一轮。
+    */
+    if (attempt > 0) {
+      const yielded = mainRetryYield(sessionId, userMessageId);
+      if (yielded) {
+        /* 历史快照没发出去：随行上下文的标记收回（同 acp:prompt 外层那道兜底） */
+        if (entry.rideAlongUnconfirmed) { entry.rideAlongUnconfirmed = false; clearContextEstablished(sessionId); }
+        return yielded;
+      }
+    }
     /* 这一轮收尾时 busy 留给了排在后面的那一轮 —— 最外层 finally 里交棒 */
     let ownsHandOver = false;
     let myTurnSeq = -1;
@@ -14474,8 +14502,12 @@ ${hint}` : ''}` };
         }
         if (made && plan.retry) {
           await new Promise((r) => setTimeout(r, plan.delayMs));
+          /* 同一轮只许一条重发路径：等的时候用户点了重跑 / 这一条被换成新 id 重发了 → 让位（resendLedger.ts） */
+          const yielded = mainRetryYield(sessionId, userMessageId);
+          if (yielded) return yielded;
           logger.info('prompt', `换完后端会话自动重发 sessionId=${sessionId}`
             + ` attempt=${attempt + 1}/${maxRetriesFor(!!entry.profile.remote?.sshHost)}`);
+          logger.info('prompt', resendLogLine('main-retry', sessionId, userMessageId, userMessageId, `attempt=${attempt + 1} after=recreate`));
           return await sendPromptOnce(sessionId, prompt, projectId, display, _model, attempt + 1);
         }
       }
@@ -14490,9 +14522,16 @@ ${hint}` : ''}` };
        * 递增间隔：瞬时故障立刻重试还是同一个结果。
        */
       if (plan.retry) {
+        /* 同一轮只许一条重发路径（resendLedger.ts）：用户已经点了重跑 / 这一条被换成新 id 重发了 → 让位 */
+        const yieldedEarly = mainRetryYield(sessionId, userMessageId);
+        if (yieldedEarly) return yieldedEarly;
         logger.warn('prompt', `自动重发 ${attempt + 1}/${maxRetriesFor(!!entry.profile.remote?.sshHost)}（等 ${plan.delayMs}ms）`
           + ` sessionId=${sessionId}: ${errText.slice(0, 120)}`);
         await new Promise((r) => setTimeout(r, plan.delayMs));
+        const yielded = mainRetryYield(sessionId, userMessageId);
+        if (yielded) return yielded;
+        /* 沿用原来那条用户消息 id（同一轮：不再落盘、不截记录，回复挂在它下面） */
+        logger.info('prompt', resendLogLine('main-retry', sessionId, userMessageId, userMessageId, `attempt=${attempt + 1}`));
         return await sendPromptOnce(sessionId, prompt, projectId, display, _model, attempt + 1);
       }
       /* 压缩那一下失败了、这一轮什么都没出：不留一条空白死轮 —— 会话里放一张带恢复入口的卡片（报错照旧往下报） */
@@ -14560,6 +14599,40 @@ ${hint}` : ''}` };
    * Live state only -- `sessionClients`, never the transcript on disk. A completed turn is
    * already IN the transcript; the whole point here is the part that is not.
    */
+  /**
+   * **同一轮只许一条重发路径**（`resendLedger.ts`）—— 渲染层的自动恢复 / 用户重跑发起前先问这里。
+   * `main-owned`：主进程还在处理这一条（那次 acp:prompt 还没返回，可能正在自动重发）→ 渲染层接管或让位，不 rerun；
+   * `granted` 时 `sameId` 说能不能沿用原 id（盘上这一条还没开始做）。`claim` = 放行就登记（发完调 acp:resend-release）。
+   */
+  ipcMain.handle('acp:resend-gate', (_event, sessionId: string, messageId: string, origin: ResendOrigin, opts?: { claim?: boolean }) => {
+    const sid = String(sessionId || '');
+    const mid = String(messageId || '');
+    const o: ResendOrigin = origin === 'user-rerun' ? 'user-rerun' : 'renderer-recover';
+    if (!sid || !mid) return { verdict: 'granted', sameId: false, status: 'absent' };
+    const status = store.messageIdStatusOnDisk(sid, mid);
+    const gate = decideResendGate({ origin: o, mainInFlight: promptsInFlight.has(sid, mid), claim: resendLedger.get(sid, mid), status });
+    if (opts?.claim && gate.verdict === 'granted') resendLedger.set(sid, mid, o);
+    if (gate.verdict !== 'granted') logger.info('prompt', resendLogLine(o, sid, mid, undefined, `not resending: verdict=${gate.verdict} status=${status}`));
+    return { ...gate, status };
+  });
+  /** 渲染层真的发出这次重发了：记一行（发起方 / 原 id / 新 id），换了新 id 的同时记下「被取代」（主进程那条据此让位）。 */
+  ipcMain.handle('acp:resend-note', (_event, sessionId: string, messageId: string, origin: ResendOrigin, newId?: string) => {
+    const sid = String(sessionId || '');
+    const mid = String(messageId || '');
+    const o: ResendOrigin = origin === 'user-rerun' ? 'user-rerun' : 'renderer-recover';
+    if (!sid || !mid) return { ok: false };
+    resendLedger.set(sid, mid, o, newId ? String(newId) : undefined);
+    /* 原来那条这会儿正在跑（主进程自己的自动重发已经交出去了）：告诉渲染层，它换新 id 重跑前先停掉这一轮 */
+    const live = sessionClients.get(sid);
+    const liveTurn = !!live?.busy && !live.priming && live.currentUserMessageId === mid;
+    logger.info('prompt', resendLogLine(o, sid, mid, newId ? String(newId) : undefined, liveTurn ? 'old turn is live -> renderer stops it first' : undefined));
+    return { ok: true, liveTurn };
+  });
+  ipcMain.handle('acp:resend-release', (_event, sessionId: string, messageId: string, origin: ResendOrigin) => {
+    resendLedger.release(String(sessionId || ''), String(messageId || ''), origin === 'user-rerun' ? 'user-rerun' : 'renderer-recover');
+    return { ok: true };
+  });
+
   ipcMain.handle('acp:peek-turn', (_event, sessionId: string) => {
     const entry = sessionId ? sessionClients.get(sessionId) : undefined;
     // `priming` is a turn KIROLEX issued (a history rebuild), and its output is suppressed
@@ -19801,7 +19874,7 @@ ${hint}` : ''}` };
       sessionDir: store.sessionDirPath(sid),
       backupDir,
       readTranscript: () => store.readTranscript(sid),
-      rewriteTranscript: (kept) => store.rewriteTranscript(sid, kept),
+      rewriteTranscript: (kept, cutAt) => store.rewriteTranscript(sid, kept, cutAt ? { cutAt } : undefined),
       clearContextOverride: () => { store.clearContextOverride(sid); },
       swapBackend: () => swapBackendSessionWhenIdle(sid, 'card-rollback'),
     });
@@ -21394,6 +21467,8 @@ ${hint}` : ''}` };
     _event,
     sessionId: string,
     messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: store.StoredToolCall[] }>,
+    /** `cutAt`：用户主动的编辑重跑 / 打断后覆盖的截断点 —— 盘上这一条及之后的可以丢；没给就不丢盘上比列表新的（transcriptRewrite.ts） */
+    opts?: { cutAt?: string },
   ) => {
     { const advRefused = refuseAdvancedOnly(sessionId, 'rewrite-transcript'); if (advRefused) throw new Error(advRefused); }
     // 经控制入口发的（id 带标记）：渲染层漏带了显式来源 via 也补回去
@@ -21415,7 +21490,7 @@ ${hint}` : ''}` };
         return { ok: false, error: tr('The messages to keep do not belong to this session, so nothing was rewritten (to avoid writing another session’s content into it).') };
       }
     }
-    store.rewriteTranscript(sessionId, next);
+    store.rewriteTranscript(sessionId, next, typeof opts?.cutAt === 'string' && opts.cutAt ? { cutAt: opts.cutAt } : undefined);
     return { ok: true };
   });
 

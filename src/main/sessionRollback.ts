@@ -23,7 +23,8 @@ export interface RollbackDeps<M extends { id: string }> {
   /** 回收站里这次的备份目录（`sessionRecovery.rollbackBackupDir`） */
   backupDir: string;
   readTranscript: () => M[];
-  rewriteTranscript: (kept: M[]) => void;
+  /** `cutAt`：被去掉的第一条（截断点，盘上它及之后的才丢，见 transcriptRewrite.ts）；后面没有了就是 undefined */
+  rewriteTranscript: (kept: M[], cutAt?: string) => void;
   clearContextOverride: () => void;
   swapBackend: () => Promise<unknown>;
 }
@@ -72,7 +73,7 @@ export async function performRollback<M extends { id: string }>(messageId: strin
   }
   const overrideExisted = fs.existsSync(path.join(deps.sessionDir, 'context-override.md'));
   try {
-    deps.rewriteTranscript(kept);
+    deps.rewriteTranscript(kept, existing[at + 1]?.id);
     deps.clearContextOverride();
     /*
       **确认快照真的没了**：`store.clearContextOverride` 删不掉（权限、Windows 上文件被占用）时不抛、只回 false ——

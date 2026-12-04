@@ -30,7 +30,7 @@ import { autoContinueMessageId, carryControlMark, viaFor } from '../../main/cont
 import type { UsageView } from '../usageChip.ts';
 import { asTurnUsage, attachTurnUsage } from '../turnUsageView.ts';
 import { matchConsumedSteers, parseFailedSteers, settleAtTurnEnd, settleIpcResult, turnBaseId, withFailedSteers, type FailedSteerRecord, type PendingSteer } from '../steerPending';
-import { decideTurnRecovery, adoptedMessages, isReviseRequest, findRecoveryTarget, consumedSteersText, steerInsertIndex, type TurnPeek } from '../turnRecovery';
+import { decideTurnRecovery, adoptedMessages, isReviseRequest, findRecoveryTarget, consumedSteersText, steerInsertIndex, rerunTargetIndex, recoveryClaimOutcome, type TurnPeek } from '../turnRecovery';
 import { insertOptimistic, isDuplicateMessageError, removeOptimistic } from '../queueRetry';
 import { isKirolexNote, normalizeLegacyNote } from '../../main/kirolexNote.ts';
 import { asVariants } from '../../main/uiText.ts';
@@ -425,6 +425,11 @@ function toStoredTranscript(messages: Message[]) {
       // 经控制入口发的（id 带标记）：整份重写时显式来源照样写回去
       ...viaFor(m.id),
     }));
+}
+
+/** 新用户消息的 id（和 sendMessage 自己生成的同一个样子）—— 重跑要在发之前就知道它，好告诉主进程原 id → 新 id。 */
+function newUserMessageId(): string {
+  return `user_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function noticeForStopReason(reason: unknown, result?: any): string | null {
@@ -1353,6 +1358,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
   // Sessions already examined for an interrupted turn this run, so recovery runs at
   // most once per chat.
   const recoveryCheckedRef = useRef<Set<string>>(new Set());
+  /** 正在盯着「主进程自动重发这一条」的会话（`watchMainResend`）—— 一条会话只盯一份。 */
+  const mainResendWatchRef = useRef<Set<string>>(new Set());
   /** 每条会话因"静默太久"被自动续写了几次（用户自己发一条就清零）；上限是 autoRetryMax()。 */
   const wedgeContinuesRef = useRef<Map<string, number>>(new Map());
   /** 正在由自动续写发出的那一条 —— sendMessage 见到它就不清零上面那个计数。 */
@@ -1636,6 +1643,9 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         try { peek = (await window.kiroApi.peekTurn?.(sid)) ?? null; } catch { peek = null; }
         let busyReason: string | null = null;
         try { busyReason = (await window.kiroApi.getBusyMap?.())?.[sid] ?? null; } catch {}
+        /* 同一轮只许一条重发路径：先问主进程的账本（main resendLedger.ts）—— 它还在处理 / 会自动重发这一条就不 rerun */
+        let gate: Awaited<ReturnType<NonNullable<typeof window.kiroApi.resendGate>>> | null = null;
+        try { gate = (await window.kiroApi.resendGate?.(sid, target.id, 'renderer-recover')) ?? null; } catch { gate = null; }
 
         const decision = decideTurnRecovery({
           peek,
@@ -1645,6 +1655,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           resendDisabled: resendDisabled || autoRetryMax() === 0,
           attempts,
           maxAttempts: autoRetryMax(),
+          resendGate: gate?.verdict ?? null,
         });
 
         if (decision.action === 'adopt' && peek) {
@@ -1655,9 +1666,16 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           adopted = true;
           break;
         }
-        if (decision.action === 'stand-down') {
+        /* 账本问不到（IPC 没有 / 抛错）不当成放行：暂停，等它答得上来再判（watchMainResend 接着问） */
+        const ledgerUnknown = !gate && decision.action === 'resend';
+        if (decision.action === 'stand-down' || ledgerUnknown) {
           if (!isRebuilding(sid)) setSessionActivity(sid, null);
           recoveryCheckedRef.current.delete(sid);
+          if (ledgerUnknown) { watchMainResend(sid, target.id, opts); return; }
+          /* 主进程在自动重发这一条：等它收场 —— 它的那一轮开跑就接管显示；收场了还没答上再来判一次（这时才轮到这里重发） */
+          if (gate?.verdict === 'main-owned') watchMainResend(sid, target.id, opts);
+          /* 上次已经开始做了（跑过工具 / 出过字）：不自动重发，标成被打断 —— 消息上给「重跑」，由你决定 */
+          if (gate?.verdict === 'started') markTurnInterrupted(sid);
           return;
         }
         if (decision.action === 'wait') {
@@ -1670,6 +1688,14 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         }
         break;        // 'resend'
       }
+      /*
+        **发之前在主进程的账本上登记**（main resendLedger.ts）：这期间主进程又接手了这一条 / 别的路在重发它 → 让位。
+        放行时盘上这一条还没开始做（sameId）就**沿用原 id**：不截记录、不新建 id，问题始终在、回复挂在它下面。
+        登记一直留到这次恢复收场（finally 里放开）。
+      */
+      const claim = adopted ? 'refused' : await claimRecoveryResend(sid, target.id, opts);
+      if (!adopted && claim === 'refused') return;
+      const sameId = claim === 'same-id';
       if (adopted) return;
 
       try { await window.kiroApi.setAutoResent?.(sid, `${key}#${attempts + 1}`); } catch {}
@@ -1685,7 +1711,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       }
       try {
         // 原来那条是经控制入口发的：重发的新消息照样带标记
-        await rerunFromMessageRef.current?.(target.id, resendText, { carryMark: true }, sid);
+        if (sameId) await rerunFromMessageRef.current?.(target.id, resendText, { carryMark: true, sameId: true }, sid);
       } catch (error: any) {
         // A real failure IS worth a banner: the question would otherwise sit
         // unanswered with no explanation.
@@ -1694,7 +1720,57 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       }
      } finally {
       markRecovering(sid, false);
+      void window.kiroApi.resendRelease?.(sid, target.id, 'renderer-recover');
      }
+    })();
+  };
+  /**
+   * 渲染层自动恢复发出重发之前，在主进程的账本上登记这一条（`acp:resend-gate` + claim）。没放行 → 收起状态行、
+   * 允许以后再判（主进程在重发就盯着它收场，`watchMainResend`），返回 `refused`；放行 → 能沿用原 id 就 `same-id`。
+   * 问不到主进程（老版本 / IPC 失败）按原来的路走（`new-id`）。
+   */
+  const claimRecoveryResend = async (sid: string, messageId: string, opts?: { assumeCurrent?: boolean; interrupted?: boolean }): Promise<'refused' | 'same-id'> => {
+    let claim: Awaited<ReturnType<NonNullable<typeof window.kiroApi.resendGate>>> | null = null;
+    try { claim = (await window.kiroApi.resendGate?.(sid, messageId, 'renderer-recover', { claim: true })) ?? null; } catch { claim = null; }
+    /* 只有明确放行、能沿用原 id 才发；问不到账本 = 暂停，等它答得上来再判（recoveryClaimOutcome） */
+    const outcome = recoveryClaimOutcome(claim);
+    if (outcome === 'same-id') return 'same-id';
+    if (!isRebuilding(sid)) setSessionActivity(sid, null);
+    recoveryCheckedRef.current.delete(sid);
+    if (outcome === 'wait-ledger' || claim?.verdict === 'main-owned') watchMainResend(sid, messageId, opts);
+    if (claim?.verdict === 'started') markTurnInterrupted(sid);
+    return 'refused';
+  };
+  /**
+   * **主进程在自动重发这一条时，渲染层的恢复让位** —— 但不能就此撒手：主进程收场时可能没答上（不该重发的错、预算用光），
+   * 这时那条问题就悬着了。所以盯着：主进程那一轮开跑就接管显示（adopt，不重发）；主进程不再处理这一条了就重新判一次恢复
+   * （答上了就是「答过了」，没答上才轮到这里重发）。最多盯 10 分钟；你按了停止 / 这条会话自己在流式就不管了。
+   */
+  const watchMainResend = (sid: string, messageId: string, opts?: { assumeCurrent?: boolean; interrupted?: boolean }) => {
+    if (mainResendWatchRef.current.has(sid)) return;
+    mainResendWatchRef.current.add(sid);
+    void (async () => {
+      try {
+        const deadline = Date.now() + 10 * 60_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1500));
+          if (recoveryCancelledRef.current.has(sid)) return;
+          if (streamingIdsRef.current.has(sid)) return;   // 已经在显示一轮了（接管过 / 别的发送）
+          let peek: TurnPeek | null = null;
+          try { peek = (await window.kiroApi.peekTurn?.(sid)) ?? null; } catch { peek = null; }
+          if (peek?.live) { adoptTurn(sid, peek); return; }
+          let gate: Awaited<ReturnType<NonNullable<typeof window.kiroApi.resendGate>>> | null = null;
+          try { gate = (await window.kiroApi.resendGate?.(sid, messageId, 'renderer-recover')) ?? null; } catch { gate = null; }
+          /* 主进程还在处理 / 账本还问不到：接着等，不替它做决定 */
+          if (!gate || gate.verdict === 'main-owned') continue;
+          mainResendWatchRef.current.delete(sid);
+          recoveryCheckedRef.current.delete(sid);
+          recoverInterruptedTurn(sid, messagesCacheRef.current.get(sid) || [], { ...opts, assumeCurrent: true });
+          return;
+        }
+      } finally {
+        mainResendWatchRef.current.delete(sid);
+      }
     })();
   };
   // Ref to rerunFromMessage (defined later) so the send path can invoke the
@@ -3261,10 +3337,17 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           主进程给了每段的起点（segmentBreaks）就一段对一段，哪一段漏收的块都补回来。
         */
         const merged = mergeAssistantFinalIntoTurn(list, messageId, text, toolTailFrom, segmentBreaks);
-        if (!merged) return list;
-        const { idx } = merged;
-        /* 去重标记（回的是哪一条、是不是完整回复）跟着这条走 —— 整份重写时原样写回去（`replyMarksOf`） */
+        /* 这一轮在界面上没有自己的气泡（最后一条是上一轮完整收尾的回复，不许并进去）：新开一条，id 用主进程落盘的那个 */
         const marks = replyMarksOf({ role: 'assistant', replyTo, replyComplete });
+        if (!merged) {
+          if (!messageId || list.some((m) => m.id === messageId) || !list.some((m) => m.role === 'assistant' && m.replyComplete)) return list;
+          return [...list, { id: messageId, role: 'assistant' as const, content: text, timestamp: Date.now(),
+            ...(typeof toolTailFrom === 'number' ? { toolTailFrom } : {}), ...marks }];
+        }
+        const { idx } = merged;
+        /* 已经完整收尾的那条：正文和标记都不动（assistantFinal 里也挡了正文） */
+        if (list[idx].replyComplete) return list;
+        /* 去重标记（回的是哪一条、是不是完整回复）跟着这条走 —— 整份重写时原样写回去（`replyMarksOf`） */
         const marksNew = !!marks.replyTo && (list[idx].replyTo !== marks.replyTo || list[idx].replyComplete !== marks.replyComplete);
         if (merged.list === list && !marksNew) return list;
         const healed = merged.list.reduce((n, m, i) => n + m.content.length - list[i].content.length, 0);
@@ -4729,8 +4812,18 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           await window.kiroApi.loadSession(sid, attachCwdFor(sid), activeModel);
           reattached = true;
           addAttached(sid!);
+          /* 同一轮只许一条重发路径（main resendLedger.ts）：主进程还在处理 / 别的路在重发 / 已经答过 → 这里不再发 */
+          const gate = await window.kiroApi.resendGate?.(sid!, userMessageId, 'renderer-recover', { claim: true }).catch(() => null);
+          /* 要明确放行才发；账本问不到 → 不发，标「没发出去」给「重发」（主进程那边可能还在处理它） */
+          if (!gate) { markUnsent(sid!, userMessageId); return; }
+          if (gate.verdict !== 'granted') return;
           setSessionActivity(sid, t('Reconnected, resending…'));
-          await window.kiroApi.prompt(sid, prompt, activeModel, projectForSession(sid), { messageId: userMessageId, displayText: textContent, attachments, pastes });
+          void window.kiroApi.resendNote?.(sid!, userMessageId, 'renderer-recover', userMessageId);
+          try {
+            await window.kiroApi.prompt(sid, prompt, activeModel, projectForSession(sid), { messageId: userMessageId, displayText: textContent, attachments, pastes });
+          } finally {
+            void window.kiroApi.resendRelease?.(sid!, userMessageId, 'renderer-recover');
+          }
         } catch (retryErr: any) {
           const msg = String(retryErr?.message || retryErr || '');
           // The backend's own busy guard is contention, not a conversation turn.
@@ -4931,33 +5024,19 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       noteError(sid, t('Rerun not done: {reason}', { reason: !sid ? t('no current chat') : sid.startsWith('pending_') ? t('the chat has not been created yet (send a message first)') : t('the edited text is empty') }));
       return;
     }
-    // Editing does not touch the running turn. On Rerun submit, if a turn is
-    // still streaming, abort it first (its partial output is discarded by the
-    // truncation below), then reuse the live session to resend the edited text.
-    if (streamingIdsRef.current.has(sid)) {
-      try {
-        await window.kiroApi.cancel(sid, modelForSession(sid), true);
-      } catch { /* best-effort; truncation + resend still discards it */ }
-      removeStreaming(sid);
-      dropPermissionCardIfEnded(sid);
-    }
-
     const current = messagesCacheRef.current.get(sid) || [];
-    let targetIndex = current.findIndex((message) => message.id === messageId);
+    // The recorded id can legitimately disappear: steer messages are never
+    // persisted and are stripped on turn-end reconcile, and a hydrate rebuilds
+    // ids from the transcript. A manual rerun falls back to the latest base user
+    // message so an interrupted turn can still be rerun / overwritten.
+    /* 自动恢复（carryMark）严格按它在主进程账本上领的那个 id 找，不退回到别的问题 —— 找不到就让位（见 rerunTargetIndex） */
+    const strict = !!override?.carryMark;
+    const targetIndex = rerunTargetIndex(current, messageId, { strict });
     if (targetIndex < 0) {
-      // The recorded id can legitimately disappear: steer messages are never
-      // persisted and are stripped on turn-end reconcile, and a hydrate rebuilds
-      // ids from the transcript. Fall back to the latest base user message so an
-      // interrupted turn can still be rerun / overwritten.
-      for (let i = current.length - 1; i >= 0; i--) {
-        if (current[i].role === 'user' && !current[i].steer && !isKirolexNote(current[i])) { targetIndex = i; break; }
-      }
-    }
-    if (targetIndex < 0) {
+      if (strict) console.warn('[kirolex] auto-resend stood down: the original message is no longer in this chat view', { sid, messageId });
       noteError(sid, t('Could not find the message to rerun (this chat has no user message that can be rerun).'));
       return;
     }
-    while (targetIndex > 0 && current[targetIndex].steer) targetIndex--;
     const target = current[targetIndex];
     if (target.role !== 'user') {
       noteError(sid, t('Rerun not done: the located target is not a user message.'));
@@ -4967,6 +5046,35 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       ...message,
       attachments: message.attachments?.map((attachment) => ({ ...attachment })),
     }));
+    /* 带 carryMark 的是自动恢复（断线 / 重启 / 停止并切换），其余是你点的重跑 */
+    const origin: 'renderer-recover' | 'user-rerun' = override?.carryMark ? 'renderer-recover' : 'user-rerun';
+    // 自动重发经控制入口发的那条：新消息的 id 照样带标记（气泡标签、记录里的 via 都跟着它）
+    const carried = override?.carryMark ? carryControlMark(target.id, 'user') : undefined;
+    /* 「停止并切换」的重发用原来那条的 id（sameId）；中断条的「重跑」用保留来源标记的新 id（messageId） */
+    /* 消息上的「重跑」（没有 override）：别的会话 / 唤醒发来的原样重跑保留来源标记，发起方照样认这一条的回复（`rerunKeepId`） */
+    /* 打断后覆盖（override.prompt）、以及没指定的，都在这里定下新 id（和 sendMessage 自己生成的同一个样子） */
+    const sentId = override?.prompt?.length
+      ? newUserMessageId()
+      : (override?.sameId ? target.id : override?.messageId || carried || (!override ? rerunKeepId(target.id, String(target.content || ''), text) : undefined))
+        || newUserMessageId();
+    /*
+      **在任何取消、截记录、发送之前，先让主进程记下「原来那条被 sentId 取代了」**（main `resendLedger.ts`，`acp:resend-note` 同步记账）：
+      主进程对原来那条的自动重发（可能正在诊断 / 退避，这时它不算一轮、Stop 也停不到它）每次真正交出去之前都问一次，看到就让位；
+      已经交出去、正在跑的那一轮（`liveTurn`）下面直接停掉。同时记一行（发起方 / 原 id / 新 id）。发完放开（finally）。
+    */
+    let liveOld = false;
+    try { liveOld = !!(await window.kiroApi.resendNote?.(sid, target.id, origin, sentId))?.liveTurn; } catch { /* 主进程记不上：下面照常（老版本） */ }
+    // Editing does not touch the running turn. On Rerun submit, if a turn is
+    // still streaming, abort it first (its partial output is discarded by the
+    // truncation below), then reuse the live session to resend the edited text.
+    /* 界面不知道、但主进程正在跑原来那条的一轮（它自己的自动重发）：同样先停掉，再截记录 */
+    if (streamingIdsRef.current.has(sid) || (liveOld && sentId !== target.id)) {
+      try {
+        await window.kiroApi.cancel(sid, modelForSession(sid), true);
+      } catch { /* best-effort; truncation + resend still discards it */ }
+      removeStreaming(sid);
+      dropPermissionCardIfEnded(sid);
+    }
 
     noteError(sid, null);
     // A-mode rerun: REUSE the live backend session — never detach + rebuild.
@@ -4993,7 +5101,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         **同一个 id 原样重发（sameId，「停止并切换」那一轮还没产出）不截记录**：盘上那条还在、还没回复，主进程照发、不再追加一条（promptDedupe 的 unanswered）。
         截了的话这条之后的提示 ——「✅ 已切到 X」「已切到 X，重发了这条消息」—— 跟着被删掉；发不出去时那条用户消息也丢了。
       */
-      if (!override?.sameId) await window.kiroApi.rewriteTranscript(sid, storedRetained);
+      /* 截断点 = 被重跑的那一条：盘上它及之后的才丢，盘上比这份列表更新、又在它之前的不丢（main transcriptRewrite.ts） */
+      if (!override?.sameId) await window.kiroApi.rewriteTranscript(sid, storedRetained, { cutAt: target.id });
 
       /*
         **还没被吃的 steer 不扔** —— 原来这里直接 `delete`，于是重跑（包括自动重发）把它们丢了。
@@ -5029,9 +5138,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           undefined,
           override.attachments?.length ? override.attachments : undefined,
           modelForSession(sid),
-          (override.pastes?.length || override.displayText)
-            ? { text: override.displayText ?? text, pastes: override.pastes }
-            : undefined,
+          { text: override.displayText ?? text, ...(override.pastes?.length ? { pastes: override.pastes } : {}), messageId: sentId },
           sid, // the chat whose transcript was just truncated -- never the focused one
         );
         return;
@@ -5040,11 +5147,6 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         ? target.attachments.map((a) => ({ ...a }))
         : undefined;
       const keptPastes = (target as any).pastes?.length ? (target as any).pastes : undefined;
-      // 自动重发经控制入口发的那条：新消息的 id 照样带标记（气泡标签、记录里的 via 都跟着它）
-      const carried = override?.carryMark ? carryControlMark(target.id, 'user') : undefined;
-      /* 「停止并切换」的重发用原来那条的 id（sameId）；中断条的「重跑」用保留来源标记的新 id（messageId） */
-      /* 消息上的「重跑」（没有 override）：别的会话 / 唤醒发来的原样重跑保留来源标记，发起方照样认这一条的回复（`rerunKeepId`） */
-      const sentId = override?.sameId ? target.id : override?.messageId || carried || (!override ? rerunKeepId(target.id, String(target.content || ''), text) : undefined);
       const rerunPrompt: any[] = [];
       if (keptAttachments?.length) {
         // Same hidden file-ref block the normal send path uses, so the backend can
@@ -5082,6 +5184,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     } catch (error: any) {
       mutateSessionMessages(sid, () => current);
       noteError(sid, error?.message || t('Edit and rerun failed.'));
+    } finally {
+      void window.kiroApi.resendRelease?.(sid, target.id, origin);
     }
   }, [sendMessage, mutateSessionMessages]);
   // Expose rerunFromMessage to the send path (cancel-overwrite) without a
@@ -5139,7 +5243,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       if (ti >= 0) {
         const retained = cur.slice(0, ti);
         const storedRetained = toStoredTranscript(retained);
-        try { await window.kiroApi.rewriteTranscript(sessionId, storedRetained); } catch {}
+        /* 截断点 = 被覆盖的那一条（main transcriptRewrite.ts：盘上它之前、比列表新的不丢） */
+        try { await window.kiroApi.rewriteTranscript(sessionId, storedRetained, { cutAt: overwriteId }); } catch {}
         messagesCacheRef.current.set(sessionId, retained);
         // The banner clear is unconditional (it belongs to this chat); only the
         // VIEW state is focus-gated, since `messages` is the focused chat's.

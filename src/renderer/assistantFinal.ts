@@ -33,7 +33,7 @@ export function mergeAssistantFinal(
   return { content, ...(typeof tail === 'number' ? { toolTailFrom: tail } : {}) };
 }
 
-type TurnMsg = Pick<Message, 'id' | 'role' | 'content' | 'toolTailFrom' | 'question' | 'kirolex' | 'steer'>;
+type TurnMsg = Pick<Message, 'id' | 'role' | 'content' | 'toolTailFrom' | 'question' | 'kirolex' | 'steer' | 'replyComplete'>;
 
 /** 这一轮回复正文的一段（💭 思考段、提问卡片、KiroLex 提示都不算） */
 const isReplySegment = (m: TurnMsg) => m.role === 'assistant' && !m.content.startsWith('💭 ') && !isQuestionMessage(m) && !m.kirolex;
@@ -56,7 +56,8 @@ const isTurnBoundary = (m: TurnMsg) => m.role === 'user' && !m.kirolex && !m.ste
  * `toolTailFrom`（整份正文里的位置）换算到它落在的那一段；它前面的段整段都在最后一次工具调用之前。
  *
  * 返回 `{ list, idx }`：`idx` 是去重标记挂的那一条（和原来一样：id 对上的，否则最后一条助手消息）；没变化时 `list` 原样返回。
- * 没有可并的消息 → null。
+ * 没有可并的消息 → null。**id 对不上时不认上一轮已经完整收尾的回复（`replyComplete`）** —— 那是别的问题的回答，
+ * 并进去就是拿这一轮的正文把它盖掉（实测：断线重发后列表里没有这一轮的问题和气泡，正文落到了上一轮那条上）；调用方据 null 新开一条。
  */
 export function mergeAssistantFinalIntoTurn<T extends TurnMsg>(
   list: T[],
@@ -69,10 +70,19 @@ export function mergeAssistantFinalIntoTurn<T extends TurnMsg>(
   const byId = idx >= 0;
   if (!byId) {
     for (let i = list.length - 1; i >= 0; i--) {
-      if (list[i].role === 'assistant' && !list[i].content.startsWith('💭 ') && !isQuestionMessage(list[i])) { idx = i; break; }
+      if (list[i].role === 'assistant' && !list[i].content.startsWith('💭 ') && !isQuestionMessage(list[i])) {
+        /* 最后一条回复是上一轮完整收尾的：这一轮在界面上没有自己的气泡 —— 不往回找更早的，交给调用方新开一条 */
+        if (!list[i].replyComplete) idx = i;
+        break;
+      }
     }
   }
   if (idx < 0) return null;
+  /*
+    **已经完整收尾的回复（`replyComplete`）正文不许再改** —— id 对上了也一样：一轮只发一次权威正文，同一条再来一次
+    （迟到 / 重复的事件，或者两条重发错位）就是在拿别的正文盖它。原样返回，调用方也不动它的标记。
+  */
+  if (list[idx].replyComplete) return { list, idx };
 
   let segs: number[] = [];
   if (byId) {
@@ -82,6 +92,8 @@ export function mergeAssistantFinalIntoTurn<T extends TurnMsg>(
     while (from > 0 && !isTurnBoundary(list[from - 1])) from--;
     for (let i = from; i < list.length; i++) if (isReplySegment(list[i])) segs.push(i);
   }
+  /* 分段并的时候同样不碰已经完整收尾的那几段 */
+  segs = segs.filter((i) => !list[i].replyComplete);
   if (byId && segs[0] !== idx) segs = [];
 
   const single = () => {

@@ -258,8 +258,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
   newBackendSession: (sessionId: string) => ipcRenderer.invoke('acp:new-backend-session', sessionId),
   /** 恢复卡上的「回滚到某条消息」（main `acp:rollback-to-message`）：先备份进回收站，再截短、换后端会话 */
   rollbackToMessage: (sessionId: string, messageId: string) => ipcRenderer.invoke('acp:rollback-to-message', sessionId, messageId),
-  rewriteTranscript: (sessionId: string, messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: any[] }>) =>
-    ipcRenderer.invoke('acp:rewrite-transcript', sessionId, messages),
+  /** `opts.cutAt`：编辑重跑 / 打断后覆盖的截断点（盘上它及之后的可以丢；没给就不丢盘上比列表新的） */
+  rewriteTranscript: (sessionId: string, messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: any[] }>, opts?: { cutAt?: string }) =>
+    ipcRenderer.invoke('acp:rewrite-transcript', sessionId, messages, opts),
   // Durable on-disk session index (source of truth for the sidebar).
   listDurableSessions: () => ipcRenderer.invoke('acp:list-durable-sessions'),
   deleteSession: (sessionId: string) => ipcRenderer.invoke('acp:delete-session', sessionId),
@@ -986,6 +987,14 @@ contextBridge.exposeInMainWorld('kiroApi', {
    *  adopt a turn that never stopped, instead of resending the question and billing it twice. */
   peekTurn: (sessionId: string): Promise<{ live: boolean; messageId: string | null; text: string; startedAt: number | null }> =>
     ipcRenderer.invoke('acp:peek-turn', sessionId),
+  /** 同一轮只许一条重发路径（main `resendLedger.ts`）：渲染层自动恢复 / 用户重跑发起前先问；`claim` = 放行就登记 */
+  resendGate: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun', opts?: { claim?: boolean }): Promise<{ verdict: 'granted' | 'main-owned' | 'held' | 'answered' | 'started'; sameId: boolean; status: string }> =>
+    ipcRenderer.invoke('acp:resend-gate', sessionId, messageId, origin, opts),
+  /** 这次重发真的发出去了：主进程记一行（发起方 / 原 id / 新 id），换了新 id 的记下「被取代」 */
+  resendNote: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun', newId?: string) =>
+    ipcRenderer.invoke('acp:resend-note', sessionId, messageId, origin, newId),
+  resendRelease: (sessionId: string, messageId: string, origin: 'renderer-recover' | 'user-rerun') =>
+    ipcRenderer.invoke('acp:resend-release', sessionId, messageId, origin),
   /** 压缩中开始 / 结束（`main/compactWait.ts`）：从发出 /compact 起就算，它自己那一轮还在跑时 busy 仍报 turn */
   onCompacting: (callback: (data: { sessionId: string; compacting: boolean }) => void) => {
     const handler = (_event: any, data: any) => callback(data);

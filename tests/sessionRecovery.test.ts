@@ -125,7 +125,7 @@ describe('代码里可见：同一张卡片聚合四个出口，复用既有入�
     /* 步骤本身在 sessionRollback.performRollback（单测见 sessionRollback.test.ts），这里看接的是既有零件 */
     assert.ok(body.includes('path.join(SESSION_TRASH_DIR, ...rollbackBackupDir(sid))'));
     assert.ok(body.includes('performRollback(mid, {'));
-    assert.ok(body.includes('rewriteTranscript: (kept) => store.rewriteTranscript(sid, kept)'));
+    assert.ok(body.includes('rewriteTranscript: (kept, cutAt) => store.rewriteTranscript(sid, kept, cutAt ? { cutAt } : undefined)'));
     assert.ok(body.includes('clearContextOverride: () => { store.clearContextOverride(sid); }'));
     assert.ok(body.includes("swapBackend: () => swapBackendSessionWhenIdle(sid, 'card-rollback')"));
     /* 失败不报 ok:true */

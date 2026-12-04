@@ -62,7 +62,7 @@ describe('steer 和队列不再丢', () => {
     assert.match(HK, /export function withConsumedSteers\(msgs: Message\[\], baseIndex: number\): string/);
     assert.match(HK, /const resendText = withConsumedSteers\(msgs, base\);/);
     // 第三个参数只是让重发的新消息保留「经控制入口发送」标记（controlSendRoute.test.ts 守着），发的仍是 resendText
-    assert.match(HK, /await rerunFromMessageRef\.current\?\.\(target\.id, resendText, \{ carryMark: true \}, sid\);/);
+    assert.match(HK, /await rerunFromMessageRef\.current\?\.\(target\.id, resendText, \{ carryMark: true, sameId: true \}, sid\);/);
     assert.match(HK, /const text = withConsumedSteers\(msgs, idx\);/);
   });
 

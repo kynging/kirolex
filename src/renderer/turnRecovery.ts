@@ -56,13 +56,19 @@ export interface RecoveryInput {
   resendDisabled?: boolean;
   attempts: number;
   maxAttempts: number;
+  /**
+   * 主进程的重发账本怎么说（`acp:resend-gate`，main `resendLedger.ts`）—— 同一轮只许一条重发路径。
+   * `main-owned`：主进程还在处理这一条（正在自动重发 / 还在决定）；`held`：渲染层另一条路在重发它；`answered`：盘上已经答过。
+   * 不传（问不到）= 和原来一样。
+   */
+  resendGate?: 'granted' | 'main-owned' | 'held' | 'answered' | 'started' | null;
 }
 
 /** Busy reasons that are not a conversation turn and cannot be adopted or prompted into. */
 const NON_TURN_BUSY = new Set(['attaching', 'priming', 'prime-pending', 'reconfiguring', 'compacting', 'creating']);
 
 export function decideTurnRecovery(input: RecoveryInput): RecoveryAction {
-  const { peek, busyReason, streaming, cancelled, resendDisabled, attempts, maxAttempts } = input;
+  const { peek, busyReason, streaming, cancelled, resendDisabled, attempts, maxAttempts, resendGate } = input;
 
   if (cancelled) return { action: 'stand-down', reason: 'cancelled' };
   // Already on screen as a live stream: there is nothing to recover, and adopting would
@@ -73,6 +79,16 @@ export function decideTurnRecovery(input: RecoveryInput): RecoveryAction {
   // bounds RESENDS (each one costs a turn). Adoption costs nothing -- it observes work already
   // paid for -- so a chat reloaded many times mid-turn must not run out of recoveries.
   if (peek?.live) return { action: 'adopt', messageId: peek.messageId, text: peek.text };
+
+  /*
+    **同一轮只许一条重发路径**：主进程已经在（或会）自动重发这一条时不 rerun —— 实测两条一起发，问题从记录里消失、
+    回复盖掉了上一轮的回答（main `resendLedger.ts`）。主进程收场后调用方再来问一次。
+  */
+  if (resendGate === 'main-owned') return { action: 'stand-down', reason: 'main-retry in progress' };
+  if (resendGate === 'held') return { action: 'stand-down', reason: 'another resend in flight' };
+  if (resendGate === 'answered') return { action: 'stand-down', reason: 'already answered' };
+  /* 这一条上次已经开始做了（出过字 / 跑过工具）：自动重发会把做过的事再做一遍 —— 不发，交给用户点「重跑」 */
+  if (resendGate === 'started') return { action: 'stand-down', reason: 'already started' };
 
   if (resendDisabled) return { action: 'stand-down', reason: 'auto-resend switched off' };
   if (attempts >= maxAttempts) return { action: 'stand-down', reason: 'attempt budget spent' };
@@ -205,4 +221,37 @@ export function steerInsertIndex(msgs: RecoveryMsg[]): number {
   let insertAt = baseIdx + 1;
   while (insertAt < msgs.length && msgs[insertAt].role === 'user' && msgs[insertAt].steer) insertAt++;
   return insertAt;
+}
+
+/**
+ * 重跑 / 重发要截到哪一条 —— PURE（`rerunFromMessage` 用）。返回 -1 = 找不到。
+ *
+ * 你手动点的重跑 / 打断后覆盖（`strict` 为假）：记下的 id 可能已经不在了（steer 不落盘、轮末对账会去掉，hydrate 按记录重建 id），
+ * 退回到最近一条基础用户消息，被打断的那一轮照样能重跑；落在 steer 上就往回找到这一轮的基础那条。
+ *
+ * **自动恢复（`strict`）不许退回到别的问题**：它在主进程的重发账本上领的是**原来那条的 id**（main `resendLedger.ts`），
+ * 退回去的话就会拿上一条问题的 id 发这一轮的正文 —— 绕开原问题的账本，回复也挂错问题。找不到原来那条就让位（-1）。
+ */
+export function rerunTargetIndex<T extends RecoveryMsg & { id: string }>(msgs: readonly T[], messageId: string, opts?: { strict?: boolean }): number {
+  let idx = msgs.findIndex((m) => m.id === messageId);
+  if (opts?.strict) return idx >= 0 && msgs[idx].role === 'user' && !msgs[idx].steer && !isKirolexNote(msgs[idx]) ? idx : -1;
+  if (idx < 0) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].role === 'user' && !msgs[i].steer && !isKirolexNote(msgs[i])) { idx = i; break; }
+    }
+  }
+  if (idx < 0) return -1;
+  while (idx > 0 && msgs[idx].steer) idx--;
+  return idx;
+}
+
+/**
+ * 自动恢复领账本（`acp:resend-gate` + claim）的结果怎么用 —— PURE。
+ * **只有主进程明确放行、并且能沿用原 id 时才发**（`same-id`）：不换 id、不截记录。
+ * 问不到账本（IPC 没有 / 抛错，`claim` 为 null）不能当成放行 —— 那正是主进程可能还在重发的时候：
+ * 暂停（`wait-ledger`），等账本答得上来再判。其余（主进程在处理 / 别的路在重发 / 答过了 / 已经开始做过）一律不发。
+ */
+export function recoveryClaimOutcome(claim: { verdict: string; sameId: boolean } | null | undefined): 'same-id' | 'wait-ledger' | 'refused' {
+  if (!claim) return 'wait-ledger';
+  return claim.verdict === 'granted' && claim.sameId ? 'same-id' : 'refused';
 }
