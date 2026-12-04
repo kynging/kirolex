@@ -132,6 +132,8 @@ import { probeHttpsReachable } from './netProbe.ts';
 import { postPrimeAction, stopRoute, promptModelStep } from './netOffline.ts';
 import { classifyBackendError, classifyWithCliLog, notePrimeFailure, offlineRetryDelayMs, modelRetryDelayMs, modelNameInError, waitUntilOnline, cancellableSleep, pickSwapCandidates, modelSwapPlan, actualFailedModel, needsModelAlign, reportedModelOf, afterPrimeFailure, offlineResendAllowed, offlineWaitText, offlinePrimeText, offlineUnsentText, netOfflineLine, netBackOnlineLine } from './netOffline.ts';
 import { autoRecoveryCard, STUCK_NOTE_GROUP, rollbackBackupDir } from './sessionRecovery.ts';
+import { silentStallAction, isRevisionPromptText, SILENT_STALL_RESEND_GROUP, SILENT_STALL_REPEAT_GROUP } from './silentStall.ts';
+import { isLoopRoundMessageId } from './loopMachine.ts';
 import { performRollback } from './sessionRollback.ts';
 import { isSafeguardBlock, isCompactCommand, isCompactionSignal, mentionsCompactionFailure, turnFailureCard, safeguardNoteGroup, COMPACT_FAILED_NOTE_GROUP, hasReplyBeyondCompaction, TURN_TEXT_HEAD_MAX } from './safeguardError.ts';
 import { RemotePortRetry } from './remotePortRetry.ts';
@@ -452,6 +454,9 @@ interface SessionEntry {
    *  turn. The auto-continue that follows may arrive before the cancel has
    *  released `busy`; sendPromptOnce waits it out instead of rejecting. */
   wedgedAt?: number;
+  /** 这一轮静默卡住、交给渲染层自动重发一次（值 = 那条用户消息的 id，`silentStall.ts`）：这一轮不写「被中断」那条半截回复
+   *  （盘上有回它的助手消息就算「已经开始做了」，重发会被账本拦下 —— 说明改成 KiroLex 提示落盘），主进程自己也不再重发。 */
+  silentStallHandoff?: string;
   /** In-flight history rebuild, so a user prompt WAITS for it instead of being
    *  sent into an empty backend. Shared by the eager (post-attach) path and the
    *  lazy (pre-prompt) path so the rebuild happens exactly once. */
@@ -6942,6 +6947,37 @@ function noteSessionStuck(sessionId: string, errText: string, failures: number):
   logger.warn('prompt', `连续失败、自愈后仍不行，放恢复卡 sessionId=${sessionId} failures=${failures}: ${String(errText || '').replace(/\s+/g, ' ').slice(0, 200)}`);
 }
 
+/**
+ * **静默卡住、已经自动重发过一次的那条用户消息**（sessionId → 用户消息 id，判据 `silentStall.ts`）。
+ * 重发沿用原 id（`rerunFromMessage` 的 sameId），所以同一个 id 的这一轮又静默卡住 = 自动重发那一轮又卡了 → 弹恢复卡，不再重发。
+ * 换了一条消息就作废。只在内存里：重启之后最多再自动重发一次。
+ */
+const silentStallResent = new Map<string, string>();
+
+/** 静默卡住两条提示里的时长。 */
+function silentStallDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  return s < 90 ? tr('{n} s', { n: s }) : tr('{n} min', { n: Math.round(s / 60) });
+}
+
+/** 第一次静默卡住、交给渲染层自动重发一次：会话里落一条 KiroLex 提示（持久，整份重写 transcript 也不丢，见 transcriptRewrite 规则 4）。 */
+function noteSilentStallResend(sessionId: string, quietSeconds: number): void {
+  noteInSession(sessionId, trConcat(
+    tr('⚠️ No output for {d} this turn; KiroLex interrupted it and resent it automatically once.', { d: silentStallDuration(quietSeconds) }),
+    NOTE_DETAIL_SEP,
+    tr('The model produced no output and had no tool running, and no error came back. Possible causes: the engine or its backend got stuck, a safety filter held the content without returning an error, or the context is too large. If the resent turn gets stuck the same way, KiroLex will not resend it again and will offer ways to recover instead.')),
+  undefined, SILENT_STALL_RESEND_GROUP);
+}
+
+/** 自动重发的那一轮又静默卡住：放恢复卡（同 SafeguardCard：换模型 / 换引擎 / 回滚 / 换后端会话），不再自动重发。 */
+function noteSilentStallRepeated(sessionId: string, quietSeconds: number): void {
+  noteInSession(sessionId, trConcat(
+    tr('⚠️ The same context got stuck with no output twice in a row ({d} this time). The content may be blocked by the backend, or the context may be too large; switching engines or starting a new backend session is recommended.', { d: silentStallDuration(quietSeconds) }),
+    NOTE_DETAIL_SEP,
+    tr('KiroLex already resent this turn once after it went silent, so it did not resend it again.')),
+  undefined, SILENT_STALL_REPEAT_GROUP);
+}
+
 /* ─────────────── 模型自己安排的「过一会儿再看」：定时提示 / 后台命令 / 监视 ───────────────
  *
  * 工具在 kirolex-local 上（`wakeTools.ts`），结果都经 `wakeDispatcher` 作为**新的一条消息**发回会话：
@@ -10787,6 +10823,14 @@ function subagentCallFields(entry: SessionEntry, data: any, previous: store.Stor
  *  turn completion). No-op if nothing accumulated. */
 /*  `autonomous`：后端自己起的那一轮（`autonomousTurn.ts`）—— 带来源标记 `origin: 'autonomous'`。
  *  `entry`：执行器已经摘下来（断开时收尾）也要落到它身上攒的那份。 */
+/**
+ * 静默卡住、交给渲染层自动重发的那一轮（`silentStallHandoff`）什么都没产出：只有用量的话也不落 ——
+ * 盘上有回它的助手消息就算「已经开始做了」（promptDedupe.messageIdStatus），自动重发会被账本拦下。
+ */
+function stallHandoffOnly(entry: SessionEntry): boolean {
+  return !!entry.silentStallHandoff && !entry.assistantBuf && entry.fileChanges.length === 0 && !entry.wedgeNote && !entry.turnSubagents?.length;
+}
+
 function flushAssistant(sessionId: string, opts?: { autonomous?: boolean; entry?: SessionEntry }) {
   const entry = opts?.entry ?? sessionClients.get(sessionId);
   /* 只管这一次 flush：先取出来清掉（下面提前 return 时也不能留给下一次的半截） */
@@ -10800,6 +10844,7 @@ function flushAssistant(sessionId: string, opts?: { autonomous?: boolean; entry?
   // A wedge note alone is enough to persist: a turn cut before it produced
   // anything still owes the user an explanation for why it stopped.
   /* 只有子代理说过话 / 名单到过的一轮也要落：它们做了什么是这一轮的一部分（turnSubagents） */
+  if (entry && stallHandoffOnly(entry)) { entry.lastAcpMessageId = undefined; return; }
   if (!entry || (!entry.assistantBuf && entry.fileChanges.length === 0 && !entry.wedgeNote && !turnUsage && !entry.turnSubagents?.length)) {
     if (entry) entry.lastAcpMessageId = undefined;   // 这一轮没落盘的东西：锚点也别留给下一轮
     return;
@@ -13751,7 +13796,11 @@ ${hint}` : ''}` };
           entry.localLineBuf = '';             // 上一轮的半行不能拼到这一轮的第一行上
           entry.maxToolOutputThisTurn = 0;
           entry.wedgeNote = undefined;   // never let one turn's note reach another
+          entry.silentStallHandoff = undefined;
+          /* 换了一条消息：上一条「静默卡住自动重发过一次」的记账作废（同一条的重发沿用原 id，留着） */
+          if (silentStallResent.has(sessionId) && silentStallResent.get(sessionId) !== entry.currentUserMessageId) silentStallResent.delete(sessionId);
           let noticeSent = false;
+          let silentNoticeLogged = false;
           let interrupting = false;
           let wedgeHandled = false;
           const watchdog = setInterval(() => {
@@ -13790,6 +13839,15 @@ ${hint}` : ''}` };
               if (!noticeSent) {
                 noticeSent = true;   // the LOG stays one-shot; the UI does not
                 logger.info('prompt', `quiet sessionId=${sessionId} cli=${e.cliSessionId} quiet=${Math.round(quietFor / 1000)}s${toolNote} -- still running, NOT interrupting`);
+              }
+              /* 没有打开的工具调用：界面上是那张静默提示卡（ChatArea 的 SilentStallCard）—— 第一次出现时记一行（带上下文占用） */
+              if (!silentNoticeLogged && silentStallAction({
+                quietSeconds: Math.round(quietFor / 1000), noticeSeconds: QUIET_NOTICE_MS / 1000,
+                openTools: toolIdleFor >= 0 ? e.openToolCalls!.size : 0, produced: false, wedged: false, isAutoResend: false,
+              }) === 'notice') {
+                silentNoticeLogged = true;
+                const ctx = e.injectCadence?.contextPct;
+                logger.info('prompt', `silent-stall shown sessionId=${sessionId} quiet=${Math.round(quietFor / 1000)}s ctx=${typeof ctx === 'number' ? `${Math.round(ctx)}%` : '?'}`);
               }
               // Re-sent EVERY tick, not once. A one-shot froze the on-screen elapsed
               // time at its first value, so a turn that went on to hang for half an
@@ -13857,11 +13915,46 @@ ${hint}` : ''}` };
                 tr('No output for {quiet} (limit {limit} min). To wait longer, raise "Silence before a turn counts as wedged" in Settings.', { quiet: dur(quietFor), limit: Math.round(WEDGE_CONFIRM_MS / 60000) }));
             e.wedgedAt = Date.now();
             logger.warn('prompt', `WEDGED sessionId=${sessionId} cli=${entry.cliSessionId} quiet=${quietSeconds}s produced=${produced} -- ${why}, interrupting`);
+            /*
+              **静默卡住**（没出字、没跑过工具、没有打开的工具调用，判据 `silentStall.ts`）：
+                · 第一次 → 交给渲染层自动重发**一次**（并入卡住期间插的 steer）。说明不写成这一轮的半截回复（那样账本会当成
+                  「已经开始做了」而不重发），改成一条持久的 KiroLex 提示；
+                · 自动重发的那一轮又这样卡住 → 不再重发，放恢复卡。半截回复照写（重启后的恢复看到它就不会再重发）。
+              循环的一轮、侧栏改写那一轮、设置里关了自动重发的：照原来的路走（`none`）。
+            */
+            const stallMid = e.currentUserMessageId;
+            let resendAllowed = !!stallMid && !isLoopRoundMessageId(stallMid) && !isRevisionPromptText(display?.displayText ?? promptTextOf(prompt));
+            { const st = readUiSettings(); if (st.recoverInterruptedTurns === false || Number(st.autoRetryMax) === 0) resendAllowed = false; }
+            const silent = silentStallAction({
+              quietSeconds,
+              noticeSeconds: QUIET_NOTICE_MS / 1000,
+              openTools: staleToolCount,
+              produced,
+              ranTools: (e.toolsThisTurn || 0) > 0 || !!e.textThisTurn,
+              wedged: true,
+              isAutoResend: !!stallMid && silentStallResent.get(sessionId) === stallMid,
+              resendAllowed,
+            });
+            if (silent === 'auto-resend' && stallMid) {
+              e.wedgeNote = undefined;
+              e.silentStallHandoff = stallMid;
+              silentStallResent.set(sessionId, stallMid);
+              noteSilentStallResend(sessionId, quietSeconds);
+              logger.warn('prompt', `silent-stall wedged sessionId=${sessionId} quiet=${quietSeconds}s -> auto-resend once`);
+            } else if (silent === 'recovery-card') {
+              silentStallResent.delete(sessionId);
+              noteSilentStallRepeated(sessionId, quietSeconds);
+              logger.warn('prompt', `silent-stall repeated -> recovery card sessionId=${sessionId} quiet=${quietSeconds}s`);
+            }
             // `produced` is the whole payload the renderer acts on: it decides
             // auto-resend vs. leaving the partial reply alone. The human-readable
             // reason travels in wedgeNote instead, inside the turn's own message,
             // because a floating banner outlives the turn it describes.
-            mainWindow?.webContents.send('acp:turn-wedged', { sessionId, produced });
+            /* `silentStall`：resend = 自动重发这一次（并入 steer）；repeated = 不再重发（恢复卡已经落在会话里） */
+            mainWindow?.webContents.send('acp:turn-wedged', {
+              sessionId, produced,
+              ...(silent === 'auto-resend' && stallMid ? { silentStall: 'resend' as const } : silent === 'recovery-card' ? { silentStall: 'repeated' as const } : {}),
+            });
 
             // Only the teardown is async now that nothing is probed before deciding.
             void (async () => {
@@ -14361,6 +14454,11 @@ ${hint}` : ''}` };
        * 所以：不计失败次数、不判 poisoned、不换后端会话；会话上说「网络断开，恢复后自动重发」，按退避探测网络，
        * 回来了把这条重发**一次**（这一轮出过字 / 跑过工具的不重发，同 planRetry）。等的时候按停止 → 报「没发出去」，渲染端给「重发」。
        */
+      /* 静默卡住、已经交给渲染层自动重发一次的那一轮（执行器被换掉了才走到这里）：主进程不另起一条重发路径 */
+      if (entry.silentStallHandoff && entry.silentStallHandoff === entry.currentUserMessageId) {
+        logger.info('prompt', `silent-stall handoff sessionId=${sessionId}: not retrying in main (renderer resends once)`);
+        throw err;
+      }
       const offlineText = `${err?.message || ''}${detail}`;
       if (engineOf(entry.profile) === 'kiro' && !ownsHandOver && classifyWithCliLog(offlineText, cliWhy) === 'offline') {
         const resendKey = `${sessionId}|${display?.messageId || ''}`;

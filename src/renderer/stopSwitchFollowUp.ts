@@ -109,11 +109,19 @@ export interface StopSwitchInput {
   origin: TurnOrigin;
   /** 切换应用的结果：`ok` 全部成功；`failed` 有失败的、或者没等到结果 */
   switched: 'ok' | 'failed';
+  /**
+   * 你在静默提示卡上点的「停止并换引擎 → 切换并重发」（main silentStall.ts）：卡片承诺的是**原样重发原问题**，
+   * 已有产出（跑过工具 / 出过字）也一样 —— 那时用新 id 重跑（`newId`，同一个 id 主进程的去重不会再发第二遍），
+   * 等于你按了这一条的「重跑」。自动恢复的路径不带它：已有产出照旧只续写、不自动重发。
+   */
+  resendAsIs?: boolean;
 }
 
 export interface StopSwitchPlan extends InterruptPlan {
   /** `driver`：循环的一轮，交给主进程的循环 driver 接着做（重发 / 续写都在它的账本里记） */
   action: 'resend' | 'continue' | 'none' | 'driver';
+  /** `resend` 时用新 id 重跑（这一轮已有产出，同一个 id 已经算「开始做过了」） */
+  newId?: boolean;
 }
 
 export function decideStopSwitchFollowUp(input: StopSwitchInput): StopSwitchPlan {
@@ -121,6 +129,7 @@ export function decideStopSwitchFollowUp(input: StopSwitchInput): StopSwitchPlan
   /* 循环的一轮归 driver 的账本：渲染层自己重发 / 续写会换 id、绕过账本 —— 交给 driver 做（切换没成它照旧停下并说明），也不放回输入框 */
   if (origin === 'loop') return { action: 'driver', prefill: false, markInterrupted: false, offerRerun: false };
   if (switched !== 'ok') return { action: 'none', ...interruptPlanFor(origin) };
+  if (input.resendAsIs) return { action: 'resend', ...(produced ? { newId: true } : {}), prefill: false, markInterrupted: false, offerRerun: false };
   return { action: produced ? 'continue' : 'resend', prefill: false, markInterrupted: false, offerRerun: false };
 }
 

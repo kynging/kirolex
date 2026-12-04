@@ -4292,6 +4292,14 @@ button, input, select, textarea {
   line-height: 1.5;
 }
 .stall-notice-copy strong { color: var(--text-primary); font-weight: 600; }
+/* 静默提示卡（SilentStallCard）：没有在跑的工具、模型本身没出声 —— 原因 + 四个出口 */
+.silent-stall-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
 
 /* "Last turn was interrupted and not yet overwritten". Sits above the composer and
    matches .permission-bar's width so it lines up with messages. Accent-tinted, not

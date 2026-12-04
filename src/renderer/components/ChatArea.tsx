@@ -94,6 +94,7 @@ import { engineLabel as engineDisplayName } from '../engineLabel.ts';
 import { parseDeniedNoteGroup, deniedRoleArn, deniedCardPolicy, bedrockNoteActive } from '../../main/bedrockIam.ts';
 import { isSafeguardNoteGroup, safeguardModelChoices, cyberVerificationUrl, type ModelChoice } from '../../main/safeguardError.ts';
 import { isStuckNoteGroup, isRecoveryNoteGroup, rollbackChoices } from '../../main/sessionRecovery.ts';
+import { liveStallClock, splitMinSec, isSilentStallRepeatGroup } from '../../main/silentStall.ts';
 import { takeRecoveryRequest, subscribeRecoveryRequests } from '../recoveryRequest';
 import { bedrockCheckStore } from '../bedrockCheckStore.ts';
 import { PolicyBox, WebSearchToggle } from './BedrockIam';
@@ -1334,6 +1335,7 @@ const RECOVERY_ENGINES: readonly RecoveryEngine[] = ['kiro', 'claude', 'codex'];
 /**
  * **会话卡住 / 被拦时的「恢复」选择器** —— 一张卡，四个出口（外加安全过滤那一类的申请链接）。什么时候出现：
  *   · 会话里的提示（落盘、自动弹，判据 `main/sessionRecovery`）：模型的安全过滤把整条会话标记了（`noteSafeguardBlock`）/
+ *     同一上下文连续两次无输出静默卡住（`noteSilentStallRepeated`，`main/silentStall.ts`）/
  *     压缩那一下失败了、这一轮什么都没出（`noteCompactFailed`）/ 连着失败、自愈也试过了还不行（`noteSessionStuck`）；
  *   · 你从侧栏会话菜单「🔧 恢复这条会话…」主动调出（`onClose` 有值；不落盘，关掉就收起）。
  *
@@ -1362,7 +1364,8 @@ export const SafeguardCard = memo<{
   const hide = useSyncExternalStore(noticeHideStore.subscribe, noticeHideStore.get);
   const manual = !!onClose;
   const safeguard = !manual && isSafeguardNoteGroup(message.noteGroup);
-  const kind = manual ? 'manual' : safeguard ? 'safeguard' : isStuckNoteGroup(message.noteGroup) ? 'stuck' : 'compact';
+  const kind = manual ? 'manual' : safeguard ? 'safeguard' : isStuckNoteGroup(message.noteGroup) ? 'stuck'
+    : isSilentStallRepeatGroup(message.noteGroup) ? 'silent' : 'compact';
   const choices = safeguardModelChoices(modelSwitch.current, modelSwitch.options);
   const [picked, setPicked] = useState('');
   const [backend, setBackend] = useState<{ phase: 'idle' | 'working' | 'done' | 'failed'; error?: string }>({ phase: 'idle' });
@@ -1417,6 +1420,8 @@ export const SafeguardCard = memo<{
       ? t('Compaction is itself a model call; when it fails the turn ends with nothing. Your message is still in the chat.')
       : kind === 'stuck'
         ? t('KiroLex already retried and switched backend sessions where it could. Sending again will most likely fail the same way; pick a way out below.')
+        : kind === 'silent'
+          ? t('This turn was resent once and went silent again in the same context: no output, no tool running, no error. Resending on the same context will most likely hang again; switching engines or starting a new backend session is recommended.')
         : t('If this chat is stuck or keeps getting blocked, pick a way out below.');
   return (
     <div className="kirolex-message schedule-card safeguard-card" data-status="error" data-kind={kind} role="status">
@@ -1568,6 +1573,110 @@ export const SafeguardCard = memo<{
             <div className="notice-detail-body">{detail}</div>
           </details>
         )}
+      </div>
+    </div>
+  );
+});
+
+type StallActionResult = { ok: boolean; error?: string } | void;
+
+/**
+ * **模型静默卡住的提示卡**（判据 `main/silentStall.ts`）—— 一轮还在跑、没有打开的工具调用、安静超过提示门槛（主进程的
+ * QUIET_NOTICE_MS）时显示在这一轮下面。实测那次（会话 s_1796268512263_7yy5ng）界面只写着「安静中」，用户全程不知道
+ * 模型其实什么都没在做。原因从客户端分不出来，所以把现象和可能的原因摆出来，给四个出口（全是既有路由）：
+ *   · 现在停止 —— 输入框的停止（`onCancel`）；
+ *   · 停止并换引擎 —— 先选 Claude Code / Codex，再走「停止这一轮并立即切换」（换引擎 + useAcp.stopAndSwitchNow，原样重发）；
+ *   · 停止并换新后端会话 —— 停止 + `acp:new-backend-session`；
+ *   · 停止并压缩后重发（只有 kiro）—— 停止 + /compact + 原样重发（useAcp.stopCompactAndResend）。
+ * 主进程每次看门狗跳一下（30 秒）才推一次，卡片上的数字每秒自己往前走（`liveStallClock`）；这一轮又有了输出，卡片随 stall 一起消失。
+ */
+export const SilentStallCard = memo<{
+  stall: { quietSeconds: number; interruptInSeconds: number | null };
+  sessionId?: string | null;
+  engine?: 'kiro' | 'claude' | 'codex';
+  onStop: () => void;
+  onSwitchEngine?: (engine: RecoveryEngine, label: string) => Promise<StallActionResult>;
+  onNewBackend?: () => Promise<StallActionResult>;
+  onCompact?: () => Promise<StallActionResult>;
+}>(({ stall, sessionId, engine, onStop, onSwitchEngine, onNewBackend, onCompact }) => {
+  const t = useT();
+  const [since, setSince] = useState(() => Date.now());
+  const [now, setNow] = useState(() => Date.now());
+  /* 主进程推来新的一份：从这一刻重新往前数 */
+  useEffect(() => { const at = Date.now(); setSince(at); setNow(at); }, [stall]);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const [picking, setPicking] = useState(false);
+  const currentEngine: RecoveryEngine = engine || 'kiro';
+  /* 换到 Claude Code / Codex（kiro 本身卡住时要换走的就是它） */
+  const engineChoices = RECOVERY_ENGINES.filter((e) => e !== currentEngine && e !== 'kiro');
+  const [pickedEngine, setPickedEngine] = useState('');
+  const [action, setAction] = useState<{ phase: 'idle' | 'working' | 'failed'; error?: string }>({ phase: 'idle' });
+  const live = liveStallClock(stall, now - since);
+  const quiet = splitMinSec(live.quietSeconds);
+  const left = live.interruptInSeconds === null ? null : splitMinSec(live.interruptInSeconds);
+  const countdown = left === null
+    ? t('The timeout interrupt is off, so it will wait indefinitely.')
+    : (live.interruptInSeconds ?? 0) > 0
+      ? t('It will be interrupted automatically in {min} min {sec} s.', left)
+      : t('About to interrupt this turn…');
+  const targetEngine = engineChoices.find((e) => e === pickedEngine) || engineChoices[0];
+  const busy = !sessionId || action.phase === 'working';
+  const run = async (fn?: () => Promise<StallActionResult>) => {
+    if (!fn) return;
+    setAction({ phase: 'working' });
+    try {
+      const r = await fn();
+      setAction(r && r.ok === false ? { phase: 'failed', error: r.error } : { phase: 'idle' });
+    } catch (err) {
+      setAction({ phase: 'failed', error: cleanIpcError(err) });
+    }
+  };
+  return (
+    <div className="stall-notice silent-stall-card" role="status" aria-live="polite">
+      <span className="stall-notice-icon" aria-hidden="true">⏳</span>
+      <div className="stall-notice-copy">
+        <strong>{t('The model has produced no output for {min} min {sec} s, and no tool is running.', quiet)}</strong>
+        <span>{t('Possible causes: the engine or its backend is stuck; a safety filter is holding the content without returning an error; the context is too large.')}</span>
+        <span>{countdown}</span>
+        <div className="silent-stall-actions">
+          <button type="button" className="adapter-install-btn" disabled={busy} onClick={onStop}>{t('Stop now')}</button>
+          {onSwitchEngine && engineChoices.length > 0 && (
+            <button type="button" className="adapter-install-btn safeguard-secondary" disabled={busy} aria-expanded={picking} onClick={() => setPicking((v) => !v)}>
+              {t('Stop and switch engine')}
+            </button>
+          )}
+          {onNewBackend && (
+            <button type="button" className="adapter-install-btn safeguard-secondary" disabled={busy} onClick={() => { void run(onNewBackend); }}>
+              {t('Stop and start a new backend session')}
+            </button>
+          )}
+          {onCompact && currentEngine === 'kiro' && (
+            <button type="button" className="adapter-install-btn safeguard-secondary" disabled={busy} onClick={() => { void run(onCompact); }}>
+              {t('Stop, compact, and resend')}
+            </button>
+          )}
+        </div>
+        {picking && onSwitchEngine && targetEngine && (
+          <div className="silent-stall-actions">
+            <select
+              className="composer-select safeguard-model-select"
+              value={targetEngine}
+              onChange={(e) => setPickedEngine(e.target.value)}
+              disabled={busy}
+              aria-label={t('Engine')}
+            >
+              {engineChoices.map((e) => <option key={e} value={e}>{engineDisplayName(e)}</option>)}
+            </select>
+            <button type="button" className="adapter-install-btn" disabled={busy} onClick={() => { void run(() => onSwitchEngine(targetEngine, engineDisplayName(targetEngine))); }}>
+              {action.phase === 'working' ? t('Switching…') : t('Switch and resend')}
+            </button>
+            <span className="safeguard-hint">{t('Stops this turn, switches this chat to {engine}, and resends your message as it is.', { engine: engineDisplayName(targetEngine) })}</span>
+          </div>
+        )}
+        {action.phase === 'failed' && <span className="safeguard-error">{action.error || t('unknown reason')}</span>}
       </div>
     </div>
   );
@@ -4232,6 +4341,10 @@ interface ChatAreaProps {
   interruptedRerun?: { messageId: string; onRerun: () => void; unsent?: boolean } | null;
   /** 提示卡上的「停止这一轮并立即切换」（useAcp.stopAndSwitchNow）—— 不是普通 Stop：切完在新设置上接着做 */
   onStopAndSwitch?: (target: string) => void;
+  /** 静默提示卡（SilentStallCard）的三个出口：停止并换引擎（换引擎 + stopAndSwitchNow）/ 停止并换新后端会话 / 停止并压缩后重发（只有 kiro） */
+  onStallSwitchEngine?: (engine: 'kiro' | 'claude' | 'codex', label: string) => Promise<{ ok: boolean; error?: string } | void>;
+  onStallNewBackend?: () => Promise<{ ok: boolean; error?: string } | void>;
+  onStallCompact?: () => Promise<{ ok: boolean; error?: string } | void>;
   onSend: (text: string, pastes?: PastedBlock[]) => void;
   onSteerMessage: (text: string, pastes?: PastedBlock[]) => void;
   /** 没能追加到这一轮的 steer 上那两个按钮（App `handleFailedSteer`）。 */
@@ -4412,6 +4525,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   turnInterrupted,
   interruptedRerun,
   onStopAndSwitch,
+  onStallSwitchEngine,
+  onStallNewBackend,
+  onStallCompact,
   onSend,
   onSteerMessage,
   onCancel,
@@ -6418,7 +6534,19 @@ ${t('Click to see what it is doing')}`}
             and then get cut by the timeout with no warning at all. This sits BELOW
             the indicator so it shows in either branch, and main refreshes it every
             30s so the elapsed time never freezes. */}
-        {isStreaming && stall && (() => {
+        {/* 没有打开的工具调用：模型本身静默了 —— 换成带原因和四个出口的提示卡（SilentStallCard） */}
+        {isStreaming && stall && stall.openTools === 0 && (
+          <SilentStallCard
+            stall={stall}
+            sessionId={currentSessionId}
+            engine={engine}
+            onStop={onCancel}
+            onSwitchEngine={onStallSwitchEngine}
+            onNewBackend={onStallNewBackend}
+            onCompact={onStallCompact}
+          />
+        )}
+        {isStreaming && stall && stall.openTools > 0 && (() => {
           const dur = (s: number) => (s < 90 ? t('{n} sec', { n: Math.max(1, Math.round(s)) }) : t('{n} min', { n: Math.round(s / 60) }));
           // ONE line. The only fact the user cannot get from the spinner is WHETHER AND
           // WHEN this turn will be cut off, so that is the whole sentence. Everything

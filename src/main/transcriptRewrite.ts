@@ -18,8 +18,11 @@
  *      例外只有一个：调用方给了截断点 `cutAt`（用户主动的「编辑重跑」/ 打断后覆盖 / 回滚，就是要丢掉那一条及之后），
  *      盘上 `cutAt` 那一条及之后的照旧丢；`cutAt` 不在盘上（没落盘的 steer 之类）时按调用方的意思丢。
  *   3. **列表中间漏掉的用户问题按盘上顺序补回**（`restoredUsers`）—— 列表里有它的回答不能当成可以删掉它的依据。
+ *   4. **静默卡住写下的提示永远不丢**（`silentStall.isSilentStallNoteGroup`：「这一轮 N 分钟没有输出，已中断并自动重发一次」/ 连续两次卡住的恢复卡）——
+ *      截断点之后的也留着、接在最后（`keptStall`）。实测那一次「这一轮因长时间没有输出被中断」的说明事后在记录里找不到，用户全程不知道发生了什么。
  *   其余没在列表里的（列表中段的助手消息）和原来一样不留；并进列表里某条的事件行（steer 合并 / 消耗补记）也不另接。
  */
+import { isSilentStallNoteGroup } from './silentStall.ts';
 
 export interface RewriteMsg {
   id?: string;
@@ -30,6 +33,7 @@ export interface RewriteMsg {
   kirolex?: boolean;
   mergeIntoMessageId?: string;
   usageForMessageId?: string;
+  noteGroup?: string;
 }
 
 export interface RewritePlan<T> {
@@ -45,6 +49,8 @@ export interface RewritePlan<T> {
   restoredReplies: string[];
   /** 列表中间漏掉、按盘上顺序补回的用户问题的 id。 */
   restoredUsers: string[];
+  /** 截断点之后、按规则 4 保住的静默卡住提示的 id。 */
+  keptStall: string[];
 }
 
 export function planTranscriptRewrite<T extends RewriteMsg>(disk: readonly T[], given: readonly T[], opts?: { cutAt?: string }): RewritePlan<T> {
@@ -227,9 +233,20 @@ export function planTranscriptRewrite<T extends RewriteMsg>(disk: readonly T[], 
       kept.splice(k, 1);
     }
   }
+  /* 规则 4：静默卡住的提示（截断点之后的也算）没在 kept 里就接在最后 */
+  const keptStall: string[] = [];
+  {
+    const have = new Set(kept.map((m) => m.id));
+    for (const m of disk) {
+      if (!m?.kirolex || !isSilentStallNoteGroup(m.noteGroup) || typeof m.id !== 'string' || !m.id || have.has(m.id)) continue;
+      kept.push(m);
+      have.add(m.id);
+      keptStall.push(m.id);
+    }
+  }
   const keptIds = new Set(kept.map((m) => m.id));
   const dropped = disk
     .map((m) => m?.id)
     .filter((id): id is string => typeof id === 'string' && !!id && !keptIds.has(id));
-  return { kept, dropped: [...new Set(dropped)], keptNewer, protectedComplete, restoredReplies, restoredUsers };
+  return { kept, dropped: [...new Set(dropped)], keptNewer, protectedComplete, restoredReplies, restoredUsers, keptStall };
 }

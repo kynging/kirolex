@@ -95,4 +95,9 @@ export const ZH_INDEX_A: Record<string, string> = {
   'time unknown': '时间不详',
   "Compacted this chat's memory: {before} → {after}, backup at {path}": '已整理会话记忆：{before} → {after}，备份在 {path}',
   'Compacted project "{name}" memory: {before} → {after}, backup at {path}': '已整理项目「{name}」记忆：{before} → {after}，备份在 {path}',
+  // ── 模型静默卡住（silentStall.ts） ──
+  '⚠️ No output for {d} this turn; KiroLex interrupted it and resent it automatically once.': '⚠️ 这一轮 {d}没有输出，已中断并自动重发一次。',
+  'The model produced no output and had no tool running, and no error came back. Possible causes: the engine or its backend got stuck, a safety filter held the content without returning an error, or the context is too large. If the resent turn gets stuck the same way, KiroLex will not resend it again and will offer ways to recover instead.': '模型没有任何输出、也没有在跑的工具，也没有返回错误。可能是引擎或后端卡住了、内容被安全过滤扣住但没有返回错误，或者上下文太大。重发的这一轮如果又这样卡住，KiroLex 不会再自动重发，而是给出恢复的办法。',
+  '⚠️ The same context got stuck with no output twice in a row ({d} this time). The content may be blocked by the backend, or the context may be too large; switching engines or starting a new backend session is recommended.': '⚠️ 同一上下文连续两次无输出卡住（这次 {d}）。可能是内容被后端拦截或上下文过大，建议换引擎或换新后端会话。',
+  'KiroLex already resent this turn once after it went silent, so it did not resend it again.': '这一轮静默卡住后已经自动重发过一次，所以这次没有再重发。',
 };

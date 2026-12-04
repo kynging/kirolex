@@ -1053,7 +1053,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /** Unlike onTurnQuiet this is NOT advisory: the silence outlasted the threshold and
    *  main has already interrupted the turn. `produced` reports whether a partial reply
    *  survived — it is what decides auto-resend vs. asking the user. */
-  onTurnWedged: (callback: (data: { sessionId: string; produced: boolean }) => void) => {
+  /** `silentStall`：静默卡住（silentStall.ts）—— resend = 自动重发这一次（并入卡住期间的 steer）；repeated = 自动重发那一轮又卡住，不再重发（恢复卡已落在会话里） */
+  onTurnWedged: (callback: (data: { sessionId: string; produced: boolean; silentStall?: 'resend' | 'repeated' }) => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('acp:turn-wedged', handler);
     return () => ipcRenderer.removeListener('acp:turn-wedged', handler);

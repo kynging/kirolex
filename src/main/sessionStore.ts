@@ -983,7 +983,7 @@ function guardedRewriteList(id: string, onDisk: string, beforeIds: ReadonlySet<s
     logger.warn('transcript', `rewrite sessionId=${id}: 盘上已完整收尾的回复内容和渲染层不同，保留盘上的 ids=${plan.protectedComplete.join(',')}`);
   }
   logger.info('transcript', `rewrite sessionId=${id} before=${diskMsgs.length} after=${plan.kept.length}`
-    + ` dropped=[${plan.dropped.join(',')}]${plan.keptNewer.length ? ` keptNewer=[${plan.keptNewer.join(',')}]` : ''}${plan.restoredReplies.length ? ` restored=[${plan.restoredReplies.join(',')}]` : ''}${plan.restoredUsers.length ? ` restoredUsers=[${plan.restoredUsers.join(',')}]` : ''}${opts?.cutAt ? ` cutAt=${opts.cutAt}` : ''}`);
+    + ` dropped=[${plan.dropped.join(',')}]${plan.keptNewer.length ? ` keptNewer=[${plan.keptNewer.join(',')}]` : ''}${plan.restoredReplies.length ? ` restored=[${plan.restoredReplies.join(',')}]` : ''}${plan.restoredUsers.length ? ` restoredUsers=[${plan.restoredUsers.join(',')}]` : ''}${plan.keptStall.length ? ` keptStall=[${plan.keptStall.join(',')}]` : ''}${opts?.cutAt ? ` cutAt=${opts.cutAt}` : ''}`);
   return plan.kept;
 }
 

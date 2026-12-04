@@ -70,6 +70,8 @@ import { replyWaitBadges, type ReplyWatch } from '../main/sessionCalls.ts';
 import { foreignDraftText, rejoinQueueEdit } from './foreignMessages.ts';
 import { EngineStatusPanel } from './components/EngineStatusPanel';
 import { placeholderRows, offloadSummary, offloadFailureText, type OffloadPlaceholderRow, type OffloadedMark } from './offloadView.ts';
+import { noteEngineSwitchResult } from './engineSwitch';
+import { cleanIpcError } from './sessionRequestStatus.ts';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
 const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
@@ -513,7 +515,7 @@ declare global {
       onTurnRestart: (callback: (data: { sessionId: string }) => void) => () => void;
       onNetStatus?: (callback: (data: { sessionId: string; offline: boolean; text?: string }) => void) => () => void;
       onTurnQuiet: (callback: (data: { sessionId: string; quietSeconds: number; openTools?: number; toolIdleSeconds?: number; interruptInSeconds?: number | null; boundBy?: 'tool' | 'quiet'; boundSeconds?: number }) => void) => () => void;
-      onTurnWedged: (callback: (data: { sessionId: string; produced: boolean }) => void) => () => void;
+      onTurnWedged: (callback: (data: { sessionId: string; produced: boolean; silentStall?: 'resend' | 'repeated' }) => void) => () => void;
       getBusyMap: () => Promise<Record<string, string>>;
       getCreateStages?: () => Promise<import('./createStages').CreateStageInfo[]>;
       getCreateArgs?: (sessionId: string) => Promise<import('./createStages').CreateArgs | null>;
@@ -1118,6 +1120,7 @@ const App: React.FC = () => {
     unsentSessionIds,
     rerunInterruptedTurn,
     stopAndSwitchNow,
+    stopCompactAndResend,
     connectingSessionIds,
     failedSessionIds,
     historyLoadingIds,
@@ -3541,6 +3544,25 @@ const App: React.FC = () => {
     await cancelStream(sid);          // main turns this into "abandon rebuild" when priming
   }, [currentSessionId, discardUnconsumedSteers, cancelStream, cancelAutoResend]);
 
+  /*
+    **静默提示卡（ChatArea 的 SilentStallCard）的出口** —— 全是既有路由：
+      · 停止并换引擎：换引擎（这一轮在跑 → 主进程记成「跑完再切」，同侧栏「🤖 引擎」）+「停止这一轮并立即切换」（stopAndSwitchNow：停掉、应用、原样重发）；
+      · 停止并换新后端会话：输入框的停止 + 恢复卡同一个 `acp:new-backend-session`；
+      · 停止并压缩后重发：useAcp.stopCompactAndResend（只有 kiro）。
+  */
+  const handleStallSwitchEngine = useCallback(async (sid: string, engine: 'kiro' | 'claude' | 'codex', label: string): Promise<{ ok: boolean; error?: string }> => {
+    const r = await (window.kiroApi as any).switchEngine?.(sid, engine).catch((e: any) => ({ ok: false, error: e?.message || String(e) }));
+    noteEngineSwitchResult(sid, r);
+    /* 卡片写的是「切换并重发」：已经跑过工具 / 出过字也原样重发原问题（resendAsIs），不是只发一句续写 */
+    if (r?.pending) { await stopAndSwitchNow(sid, label, { resendAsIs: true }); return { ok: true }; }
+    return r?.ok ? { ok: true } : { ok: false, error: cleanIpcError(r?.error || '') };
+  }, [stopAndSwitchNow]);
+  const handleStallNewBackend = useCallback(async (sid: string): Promise<{ ok: boolean; error?: string }> => {
+    await handleStopStream(sid);
+    const r = await window.kiroApi.newBackendSession?.(sid);
+    return r?.ok ? { ok: true } : { ok: false, error: cleanIpcError(r?.error || '') };
+  }, [handleStopStream]);
+
   const handleConfirmUsageAction = useCallback(async () => {
     const action = usageActionConfirm;
     setUsageActionConfirm(null);
@@ -4825,6 +4847,9 @@ const App: React.FC = () => {
         turnInterrupted={!!sid && interruptedSessionIds.includes(sid)}
         interruptedRerun={sid && rerunOffers[sid] ? { messageId: rerunOffers[sid], unsent: unsentSessionIds.includes(sid), onRerun: () => { void rerunInterruptedTurn(sid, rerunOffers[sid]); } } : null}
         onStopAndSwitch={(target) => { if (sid) void stopAndSwitchNow(sid, target); }}
+        onStallSwitchEngine={async (engine, label) => (sid ? handleStallSwitchEngine(sid, engine, label) : undefined)}
+        onStallNewBackend={async () => (sid ? handleStallNewBackend(sid) : undefined)}
+        onStallCompact={async () => (sid ? stopCompactAndResend(sid) : undefined)}
         attachedFiles={attachedFor(sid)}
         models={modelsFor(session)}
         selectedModel={paneModel}

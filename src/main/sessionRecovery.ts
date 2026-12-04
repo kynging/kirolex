@@ -7,11 +7,13 @@
  * 自动弹的条件要**窄**：只在「再试也没用」的死局 ——
  *   · 模型安全过滤的会话级拦截（`safeguardError.isSafeguardBlock`）；
  *   · 压缩失败、这一轮什么都没出（`safeguardError.turnFailureCard` 的 compact-failed）；
- *   · 笼统 `Internal error` 连着到了 `POISONED_AFTER`、自愈（自动重发 / 换后端会话）也试过了还不行（`isStuckDeadEnd`）。
+ *   · 笼统 `Internal error` 连着到了 `POISONED_AFTER`、自愈（自动重发 / 换后端会话）也试过了还不行（`isStuckDeadEnd`）；
+ *   · 同一上下文连续两次无输出静默卡住（自动重发过一次又卡住，`silentStall.ts` 的 recovery-card）。
  * 普通一次性报错、网络抖动（本来就自动重发）不弹。用户随时也能从侧栏会话菜单主动调出（不落盘，`renderer/recoveryRequest.ts`）。
  */
 import { isBareInternalError, POISONED_AFTER } from './staleSession.ts';
 import { isSafeguardBlock, isSafeguardNoteGroup, isCompactNoteGroup, turnFailureCard } from './safeguardError.ts';
+import { isSilentStallRepeatGroup } from './silentStall.ts';
 
 /** 「自愈上限之后还是不行」那张卡的 `noteGroup`。 */
 export const STUCK_NOTE_GROUP = 'session-stuck';
@@ -20,9 +22,9 @@ export function isStuckNoteGroup(group: unknown): boolean {
   return String(group ?? '') === STUCK_NOTE_GROUP;
 }
 
-/** 会话里这条 KiroLex 提示画成恢复卡（安全过滤 / 压缩失败 / 卡住）。 */
+/** 会话里这条 KiroLex 提示画成恢复卡（安全过滤 / 压缩失败 / 卡住 / 连续两次静默卡住）。 */
 export function isRecoveryNoteGroup(group: unknown): boolean {
-  return isSafeguardNoteGroup(group) || isCompactNoteGroup(group) || isStuckNoteGroup(group);
+  return isSafeguardNoteGroup(group) || isCompactNoteGroup(group) || isStuckNoteGroup(group) || isSilentStallRepeatGroup(group);
 }
 
 export interface StuckInput {

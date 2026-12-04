@@ -151,8 +151,17 @@ describe('a consumed steer reaches the durable transcript', () => {
     assert.match(branch, /persistSteer\?\.\(targetSid, item\.content, item\.msgId[,)]/);
     // Anywhere else would double-write: an un-consumed steer is re-sent through
     // acp:prompt, which persists it on that path.
+    //
+    // The one other place is the silent-stall auto-resend (adoptSteersForStallResend):
+    // it takes the steers OUT of the pending set first, so they are not re-queued
+    // and re-sent through acp:prompt — the resend carries them inside the original
+    // message instead — and persisting them there is their only write.
     const calls = (useAcp.match(/persistSteer\?\./g) || []).length;
-    assert.equal(calls, 1, 'persistSteer is called from more than one place — steers would be duplicated');
+    assert.equal(calls, 2, 'persistSteer is called from more than one place — steers would be duplicated');
+    const adopt = useAcp.slice(useAcp.indexOf('const adoptSteersForStallResend = '));
+    const adoptBody = adopt.slice(0, adopt.indexOf('\n  };\n'));
+    assert.ok(adoptBody.includes('persistSteer?.'), 'the second call site is the stall resend');
+    assert.ok(adoptBody.indexOf('pendingSteersRef.current.') < adoptBody.indexOf('persistSteer?.'), 'removed from the pending set before persisting');
   });
 });
 

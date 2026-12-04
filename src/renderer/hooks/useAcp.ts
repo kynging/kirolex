@@ -29,6 +29,9 @@ import { asSteerParts, toStoredUserLines } from '../steerSplit';
 import { autoContinueMessageId, carryControlMark, viaFor } from '../../main/controlSessions';
 import type { UsageView } from '../usageChip.ts';
 import { asTurnUsage, attachTurnUsage } from '../turnUsageView.ts';
+import { adoptStallSteers } from '../stallSteers.ts';
+import { compactCommandFor } from '../../main/contextReminder.ts';
+import { COMPACT_WAIT_MAX_MS } from '../../main/compactWait.ts';
 import { matchConsumedSteers, parseFailedSteers, settleAtTurnEnd, settleIpcResult, turnBaseId, withFailedSteers, type FailedSteerRecord, type PendingSteer } from '../steerPending';
 import { decideTurnRecovery, adoptedMessages, isReviseRequest, findRecoveryTarget, consumedSteersText, steerInsertIndex, rerunTargetIndex, recoveryClaimOutcome, type TurnPeek } from '../turnRecovery';
 import { insertOptimistic, isDuplicateMessageError, removeOptimistic } from '../queueRetry';
@@ -2077,6 +2080,24 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     return list.map((s) => ({ content: s.content, attachments: s.attachments, msgId: s.msgId }));
   }, [mutateSessionMessages]);
 
+  /**
+   * **静默卡住之后的自动重发：卡住期间插的 steer 并进这一轮**（判据 `stallSteers.adoptStallSteers`）。
+   * 和模型真的吃掉一条 steer（`steer_consumed`）走同一套：标成已并入、落盘并进这一轮的用户消息（persistSteer）——
+   * 于是自动重发（`withConsumedSteers`）把它们接在原问题后面一起发，轮末对账也不会再把它们放回队头另起一轮。
+   * 要在这一轮还没结束时调（主进程把 steer 并进的是**当前这一轮**的用户消息）。
+   */
+  const adoptSteersForStallResend = (sid: string) => {
+    const pending = pendingSteersRef.current.get(sid) || [];
+    const { adopted, keep } = adoptStallSteers(messagesCacheRef.current.get(sid) || [], pending);
+    if (!adopted.length) return;
+    if (keep.length) pendingSteersRef.current.set(sid, keep);
+    else pendingSteersRef.current.delete(sid);
+    mutateSessionMessagesRef.current?.(sid, (prev) => adoptStallSteers(prev, adopted).messages);
+    for (const item of adopted) {
+      void window.kiroApi.persistSteer?.(sid, item.content, item.msgId, item.attachments?.length ? item.attachments : undefined).catch(() => {});
+    }
+  };
+
   // Explicitly drop a session's (or every session's, when sid is omitted)
   // UN-consumed pending steers on an explicit user cancel / hard stop. Unlike
   // takeUnconsumedSteers this does NOT return them for re-queue: the user
@@ -3434,7 +3455,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // onTurnQuiet this one ACTS. Nothing is rendered from here: main writes the reason
     // into the turn's own message, which is permanent and in the right place, whereas
     // anything set here would be a floating notice outliving the turn it describes.
-    const removeTurnWedged = window.kiroApi.onTurnWedged?.(({ sessionId: sid, produced }) => {
+    const removeTurnWedged = window.kiroApi.onTurnWedged?.(({ sessionId: sid, produced, silentStall }) => {
       if (!sid) return;
       /* 卡死的是侧栏 review 的改写那一轮：不自动续写、不自动重发（见 `isReviseRequest`） */
       const lastUser = [...(messagesCacheRef.current.get(sid) || [])].reverse().find((m) => m.role === 'user' && !isKirolexNote(m));
@@ -3445,6 +3466,11 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         还会和 driver 的校验 / 下一轮抢这条会话 —— 而且窗口开着和刷新后行为不一样。
       */
       if (loopingIdsRef.current.has(sid) || isLoopRoundMessageId(lastUser?.id)) return;
+      /*
+        **静默卡住、自动重发过一次的那一轮又卡住了**（main silentStall.ts）：不再重发 —— 主进程已经在会话里放了恢复卡
+        （换模型 / 换引擎 / 回滚 / 换后端会话），由你选。
+      */
+      if (silentStall === 'repeated') { setSessionActivity(sid, null); return; }
       if (produced) {
         // A partial reply exists, so resending would duplicate it -- but the turn was
         // still CUT SHORT by us, and it used to be left looking completed: no banner, an
@@ -3491,6 +3517,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       }
       // The auto-resend, by contrast, IS live, so it gets a status line.
       setSessionActivity(sid, t('⏳ No response this turn; interrupted and resending…'));
+      /* 静默卡住的自动重发（只这一次）：卡住期间插进去、模型一直没读到的 steer 并进这一轮一起重发（stallSteers.ts） */
+      if (silentStall === 'resend') adoptSteersForStallResend(sid);
 
       void (async () => {
         // The event is emitted the moment main DECIDES, before the interrupt lands,
@@ -5790,7 +5818,7 @@ ${text}`,
    *
    * @param target 切到什么（给人看的，卡片上那句），写进会话里那行提示。
    */
-  const stopAndSwitchNow = useCallback(async (targetSid?: string | null, target?: string) => {
+  const stopAndSwitchNow = useCallback(async (targetSid?: string | null, target?: string, opts?: { resendAsIs?: boolean }) => {
     const sid = targetSid || currentSessionRef.current;
     /* 这一轮已经自己结束了：切换在它结束时就应用了，没什么可停的 */
     if (!sid || !streamingIdsRef.current.has(sid)) return;
@@ -5810,6 +5838,8 @@ ${text}`,
     try {
       if (!looping) endLoop(sid, 'aborted');
       turnOutcomeRef.current.set(sid, { kind: 'cancelled' });
+      /* 静默提示卡上点的「切换并重发」：卡住期间插的 steer 并进这一轮，原样重发时一起带上（同自动重发） */
+      if (opts?.resendAsIs) adoptSteersForStallResend(sid);
       /* 不要取消后的那段提示文字：没产出的一轮要原样重发，多出来的字会让主进程当成「已经开始做了」 */
       try { await window.kiroApi.cancel(sid, modelForSession(sid), true); } catch { /* 照样等切换结果 */ }
       removeStreaming(sid);
@@ -5823,6 +5853,7 @@ ${text}`,
         produced: turnProduced(msgs, idx),
         origin: turnOriginOf(base, AUTO_CONTINUE_PROMPTS),
         switched: res && res.failed.length === 0 ? 'ok' : 'failed',
+        resendAsIs: !!opts?.resendAsIs,
       });
       const what = target || t('the new setting');
       /* 等它落盘再往下：重发那条路要在这些提示之后发（不截记录，见 rerunFromMessage 的 sameId） */
@@ -5841,7 +5872,9 @@ ${text}`,
       }
       if (plan.action === 'resend') {
         await note(t('Switched to {target} and resent this message.', { target: what }));
-        await rerunFromMessageRef.current?.(base.id, withConsumedSteers(msgs, idx), { carryMark: true, sameId: true }, sid);
+        /* 已有产出（只有「切换并重发」会走到这里）：同中断条的「重跑」—— 新 id（保留来源标记），截掉这一轮再发 */
+        if (plan.newId) await rerunFromMessageRef.current?.(base.id, withConsumedSteers(msgs, idx), { messageId: rerunIdFor(base.id) }, sid);
+        else await rerunFromMessageRef.current?.(base.id, withConsumedSteers(msgs, idx), { carryMark: true, sameId: true }, sid);
         return;
       }
       await note(t('Stopped this turn; switched to {target} and continuing from where it left off.', { target: what }));
@@ -5854,6 +5887,69 @@ ${text}`,
         autoContinueInFlightRef.current.delete(sid);
         noteError(sid, err?.message || String(err));
       }
+    } finally {
+      markRecovering(sid, false);
+      void window.kiroApi.holdTurnRecovery?.(sid, false);
+    }
+  }, []);
+
+  const sendQueuedMessageRef = useRef(sendQueuedMessage);
+  sendQueuedMessageRef.current = sendQueuedMessage;
+  /**
+   * **静默提示卡上的「停止并压缩后重发」**（只有 kiro；ChatArea 的 SilentStallCard）—— 卡住可能是上下文太大。
+   * 和「停止这一轮并立即切换」同一个形状：中断这一轮（不放回输入框、不标「下一条覆盖」）→ 发 /compact（和上下文提醒条的「压缩」
+   * 同一条 `sendQueuedMessage` maintenance 路）→ 等压缩做完 → 原样重发原问题（卡住期间插的 steer 并进去）：还没产出就沿用同一个 id，
+   * 已有产出就用新 id 重跑（判据 `decideStopSwitchFollowUp` 的 `resendAsIs`）。压缩没做成就停在那儿、说一句。
+   */
+  const stopCompactAndResend = useCallback(async (targetSid?: string | null): Promise<{ ok: boolean; error?: string }> => {
+    const sid = targetSid || currentSessionRef.current;
+    if (!sid || !streamingIdsRef.current.has(sid)) return { ok: false, error: t('This turn has already ended.') };
+    const command = compactCommandFor(sessionsRef.current.find((s) => s.id === sid)?.engine as any);
+    if (!command || loopingIdsRef.current.has(sid)) return { ok: false };
+    const note = async (text: string) => { try { await window.kiroApi.sessionNote?.(sid, text, noteVariants(text)); } catch { /* 提示写不进去不挡接着做 */ } };
+    /* 后端空下来（不在跑、不在压缩、没被占）才往下走；等不到返回 false */
+    const waitIdle = async (ms: number): Promise<boolean> => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        let reason: string | null = null;
+        try { reason = (await window.kiroApi.getBusyMap?.())?.[sid] ?? null; } catch { reason = null; }
+        if (!reason || !(reason === 'turn' || reason === 'compacting' || isBackendOccupied(reason))) return true;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      return false;
+    };
+    markRecovering(sid, true);
+    void window.kiroApi.holdTurnRecovery?.(sid, true);
+    try {
+      /* 卡住期间插的 steer 先并进这一轮（落盘并进那条用户消息），重发时一起发 */
+      adoptSteersForStallResend(sid);
+      turnOutcomeRef.current.set(sid, { kind: 'cancelled' });
+      try { await window.kiroApi.cancel(sid, modelForSession(sid), true); } catch { /* 照样往下 */ }
+      removeStreaming(sid);
+      dropPermissionCardIfEnded(sid);
+      const msgs = messagesCacheRef.current.get(sid) || [];
+      const idx = turnBaseIndex(msgs);
+      if (idx < 0) return { ok: false };
+      const base = msgs[idx];
+      const resendText = withConsumedSteers(msgs, idx);
+      const produced = turnProduced(msgs, idx);
+      await note(t('Stopped this turn; compacting the context, then resending it.'));
+      if (!(await waitIdle(30_000))) return { ok: false, error: t('The stopped turn did not finish in time; compact and resend it yourself.') };
+      let compacted = true;
+      try {
+        if (await sendQueuedMessageRef.current(sid, command, [], { maintenance: true }) === 'skipped') compacted = false;
+        else compacted = turnOutcomeRef.current.get(sid)?.kind !== 'error';
+      } catch { compacted = false; }
+      if (compacted) compacted = await waitIdle(COMPACT_WAIT_MAX_MS + 30_000);
+      if (!compacted) {
+        await note(t('Compaction did not finish, so this turn was not resent. Resend it yourself when ready.'));
+        return { ok: false, error: t('Compaction did not finish.') };
+      }
+      /* 你点的「压缩后重发」：原样重发原问题。已有产出（跑过工具 / 出过字）时同一个 id 已经算「开始做过了」，用新 id 重跑（同中断条的「重跑」） */
+      const plan = decideStopSwitchFollowUp({ produced, origin: turnOriginOf(base, AUTO_CONTINUE_PROMPTS), switched: 'ok', resendAsIs: true });
+      if (plan.newId) await rerunFromMessageRef.current?.(base.id, resendText, { messageId: rerunIdFor(base.id) }, sid);
+      else await rerunFromMessageRef.current?.(base.id, resendText, { carryMark: true, sameId: true }, sid);
+      return { ok: true };
     } finally {
       markRecovering(sid, false);
       void window.kiroApi.holdTurnRecovery?.(sid, false);
@@ -6372,6 +6468,7 @@ ${text}`,
     unsentSessionIds,
     rerunInterruptedTurn,
     stopAndSwitchNow,
+    stopCompactAndResend,
     connectingSessionIds,
     failedSessionIds,
     historyLoadingIds,
