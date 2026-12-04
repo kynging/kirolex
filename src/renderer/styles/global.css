@@ -6374,6 +6374,72 @@ button, input, select, textarea {
   background: var(--bg-hover);
 }
 
+/* Markdown table + hover 「复制表格」 (same look as the code-block Copy). The tools sit
+   on the wrapper, OUTSIDE .md-table-scroll, so on a horizontally scrolled wide table
+   they stay at the visible top-right corner instead of scrolling away. */
+.md-table-wrap {
+  position: relative;
+}
+.md-table-tools {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  display: flex;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  /* keeps the button labels out of a default (not taken over) copy that spans the table */
+  user-select: none;
+}
+.md-table-wrap:hover .md-table-tools,
+.md-table-tools.open,
+.md-table-tools:focus-within {
+  opacity: 1;
+}
+.md-table-copy,
+.md-table-copy-more,
+.md-table-menu {
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.md-table-copy,
+.md-table-copy-more {
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.md-table-copy { border-radius: 5px 0 0 5px; }
+.md-table-copy-more { border-left: none; border-radius: 0 5px 5px 0; padding: 2px 5px; }
+.md-table-copy:hover,
+.md-table-copy-more:hover,
+.md-table-menu button:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.md-table-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  white-space: nowrap;
+}
+.md-table-menu button {
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 4px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
 /* Image attachments show an actual thumbnail. They used to render as
    "📁 Screenshot 1" -- an icon plus a name, which said nothing about WHAT was sent,
    so a pasted screenshot was unverifiable after the fact. */

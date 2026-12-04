@@ -9,6 +9,9 @@ import { JsonCodeEditor } from './JsonCodeEditor';
 import { formatJsonOnOpen, formatJsonText } from '../jsonText.ts';
 import ReactMarkdown from 'react-markdown';
 import { mdText } from '../mdText';
+// 表格的「复制表格」按钮和选区 copy 接管（格式化是纯函数，在 tableCopy.ts）
+import { copyTable, installTableCopy } from '../tableCopyDom';
+import { remarkTableSource } from '../tableCopy';
 // 「这段文字是不是路径」的判据 —— 抽出来是为了能被 node:test 测到（.tsx 跑不了测试）
 import { FILE_TOKEN_RE, PATH_RE, hrefToLocalPath } from '../filePaths';
 // 清空上下文那条分界线：默认视图收到它之后，并在原位画出来（判据见那个模块）
@@ -269,11 +272,11 @@ const MD_COMPONENTS = {
   // in a 275px split pane -- so the wrapper gives it somewhere to scroll. Without it
   // the overflow was clipped by the transcript's `overflow-x: hidden` and the data was
   // simply gone (measured: a 791px table inside a 275px container).
-  table: ({ children, ...props }: any) => (
-    <div className="md-table-scroll">
-      <table {...props}>{children}</table>
-    </div>
-  ),
+  //
+  // MdTable adds the hover 「复制表格」 button and the selection-copy takeover (see tableCopyDom).
+  // `node` is react-markdown's hast node -- spreading it onto <table> used to leak
+  // `node="[object Object]"` into the DOM (and into every copied html).
+  table: ({ children, node: _node, ...props }: any) => <MdTable tableProps={props}>{children}</MdTable>,
   // Fenced code blocks had NO copy button -- only user-message blocks and pasted
   // blobs did. A one-line URL in a code fence was therefore unselectable in
   // practice: it overflows horizontally, so dragging to select it scrolls away.
@@ -411,6 +414,54 @@ const MdCodeBlock: React.FC<{ text: string; preProps?: any; children?: React.Rea
   );
 };
 
+/**
+ * 一张 Markdown 表格 + 悬停时右上角的「复制表格」（html + TSV，粘到 Excel / 文档里是真表格），
+ * 旁边的小下拉可以改成「复制为 Markdown」。选区 copy 的接管也在这里挂上（全局一个监听，引用计数）。
+ * 按钮放在滚动容器外面：宽表横向滚动时按钮仍停在可见的右上角。
+ */
+const MdTable: React.FC<{ tableProps?: any; children?: React.ReactNode }> = ({ tableProps, children }) => {
+  const t = useT();
+  const tableRef = useRef<HTMLTableElement>(null);
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const [copied, setCopied] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => installTableCopy(), []);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const close = (e: MouseEvent) => { if (!toolsRef.current?.contains(e.target as Node)) setMenuOpen(false); };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [menuOpen]);
+  const copy = (as: 'table' | 'markdown') => {
+    setMenuOpen(false);
+    if (!tableRef.current) return;
+    void copyTable(tableRef.current, as).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    });
+  };
+  return (
+    <div className="md-table-wrap">
+      <div ref={toolsRef} className={`md-table-tools${menuOpen ? ' open' : ''}`}>
+        <button type="button" className="md-table-copy" onClick={() => copy('table')} title={t('Copy this table (pastes as a real table into Excel and documents)')}>
+          {copied ? t('Copied') : t('Copy table')}
+        </button>
+        <button type="button" className="md-table-copy-more" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)} title={t('More copy formats')}>▾</button>
+        {menuOpen && (
+          <div className="md-table-menu" role="menu">
+            <button type="button" role="menuitem" onClick={() => copy('table')}>{t('Copy as table (HTML + tab-separated text)')}</button>
+            <button type="button" role="menuitem" onClick={() => copy('markdown')}>{t('Copy as Markdown')}</button>
+          </div>
+        )}
+      </div>
+      <div className="md-table-scroll">
+        <table {...tableProps} ref={tableRef} data-md-table="">{children}</table>
+      </div>
+    </div>
+  );
+};
+
 // Linkify absolute file/dir paths in plain text. Tightened to avoid matching prose
 // like "/update/delete": require a Windows path, a path under a known root, or a
 // path ending in a file extension.
@@ -440,7 +491,8 @@ function remarkLinkifyPaths() {
     }) as any);
   };
 }
-const MD_REMARK = [remarkGfm, remarkLinkifyPaths];
+// remarkTableSource：每张表的 Markdown 原文记到 <table data-md-source> 上，「复制为 Markdown」复制的就是它
+const MD_REMARK = [remarkGfm, remarkLinkifyPaths, remarkTableSource];
 
 /* 常量在模块作用域，拿不到 hook —— 所以这里存**英文 key**，翻译发生在渲染点（`t(suggestion)`）。 */
 const PROMPT_SUGGESTIONS = [

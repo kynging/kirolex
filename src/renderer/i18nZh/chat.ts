@@ -659,4 +659,10 @@ export const ZH_CHAT: Record<string, string> = {
   'The stopped turn did not finish in time; compact and resend it yourself.': '停下的这一轮迟迟没有收尾；请自己压缩后再重发。',
   'Compaction did not finish, so this turn was not resent. Resend it yourself when ready.': '压缩没有完成，这一轮没有重发。准备好后请自己重发。',
   'Compaction did not finish.': '压缩没有完成。',
+  // ── ChatArea MdTable（复制表格）──
+  'Copy table': '复制表格',
+  'Copy this table (pastes as a real table into Excel and documents)': '复制这张表（粘到 Excel、文档里是真表格）',
+  'More copy formats': '更多复制格式',
+  'Copy as table (HTML + tab-separated text)': '复制为表格（HTML + 制表符文本）',
+  'Copy as Markdown': '复制为 Markdown',
 };
