@@ -312,6 +312,7 @@ declare global {
       /** 主进程记完账之后推一把 —— run 可能有新的一波能跑了（见 `run:advance`） */
       onRunAdvance?: (callback: (data: { project: string; id: string }) => void) => () => void;
       memoryBytes: (projectId?: string, sessionId?: string) => Promise<{ global: number; project: number; session: number }>;
+      watchMemory?: (projectId?: string, sessionId?: string) => Promise<boolean>;
       backupMemory: (scope: 'global' | 'project' | 'session', projectId?: string, sessionId?: string) => Promise<{ ok: boolean; at: string | null }>;
       compactMemoryNow?: (scope: 'project' | 'session', projectId?: string, sessionId?: string) => Promise<{ ok: boolean; status?: string; beforeBytes?: number; afterBytes?: number; backupPath?: string; error?: string }>;
       memoryCompactDiff?: (backupPath: string) => Promise<{ ok: boolean; before?: string; after?: string; error?: string }>;
@@ -1541,6 +1542,10 @@ const App: React.FC = () => {
       .catch(() => {});
     return () => { alive = false; };
   }, [currentProjectId, currentSessionId, showMemory]);
+  /* 切会话 / 换项目时换监视对象：这几个文件在 KiroLex 外被改写，横幅也跟着刷新（失败就只靠每轮推送） */
+  useEffect(() => {
+    void window.kiroApi.watchMemory?.(currentProjectId || undefined, currentSessionId || undefined)?.catch(() => {});
+  }, [currentProjectId, currentSessionId]);
 
   /**
    * 点【压缩】：先备份，再把那句固定提示词当成**可见的用户消息**发出去。

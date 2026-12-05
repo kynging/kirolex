@@ -331,6 +331,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /** 三层记忆各自的字节数。每轮注入后主进程也会主动推 `acp:memory-bytes`；这个 invoke 是给
    *  「打开就要看到」和「手动清理完立刻更新」两个时机用的。 */
   memoryBytes: (projectId?: string, sessionId?: string) => ipcRenderer.invoke('acp:memory-bytes', projectId, sessionId),
+  /** 切会话时调：主进程改为监视这条会话的三层记忆文件，在 KiroLex 外被改写也会推 `acp:memory-bytes`。 */
+  watchMemory: (projectId?: string, sessionId?: string) => ipcRenderer.invoke('acp:watch-memory', projectId, sessionId),
   /** 压缩某一层记忆前先备份（每层各留最近 3 份）。让模型重写自己的记忆文件而没有备份太危险 ——
    *  删会话时 memory 是硬删不进 trash，已经真实丢过一次。 */
   backupMemory: (scope: 'global' | 'project' | 'session', projectId?: string, sessionId?: string) =>

@@ -159,6 +159,14 @@ export function memoryLayerBytes(projectId?: string, sessionId?: string): {
   };
 }
 
+/** 三层记忆文件的确切路径（给 `memoryBytesWatch` 挂监视用）；非法 id 那一层跳过。 */
+export function memoryLayerPaths(projectId?: string, sessionId?: string): string[] {
+  const out = [globalPath];
+  try { if (projectId) out.push(projectPath(projectId)); } catch { /* 非法 id */ }
+  try { if (sessionId) out.push(sessionPath(sessionId)); } catch { /* 非法 id */ }
+  return out;
+}
+
 /**
  * 压缩前把某一层记忆备份一份，只留最近 `MEMORY_BACKUPS` 份。
  *

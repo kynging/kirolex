@@ -113,7 +113,8 @@ import { BG_DEFAULT_TIMEOUT_SEC, BG_MAX_TIMEOUT_SEC, WATCH_MAX_TIMEOUT_SEC, BgJo
 import { BG_JOBS_REL, applyFetchedState, bgObjectRel, bgRunnerLost, bgStateBody, bgTombstoneBody, collectBucketBgJobs, FOREIGN_KEEP_MS, forgetBgSession, pruneEndedForeign, recordedBgJobIds, parseRemoteBgState, parseRerunMark, parseStopRequest, planBgSync, planStopRequests, readBgLedger, rerunBody, rerunHash, stopRequestBody, writeBgLedger, type BgStopRequest, type BgSyncLedger } from './bgJobSync.ts';
 import { adapterScheduleNote, callWakeTool, switchCarryOverText, type WakeHost } from './wakeTools.ts';
 import * as projectStore from './projectStore.ts';
-import { backupMemoryLayer, buildMemoryPartsAsync, deleteProjectMemory, deleteSessionMemory, memoryLayerBytes, readMemory, writeMemory, type MemoryParts } from './memory';
+import { backupMemoryLayer, buildMemoryPartsAsync, deleteProjectMemory, deleteSessionMemory, memoryLayerBytes, memoryLayerPaths, readMemory, writeMemory, type MemoryParts } from './memory';
+import { createMemoryWatcher } from './memoryBytesWatch';
 import { contextPercentOf, markContextReset, normalizeMemoryFullInterval, noteContextUsage, planInjection, remoteBriefLine, type InjectCadence } from './injectionCadence';
 import { formatMemoryBytes, type MemoryScope } from './memoryPolicy.ts';
 import { autoCompactDue, compactLedgerKey, gatedCompaction, localDay, runLargeCompaction, type CompactScope, type LargeCompactOutcome } from './largeMemory.ts';
@@ -1769,6 +1770,18 @@ function busyReasonFor(sessionId: string): BusyReason {
   }
   return null;
 }
+/** 把三层记忆的体积推给渲染层（横幅用）。一轮开始注入后、一轮结束时、监视到外部改写时各推一次。 */
+function pushMemoryBytes(sessionId: string, projectId?: string | null): void {
+  try {
+    const bytes = memoryLayerBytes(projectId || undefined, sessionId);
+    mainWindow?.webContents.send('acp:memory-bytes', { sessionId, projectId: projectId || null, ...bytes });
+  } catch {}
+}
+/** 只监视当前显示的那条会话（渲染层切会话时 `acp:watch-memory` 换对象），见 `memoryBytesWatch.ts`。 */
+let memoryWatchTarget: { sessionId: string; projectId?: string } | null = null;
+const memoryWatcher = createMemoryWatcher(() => {
+  if (memoryWatchTarget) pushMemoryBytes(memoryWatchTarget.sessionId, memoryWatchTarget.projectId);
+});
 function emitSessionBusy(sessionId: string) {
   const reason = busyReasonFor(sessionId);
   const detail = reason === 'priming' ? sessionClients.get(sessionId)?.primeDetail : undefined;
@@ -13638,12 +13651,7 @@ ${hint}` : ''}` };
      * 刻意**不**放在上面那个 try 里：那一块被 `memoryInjection` feature flag 门控，寄生进去
      * 会让关掉 flag 静默杀死横幅，而且没有任何报错。
      */
-    try {
-      const bytes = memoryLayerBytes(effectiveProjectId, sessionId);
-      mainWindow?.webContents.send('acp:memory-bytes', {
-        sessionId, projectId: effectiveProjectId || null, ...bytes,
-      });
-    } catch {}
+    pushMemoryBytes(sessionId, effectiveProjectId);
     // DEFERRED PREPEND. The snapshot joins the request only now, AFTER the user
     // message is on disk, for the same reason the memory block does: `promptText`
     // above is derived from `prompt`, so a block prepended earlier is inside the
@@ -14313,6 +14321,8 @@ ${hint}` : ''}` };
           else { e.busy = false; e.lastUsedAt = Date.now(); }
         }
         emitSessionBusy(sessionId);
+        /* 一轮结束（不论 stopReason / 出错）再推一次体积：模型这一轮里用 shell / fs_write 等改了记忆文件，横幅这时就更新，不用等下一轮开始 */
+        pushMemoryBytes(sessionId, effectiveProjectId);
         /**
          * 一轮对话结束 —— 如果这条会话正在替某个 flow 节点干活，**在这里**把账记上。
          *
@@ -22587,6 +22597,13 @@ ${hint}` : ''}` };
    *  MemoryDialog 保存之后（你手动清理完立刻消失，不用等下一轮对话）。 */
   ipcMain.handle('acp:memory-bytes', async (_event, projectId?: string, sessionId?: string) => {
     return memoryLayerBytes(projectId, memorySessionId(sessionId, 'memory-bytes'));
+  });
+  /** 切会话时换监视对象：只挂当前这条会话的三层记忆文件（外部改写 → 去抖后推 `acp:memory-bytes`）。 */
+  ipcMain.handle('acp:watch-memory', async (_event, projectId?: string, sessionId?: string) => {
+    const sid = memorySessionId(sessionId, 'watch-memory');
+    memoryWatchTarget = sid ? { sessionId: sid, projectId: projectId || undefined } : null;
+    if (!memoryWatchTarget) { memoryWatcher.close(); return false; }
+    return memoryWatcher.retarget(memoryLayerPaths(projectId || undefined, sid));
   });
 
   /** 压缩前备份某一层记忆。时间戳由主进程生成，渲染进程不需要关心命名规则。 */
