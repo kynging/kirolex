@@ -70,6 +70,7 @@ import {
   type BucketOps, type CleanupResult,
 } from './cloudTrash.ts';
 import { mergeTranscripts, mergeRecords, guardMergedPlacement, vetRestoredRecord } from './transcriptMerge.ts';
+import { sessionLocalCwd, type LocalCwdDeps } from './sessionLocalDir.ts';
 import { attachCheckpoint, resumeOrFresh, AttachCancelled, type AttachLiveness } from './attachCancel.ts';
 import { lateEventGate, adoptUnlessDeleted } from './lateSessionEvents.ts';
 import { restorePlacement, catalogProject, restoreTarget, restoreRunPlan, restoreRemote, validRestoreProject } from './restoreArchive.ts';
@@ -7380,6 +7381,18 @@ const replyWatcher = new ReplyWatcher({
 });
 
 /** kirolex-local 上那组工具的落地：定时任务就是现有的定时任务（同一个存储、同一个计时器）。 */
+/**
+ * bg_run / watch / checkCommand / 「在本机重新运行」的 cwd：本机规则（`localDirOrSessionDir`，即这条会话的 files/），
+ * 不读 record.localDir —— 从别的电脑迁来、重启后还没 attach 的会话，记录里是那台的路径（/Users/… 在 Windows 上不存在）。
+ */
+const localCwdDeps: LocalCwdDeps = {
+  filesDir: (id) => localDirOrSessionDir(id),
+  exists: (d) => fs.existsSync(d),
+  /* 删掉的会话不把目录建回来：让执行器照常报 cwd 不存在 */
+  ensure: (id, d) => { if (!store.wouldResurrect(id)) fs.mkdirSync(d, { recursive: true }); },
+  warn: (m) => logger.warn('bg', m),
+};
+
 const wakeHost: WakeHost = {
   now: () => Date.now(),
   createSchedule: (sessionId, spec, expiresAt) => {
@@ -7417,8 +7430,8 @@ const wakeHost: WakeHost = {
     return { ok: true };
   },
   bg: bgJobs,
-  /* 同 `local_bash`：跑在本机、cwd 是这条会话的**本地**工作目录（远程会话的 entry.cwd 是远端草稿目录，不能用） */
-  cwdFor: (sessionId, fallback) => sessionClients.get(sessionId)?.localDir || store.readRecord(sessionId)?.localDir || fallback,
+  /* 同 `local_bash`：跑在本机、cwd 是这条会话的**本地**工作目录（远程会话的 entry.cwd 是远端草稿目录，不能用）—— 见 localCwdDeps */
+  cwdFor: (sessionId, _fallback) => sessionLocalCwd(sessionId, localCwdDeps),
   markOutputSeen: (sessionId) => markBgOutputSeen(sessionId),
 };
 

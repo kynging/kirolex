@@ -69,7 +69,9 @@ describe('工具挂在 kirolex-local 上，本地会话和远程会话都有', (
   });
 
   test('后台命令的 cwd 是会话的本地工作目录（远程会话的 entry.cwd 是远端草稿目录，不能用）', () => {
-    assert.match(MAIN, /cwdFor: \(sessionId, fallback\) => sessionClients\.get\(sessionId\)\?\.localDir \|\| store\.readRecord\(sessionId\)\?\.localDir \|\| fallback/);
+    /* 本机规则（会话的 files/），不读 record.localDir —— 从别的电脑迁来的会话记录里是那台的路径（见 sessionLocalDir.test.ts） */
+    assert.match(MAIN, /cwdFor: \(sessionId, _fallback\) => sessionLocalCwd\(sessionId, localCwdDeps\)/);
+    assert.match(MAIN, /filesDir: \(id\) => localDirOrSessionDir\(id\)/);
   });
 });
 

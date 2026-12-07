@@ -11,6 +11,7 @@ import { parseTranscriptText, parseTranscriptTextChunked } from './transcriptPar
 import { carryReplyMarks, completedReplyInText, messageIdStatusInText, type MessageIdStatus } from './promptDedupe.ts';
 import { carryBackendAnchors, remapAnchorsToFork } from './editFork.ts';
 import { planTranscriptRewrite } from './transcriptRewrite.ts';
+import { localizeRecordLocalDir } from './sessionLocalDir.ts';
 import type { QuestionCard } from './elicitation.ts';
 import type { SessionCost } from './sessionCost.ts';
 import type { TurnUsage } from './turnUsage.ts';
@@ -639,12 +640,29 @@ export function writeRecord(rec: SessionRecord): boolean {
   return true;
 }
 
+/**
+ * **`localDir` 是别的电脑的路径就改成本机的 files/**（`sessionLocalDir.ts`）—— 同步合并 / 从桶里恢复 / 跟随云端归属都经
+ * `writeRecordKeepUpdatedAt` 落盘；本机还没有这条记录时合并结果直接是云上那份，它的 `localDir` 是那台的
+ * （Mac 的 /Users/…/files 到了 Windows 上不存在）。本机自己的路径、项目目录不动。
+ */
+function localizeLocalDir(rec: SessionRecord): void {
+  const r = localizeRecordLocalDir(rec, rec.id, {
+    platform: process.platform,
+    localFilesDir: path.join(dirFor(rec.id), 'files'),
+    exists: (p) => fs.existsSync(p),
+  });
+  if (!r.from) return;
+  rec.localDir = r.rec.localDir;
+  logger.warn('session', `${rec.id}: localDir 是别的电脑的路径，改成本机的：${r.from} -> ${rec.localDir}`);
+}
+
 /** Overwrite record.json WITHOUT bumping updatedAt (sync-side bookkeeping that is
  *  not a user edit, e.g. following another machine's project/archive move). */
 export function writeRecordKeepUpdatedAt(rec: SessionRecord): boolean {
   if (isAdvancedOnlySession(rec.id)) return false;
   if (refuseResurrect(rec.id, 'writeRecordKeepUpdatedAt')) return false;
   keepOutOfAdvancedProject(rec, 'writeRecordKeepUpdatedAt');
+  localizeLocalDir(rec);
   ensureDir(rec.id);
   const tmp = recordPath(rec.id) + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(rec, null, 2));
