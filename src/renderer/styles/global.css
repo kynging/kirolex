@@ -9971,14 +9971,6 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 .rv-page-tools { display: flex; align-items: center; gap: 6px; padding: 4px 0 0; }
 .rv-page-tools-hint { font-size: 9px; color: var(--text-tertiary); }
 .rv-page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.rt-block-drop.rv-drop-page {
-  width: auto; height: 20px; padding: 0 7px; white-space: nowrap; font-size: 10px;
-  opacity: .75; pointer-events: auto;
-}
-.rv-review-pagerow {
-  list-style: none; margin: 0; padding: 0;
-  display: flex; flex-wrap: wrap; gap: 6px;
-}
 .rv-review-pagecell {
   position: relative; padding: 4px 8px; min-width: 96px;
   border: 1px solid var(--border); border-radius: 5px; background: var(--bg-tertiary);
@@ -10077,7 +10069,8 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-review .rv-page-tools .rv-insert-btn,
 .rv-review .rv-page-tools .rt-block-drop,
 .rv-review .rt-block-drop.rv-drop-page { position: static; opacity: .8; }
-.rv-review .rt-block-drop.rv-drop-page { width: auto; padding: 0 7px; white-space: nowrap; }
+/* ✕ 和 💬 / ＋ 一样是 20×20 的小方块，紧挨在 ＋ 右边；标了删变成「↩ 保留」时才按字撑宽 */
+.rv-review .rt-block-drop.rv-drop-page.on { width: auto; padding: 0 7px; white-space: nowrap; }
 /* 页级按钮不在 .rv-review-block 里，没有「整行 hover」那一层 —— 自己 hover / 有草稿 / 标了删时完全不透明 */
 .rv-review .rv-page-tools .rt-note-btn:is(:hover, :focus-visible, .has-note),
 .rv-review .rv-page-tools .rv-insert-btn:is(:hover, :focus-visible, .has-note),

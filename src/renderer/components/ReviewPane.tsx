@@ -1527,19 +1527,28 @@ export const ReviewPane: React.FC<{
       );
   };
 
-  /** 删掉这一页（标记）—— 写出字来、单独摆在页头（它删的是整页，和"对某样东西提意见"不是一类动作）。 */
+  /**
+   * 删掉这一页（标记）—— 一个和 💬 / ＋ 一样大的 ✕，摆在**每页底下那一行里、紧挨 ＋ 的右边**（`pageToolRow`）。
+   * 原来是顶上一整排「✕ 删掉这一页」+ 讲稿栏页头里各一个 ——「为什么 ppt 的编辑界面上面还显示了所有页面的
+   * 删除按钮？这个不需要了」。已标删除的页变成「↩ 保留」，开着框时也留着（那是唯一能撤回的入口）。
+   */
   const dropPageBtn = (page: number) => {
     const gone = !!dropped[page];
+    const label = gone
+      ? t("Keep page {page} (don't delete it)", { page })
+      : t('Delete page {page} (slide and notes together, submitted together when you click "✓ Confirm")', { page });
     return (
       <button
         type="button"
         className={`rt-block-drop rv-drop-page${gone ? ' on' : ''} nopan nodrag`}
-        title={gone ? t('Keep it') : t('Mark this page for deletion, slide and notes together (submitted together when you click "✓ Confirm")')}
-        onClick={() => {
+        title={label}
+        aria-label={label}
+        onClick={(e) => {
+          e.stopPropagation();
           setDropped((cur) => { const n = { ...cur }; if (gone) delete n[page]; else n[page] = true; return n; });
           if (!gone) bumpMark(`drop:${page}`);
         }}
-      >{gone ? t('↩ Keep it') : t('✕ Delete this page')}</button>
+      >{gone ? t('↩ Keep') : '✕'}</button>
     );
   };
 
@@ -1550,15 +1559,22 @@ export const ReviewPane: React.FC<{
     if (busy.length) return <>{busy.map(jobRow)}</>;
     const open = openAt === page;
     const adding = insertAt === page;
+    /* 这一页有活在跑（含讲稿那条）时不给删 —— 和原来页头里那个同一个判定 */
+    const canDrop = !jobs.some((j) => j.line === page);
     return (
       <>
-        {!open && !adding && (
+        {((!open && !adding) || (canDrop && dropped[page])) && (
           <div className="rv-page-tools">
             <div className="rv-review-tools">
-              <CommentOpener onClick={() => openBox('comment', page)} active={!!draftOf(String(page)).trim()} title={t('Comment on the layout of page {page}', { page })} />
-              <button type="button" className={`rv-insert-btn${draftOf(`+${page}`).trim() ? ' has-note' : ''} nopan nodrag`}
-                title={t('Add a page after page {page}', { page })}
-                onClick={(e) => { e.stopPropagation(); openBox('insert', page); }}>＋</button>
+              {!open && !adding && (
+                <>
+                  <CommentOpener onClick={() => openBox('comment', page)} active={!!draftOf(String(page)).trim()} title={t('Comment on the layout of page {page}', { page })} />
+                  <button type="button" className={`rv-insert-btn${draftOf(`+${page}`).trim() ? ' has-note' : ''} nopan nodrag`}
+                    title={t('Add a page after page {page}', { page })}
+                    onClick={(e) => { e.stopPropagation(); openBox('insert', page); }}>＋</button>
+                </>
+              )}
+              {canDrop && dropPageBtn(page)}
             </div>
           </div>
         )}
@@ -1719,17 +1735,6 @@ export const ReviewPane: React.FC<{
         {ownerless}
         {/* 讲稿为什么没有 —— 多半是没装 python-pptx。预览和逐页意见不受影响 */}
         {notesWhy && <p className="rv-review-hint">{notesWhy}</p>}
-        {on && pageCount !== null && !hasNotes && (
-          /* 没有讲稿时这一排只放页码和「删掉这一页」；评论入口在每页底下 */
-          <ol className="rv-review-pagerow">
-            {blocks.map((block) => (
-              <li key={block.index} className={`rv-review-pagecell${dropped[block.index] ? ' dropped' : ''}`}>
-                <span className="rv-review-anchor">{t('Page {n}', { n: block.index })}</span>
-                {dropPageBtn(block.index)}
-              </li>
-            ))}
-          </ol>
-        )}
         <div className="rv-review-pdf">
           <PdfView
             bytes={bytes!}
@@ -1748,7 +1753,6 @@ export const ReviewPane: React.FC<{
                   <div className={`rv-review-pagecell${dropped[page] ? ' dropped' : ''}`}>
                     <div className="rv-page-head">
                       <span className="rv-review-anchor">{t('Page {n}', { n: page })}</span>
-                      {on && !jobs.some((j) => j.line === page) && dropPageBtn(page)}
                     </div>
                     {note
                       ? <div className="rv-review-note">{note}</div>
