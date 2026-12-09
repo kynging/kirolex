@@ -14,7 +14,9 @@ import { autoFoldPanels, filePanelMax } from './panelFit';
 import { SCHEDULE_DISMISSED_KEY, endedElsewhereSummary, schedulesBySession, sessionScheduleSummary, type ScheduleSummary } from './scheduleView';
 import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobDetailView, type BgJobRow } from './bgJobsView';
 import { startupBlocksSend } from './createStages';
-import { queueUntilConnected, queueableMessage, waitsForConnection, type ConnectingFacts } from './connectingSend.ts';
+import { queueUntilConnected, queueUntilAttached, queueableMessage, waitsForConnection, QueuedSendRefused, newComposerMessageId, type ConnectingFacts } from './connectingSend.ts';
+import { traceSend, takeSteerSubmit, noteSteerSubmit, noteSendNowId, takeSendNowId } from './sendTrace.ts';
+import { OUTBOX_KEY, readOutbox, withOutboxEntry, withoutOutboxEntry, holdOutboxEntry, directOutboxEntry, queueOutboxEntry, recoverOutbox, requeueAtHead, withoutQueuedEntries, composerQueueEntry, releaseHeld, sendableHead, rekeyOutboxEntry, awaitQueueCard, pendingSteerIds, type Outbox, type QueueHold } from './sendOutbox.ts';
 // 给主会话的交底 —— 它原本对流程一无所知，连执行会话都不知道
 import { consumeHandoff } from './handoffDraft';
 // 哪几步共用一条会话 —— 和画布同源（草稿声明的泳道），驱动器不再各算一套
@@ -38,7 +40,7 @@ import { findOwner, isInPreview, previewSearchable } from './previewFind';
 import { savedScrollOf, scrollHostOf, restoreScroll } from './tabScroll';
 import { IconClose, IconLogs, EngineIcon } from './components/Icons';
 import { Toasts, showToast } from './components/Toasts';
-import { useAcp, isBackendOccupied, APP_ERROR_KEY } from './hooks/useAcp';
+import { useAcp, isBackendOccupied, APP_ERROR_KEY, PENDING_STEERS_KEY } from './hooks/useAcp';
 import { idleNoticeBody, stepIdle, type IdleTrack } from './idleNotify';
 import { TOOL_OUTPUT_DEFAULT_KB, normalizeToolOutputKb } from '../main/toolOutputLimits.ts';
 import { MEMORY_FULL_INTERVAL_DEFAULT, normalizeMemoryFullInterval } from '../main/injectionCadence.ts';
@@ -51,7 +53,7 @@ import { type ProfileSyncEntry } from '../main/profileSync.ts';
 import { carryControlMark, controlMessageId, isControlMessageId, type MarkOrigin } from '../main/controlSessions';
 import { isKirolexNote } from '../main/kirolexNote.ts';
 import { newChatModel } from '../main/engineModelPick.ts';
-import { queuedBatch, joinQueuedBatch } from './queueBatch';
+import { queuedBatch as baseQueuedBatch, joinQueuedBatch } from './queueBatch';
 import { pickQueuedBatch, sealRetryBatch, editQueuedItem, QueueBackoff, isDuplicateMessageError, type RetryBatch } from './queueRetry';
 import { isSafeguardReport } from '../main/safeguardError';
 import { isUnsentReport } from '../main/netOffline';
@@ -661,6 +663,11 @@ export interface QueuedMessage {
   retryBatch?: RetryBatch;
   /** 交给适配器却没轮到、放回来的那条原来的消息 id（主进程 pendingHandoffs）—— 重启恢复时据此不再放回第二遍 */
   fromHandoff?: string;
+  /**
+   * **等你决定、不自动发**（sendOutbox.QueueHold，第 7 轮）：没发出去且窗口刷新了 / 会话归档了 / 正在循环。
+   * 卡片照常显示（原文、附件、粘贴块都在）并标出原因，点卡片上的「发送」才发；排空遇到队头是它就不动这条会话。
+   */
+  held?: QueueHold;
 }
 
 /** 远程会话的同步状态（`docs/DESIGN_remote_sessions.md`）。 */
@@ -876,6 +883,8 @@ const CHAT_MIN_WIDTH = 240;
 const SPLIT_SESSION_KEY = 'kirolex-split-session';
 /** 每个会话排着的后续消息 —— 落盘，因为它们是你已经按过回车的东西（见 `queuesBySession`） */
 const QUEUES_KEY = 'kirolex-queues';
+/** 排空合并时只合到第一张「等你决定」的卡片之前（sendOutbox.sendableHead）—— 那张不跟着别的一起发出去 */
+function queuedBatch<T extends { held?: QueueHold }>(queue: T[], merge: boolean): T[] { return baseQueuedBatch(sendableHead(queue), merge); }
 /** Dragged split-pane proportions. Shape-keyed inside the value, see `splitShape`. */
 const SPLIT_SIZES_KEY = 'kirolex-split-sizes';
 /** Stable empty collections: a pane with none of these keeps referential
@@ -1098,6 +1107,8 @@ const App: React.FC = () => {
   };
   const {
     status,
+    hydrated,
+    noteSessionError,
     errorBySession,
     clearSessionError,
     sessions,
@@ -1818,10 +1829,19 @@ const App: React.FC = () => {
    *  so handleSendMessage can divert into the queue while a history rebuild owns
    *  the backend, without putting a later-declared const in a dependency array. */
   const queueMessageRef = useRef<((text: string, pastes?: PastedBlock[], paneSid?: string) => void) | null>(null);
+  /**
+   * 输入框交过来那条的消息 id，交给紧接着的那次 `queueMessageRef.current(...)`（同步调用，设完立刻用掉）：进了队列，卡片就用这个 id，
+   * 和账本（sendOutbox）上那条对得上 —— 卡片落盘后按 id 划账，刷新时同 id 不重复放回。也让诊断日志里同一条消息从按键到发出都是一个 id。
+   */
+  const nextQueueIdRef = useRef<string | undefined>(undefined);
+  /** 输入框交过来、最后进了队列的那几条（submitFromComposer 据此不划账：等卡片落盘之后由队列的落盘那段划） */
+  const composerQueuedRef = useRef<Set<string>>(new Set());
+  /** 主进程说「没发出去」的那几条（submitFromComposer 据此在账上标「等你决定」） */
+  const composerHeldRef = useRef<Set<string>>(new Set());
   /** Same forward-reference pattern as queueMessageRef: handleSteerMessage is
    *  declared further down, and naming it in a dependency array up here would be
    *  evaluated during render and hit TDZ. */
-  const handleSteerMessageRef = useRef<((text: string, pastes?: PastedBlock[], paneSid?: string) => Promise<void> | void) | null>(null);
+  const handleSteerMessageRef = useRef<((text: string, pastes?: PastedBlock[], paneSid?: string, ctl?: ControlSendCtx, ledgered?: string) => Promise<void> | void) | null>(null);
   // The layout (which chat sits in which slot) IS remembered across restarts, so
   // reopening the app puts you back where you were. What must NOT happen is
   // re-filling slots when you merely switch the grid size on -- that is why the
@@ -3391,6 +3411,55 @@ const App: React.FC = () => {
 
   focusSessionRef.current = focusSession;
 
+  /**
+   * 「已经交给主进程、还没确认」的消息账本（sendOutbox.ts，落盘在 ui-state）：直接发的那条、排空时那一批，交出去之前记上、结果回来再划掉。
+   * 窗口刷新 / 重启时还在账上的 —— transcript 里没有就放回这条会话的队列（同一个消息 id）。第 7 轮「断线重连后发的消息被吞」。
+   */
+  const outboxRef = useRef<Outbox>(readOutbox(uiGet(OUTBOX_KEY)));
+  const updateOutbox = (fn: (box: Outbox) => Outbox) => {
+    outboxRef.current = fn(outboxRef.current);
+    try { uiSet(OUTBOX_KEY, JSON.stringify(outboxRef.current)); } catch { /* 写不进也不挡发送 */ }
+  };
+  /**
+   * **忙时 Enter 那条的账**（第 9 轮审查）：handleSteerMessage 在任何持久化之前要等 focusSession / busyEnterFor（分屏切换、能力未知时现问主进程），
+   * steer 还要先等 acp:cap-steer-text —— 主进程卡住时这条消息原来只活在那个等着的闭包里，窗口一刷新就没了。
+   * 按下的那一刻（第一个 await 之前）整条记账（原文、附件、粘贴块），之后交给谁，账就跟着记在谁的 id 下：
+   *   排队卡片（卡片落盘后划掉）/ steer（落盘的 pending steer 用的 id —— 窗口起来时它由 orphan steer 那段放回队列）/
+   *   适配器（主进程记着的 handoff id）；整条路走完（发出去了 / 标红的失败 steer 落了盘 / 交出去了）划掉。
+   * 判定（插话 / 排队 / 交给适配器 / 重建后发送）一点不改。
+   */
+  const steerLedgerRef = useRef(new Map<string, { sid: string; key: string; queued?: boolean }>());
+  const steerLedgerMove = (composerId: string, to?: string, card?: { queueCard: true; afterRebuild?: boolean }) => {
+    const l = steerLedgerRef.current.get(composerId);
+    if (!l) return;
+    /* 交给排队卡片时 id 不变（sendNowOrNext 排队用的就是这个 id）也要交接：标 awaitCard，卡片落盘后才划得掉 */
+    if (to && (to !== l.key || card)) { const from = l.key; updateOutbox((box) => rekeyOutboxEntry(box, l.sid, from, to, card ? { itemId: to, afterRebuild: card.afterRebuild } : undefined)); l.key = to; }
+    if (card) l.queued = true;
+  };
+  const steerWithLedger = async (composerId: string, sid: string, text: string, pastes: PastedBlock[] | undefined, run: () => Promise<void> | void) => {
+    steerLedgerRef.current.set(composerId, { sid, key: composerId });
+    updateOutbox((box) => withOutboxEntry(box, sid, directOutboxEntry(composerId, {
+      content: text.trim(), attachments: [...attachedFor(sid)], ...(pastes?.length ? { pastes } : {}), createdAt: Date.now(),
+    })));
+    try {
+      await run();
+    } finally {
+      const l = steerLedgerRef.current.get(composerId);
+      steerLedgerRef.current.delete(composerId);
+      if (l && !l.queued) updateOutbox((box) => withoutOutboxEntry(box, l.sid, l.key));
+    }
+  };
+  /** 窗口起来时对账用：上一次运行落了盘、还没被吃的 steer（由 orphan steer 那段放回队列）、主进程还记着的 handoff 的 id —— 账上记在这些 id 下的不再放第二遍 */
+  const orphanSteerIdsRef = useRef<Set<string> | null>(null);
+  if (orphanSteerIdsRef.current === null) orphanSteerIdsRef.current = pendingSteerIds(uiGet(PENDING_STEERS_KEY));
+  const handoffIdsRef = useRef<{ promise: Promise<Set<string>>; resolve: (ids: Set<string>) => void } | null>(null);
+  if (handoffIdsRef.current === null) {
+    let resolve: (ids: Set<string>) => void = () => {};
+    const promise = new Promise<Set<string>>((r) => { resolve = r; });
+    handoffIdsRef.current = { promise, resolve };
+  }
+  /** 每条会话的队列上一次没发出去的原因（排队卡片上写出来：「上次没发出去：… 会自动重试」），发成了清掉 */
+  const [queueFailure, setQueueFailure] = useState<Record<string, string>>({});
   /** 这条会话此刻「还在连」的那几样事实（connectingSend.ts）：Enter 先排队、排空先等，用的是同一组 */
   const connectingFactsFor = (sid: string): ConnectingFacts => ({
     appStatus: status,
@@ -3398,13 +3467,14 @@ const App: React.FC = () => {
     startupPending: startupBlocksSend(createStages[sid]),
   });
 
-  const handleSendMessage = useCallback(async (text: string, pastes?: PastedBlock[], paneSid?: string) => {
+  const handleSendMessage = useCallback(async (text: string, pastes?: PastedBlock[], paneSid?: string, composerId?: string) => {
     const sid = paneSid || currentSessionId;
     // A loop OWNS its session: it is already resending on a timer, so anything else
     // sent into it interleaves with those turns. Stop is the only way out, and it
     // clears the loop (see cancelStream). Disabling the buttons was not enough —
     // Enter and Ctrl+Enter reach these handlers directly.
-    if (sid && loopingIds.includes(sid)) return;
+    /* 不发，但也不静默吞掉：进可见的排队卡片、标「循环中，等你决定」（handleQueueMessage 那道），停了循环点卡片上的「发送」 */
+    if (sid && loopingIds.includes(sid)) { nextQueueIdRef.current = composerId; queueMessageRef.current?.(text, pastes, sid); return; }
     await focusSession(sid);
     // Clear unread status when user interacts
     if (sid) {
@@ -3430,7 +3500,9 @@ const App: React.FC = () => {
       // Via ref: handleQueueMessage is declared BELOW this callback, and a
       // later-declared const in a dependency array is evaluated during render and
       // would hit TDZ, crashing the whole tree.
+      nextQueueIdRef.current = composerId;
       queueMessageRef.current?.(text, pastes, sid);
+      traceSend('route', { sessionId: sid, messageId: composerId, reason: `queue: ${compactingRef.current.has(sid) ? 'compacting' : startupBlocksSend(createStages[sid]) ? 'startup' : `occupied:${busyBySession[sid]}`}`, chars: text.length });
       /* 压缩还在后台跑（主进程 compactWait.ts）：进了排队，压完自动发 —— 记一行 `[context] queued prompt while compacting` */
       if (busyBySession[sid] === 'compacting' || compactingRef.current.has(sid)) window.kiroApi.logContext?.({ kind: 'queued', sessionId: sid });
       return;
@@ -3441,6 +3513,18 @@ const App: React.FC = () => {
       （输入框上方显示「已排队，连上后发送」，卡片上可取消）。斜杠命令和「这一轮在跑」不在这里截（connectingSend.ts）。
     */
     if (sid && queueUntilConnected({ ...connectingFactsFor(sid), text, busy: busyBySession[sid] })) {
+      traceSend('route', { sessionId: sid, messageId: composerId, reason: `queue: connecting${status === 'connecting' ? ' (app)' : ''}`, chars: text.length });
+      nextQueueIdRef.current = composerId;
+      queueMessageRef.current?.(text, pastes, sid);
+      return;
+    }
+    /*
+      **没挂着执行器（断开 / 还没 attach）= 先进这条会话的队列**（connectingSend.queueUntilAttached，第 7 轮）——
+      不再直接发、让 sendMessage 在内存里攥着乐观气泡自己重连：卡片看得见、落盘（刷新 / 重启后还在），排空去挂执行器、连上就发。
+    */
+    if (sid && queueUntilAttached({ text, busy: busyBySession[sid], attached: attachedSessionIds.includes(sid), sessionId: sid })) {
+      traceSend('route', { sessionId: sid, messageId: composerId, reason: `queue: ${failedSessionIds.includes(sid) ? 'disconnected' : 'not-attached'}`, chars: text.length });
+      nextQueueIdRef.current = composerId;
       queueMessageRef.current?.(text, pastes, sid);
       return;
     }
@@ -3451,8 +3535,10 @@ const App: React.FC = () => {
     // turn") AFTER the bubble is already on screen, i.e. the message silently never
     // arrives. Steer it into the running turn instead, which is what Enter during a
     // turn means anyway.
+    if (composerId && sid && !text.trim().startsWith('/') && busyBySession[sid] === 'turn') noteSteerSubmit(sid, composerId);
     if (sid && !text.trim().startsWith('/') && busyBySession[sid] === 'turn') {
       void handleSteerMessageRef.current?.(text, pastes, sid);
+      traceSend('route', { sessionId: sid, messageId: composerId, reason: 'steer: turn running', chars: text.length });
       return;
     }
 
@@ -3519,21 +3605,67 @@ const App: React.FC = () => {
     const expanded = pastes?.length ? expandPastes(text, pastes) : text;
     if (text.trim() || currentAttachments.length === 0) prompt.push({ type: 'text', text: expanded });
     clearAttachments(sid);
-    await sendMessage(
-      prompt,
-      undefined,
-      currentAttachments.length > 0 ? currentAttachments : undefined,
-      // selectedModel 是焦点会话的（还是 await focusSession 之前的闭包值）：别的格子发的让 sendMessage 按 sid 自己的模型来
-      sid && sid !== currentSessionId ? undefined : selectedModel,
-      pastes?.length
-        ? { text, pastes: pastes.map(({ seq, lines, chars, path }) => ({ seq, lines, chars, path })) }
-        : undefined,
-      // TARGET-ADDRESSED. This was the one caller that computed `sid` (from paneSid)
-      // and then dropped it, leaving sendMessage to fall back to whatever chat was
-      // focused -- see its own comment on why that is wrong in split view.
-      sid || undefined,
-    );
-  }, [attachedFor, clearAttachments, focusSession, sendMessage, currentSessionId, forceStop, selectedModel, discardUnconsumedSteers, clearConversation, busyBySession, createStages, loopingIds, streamingIds, cancelAutoResend, status, connectingSessionIds]);
+    /*
+      **消息 id 是输入框按下 Enter 时定的那个**（submitFromComposer 在第一个 await 之前就按它记了账，sendOutbox）：
+      刷新 / 重启时它还没落盘就放回队列（同一个 id，主进程按 id 去重）。主进程手上没有它（没连着 / 重连没成）时 sendMessage 交还回来
+      （onNotDelivered）→ 放进可见的队列，连上再发；主进程说「没发出去」→ 账上标「等你决定」（onUnsent）。
+    */
+    const messageId = composerId || newComposerMessageId();
+    const outboxItem = { content: text, attachments: currentAttachments, ...(pastes?.length ? { pastes } : {}), createdAt: Date.now() };
+    traceSend('route', { sessionId: sid, messageId, reason: 'direct', chars: text.length });
+    {
+      await sendMessage(
+        prompt,
+        undefined,
+        currentAttachments.length > 0 ? currentAttachments : undefined,
+        // selectedModel 是焦点会话的（还是 await focusSession 之前的闭包值）：别的格子发的让 sendMessage 按 sid 自己的模型来
+        sid && sid !== currentSessionId ? undefined : selectedModel,
+        {
+          ...(pastes?.length ? { text, pastes: pastes.map(({ seq, lines, chars, path }) => ({ seq, lines, chars, path })) } : {}),
+          messageId,
+          onNotDelivered: (reason: string) => {
+            if (!sid) return;
+            const [item] = directOutboxEntry(messageId, outboxItem).items;
+            traceSend('requeue', { sessionId: sid, messageId, queueId: item.id, reason });
+            composerQueuedRef.current.add(messageId);   // 账上那条等卡片落盘后再划
+            updateOutbox((box) => awaitQueueCard(box, sid, messageId));
+            setQueuesBySession((prev) => ({ ...prev, [sid]: [...(prev[sid] || []), item as QueuedMessage] }));
+          },
+          onUnsent: () => { composerHeldRef.current.add(messageId); },
+        },
+        // TARGET-ADDRESSED. This was the one caller that computed `sid` (from paneSid)
+        // and then dropped it, leaving sendMessage to fall back to whatever chat was
+        // focused -- see its own comment on why that is wrong in split view.
+        sid || undefined,
+      );
+    }
+  }, [attachedFor, clearAttachments, focusSession, sendMessage, currentSessionId, forceStop, selectedModel, discardUnconsumedSteers, clearConversation, busyBySession, createStages, loopingIds, streamingIds, cancelAutoResend, status, connectingSessionIds, attachedSessionIds, failedSessionIds]);
+
+  /**
+   * **输入框按 Enter / 发送按钮的入口**（第 7 轮）。消息 id 由输入框在按下的那一刻生成，**在第一个 await 之前**就连同原文、附件、粘贴块记进账本 ——
+   * handleSendMessage 开头要等 `focusSession`（一次 IPC），主进程被卡住几分钟时这条消息原来只活在那个等着的闭包里，窗口一刷新就没了。
+   * 结果回来后：进了队列的等卡片落盘再划（队列落盘那段）；主进程说「没发出去」的标「等你决定」；其余（发出去了 / 本地命令 / 插进了这一轮）划掉。
+   * 斜杠命令不记账：它们在本地处理，刷新后不该被当成一条消息再发出去。
+   */
+  const submitFromComposer = useCallback(async (text: string, pastes?: PastedBlock[], paneSid?: string, composerId?: string) => {
+    const sid = paneSid || currentSessionId;
+    const messageId = composerId || newComposerMessageId();
+    const durable = !!sid && !text.trim().startsWith('/');
+    if (durable) {
+      updateOutbox((box) => withOutboxEntry(box, sid!, directOutboxEntry(messageId, {
+        content: text, attachments: [...attachedFor(sid)], ...(pastes?.length ? { pastes } : {}), createdAt: Date.now(),
+      })));
+    }
+    try {
+      await handleSendMessage(text, pastes, paneSid, messageId);
+    } finally {
+      /* 交给了忙时 Enter 那条路（这一轮在跑 → steer）：账归 steerWithLedger 管 */
+      if (durable && !steerLedgerRef.current.has(messageId) && !composerQueuedRef.current.delete(messageId)) {
+        const held = composerHeldRef.current.delete(messageId);
+        updateOutbox((box) => (held ? holdOutboxEntry(box, sid!, messageId) : withoutOutboxEntry(box, sid!, messageId)));
+      }
+    }
+  }, [handleSendMessage, currentSessionId, attachedFor]);
 
   // Explicit user Stop (composer stop button). Discard this session's un-consumed
   // steers FIRST so the turn-end reconcile finds nothing to re-queue (no phantom
@@ -3657,6 +3789,8 @@ const App: React.FC = () => {
       const alive = Object.fromEntries(Object.entries(queuesBySession).filter(([, items]) => items.length));
       if (Object.keys(alive).length) uiSet(QUEUES_KEY, JSON.stringify(alive));
       else uiRemove(QUEUES_KEY);
+      /* 卡片落盘了：账上同 id 的那几条（输入框交过来、进了队列的）这时才划掉（sendOutbox.withoutQueuedEntries） */
+      updateOutbox((box) => withoutQueuedEntries(box, alive));
     } catch {}
   }, [queuesBySession]);
   const queueSendingRef = useRef<Set<string>>(new Set());
@@ -3754,8 +3888,12 @@ const App: React.FC = () => {
     sessionId: string, content: string, attachments: AttachedFile[],
     display?: { displayText?: string; pastes?: PastedBlock[] }, ctl?: ControlSendCtx,
   ) => {
+    /* 忙时 Enter 改成直接发的那条：用输入框那条的消息 id（handleSteerMessage 的 noteSendNow） */
+    const composerMid = ctl ? undefined : takeSendNowId(sessionId);
     if (queueSendingRef.current.has(sessionId)) {
-      const id = ctl ? controlMessageId('queue', undefined, ctl.origin) : `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const id = ctl ? controlMessageId('queue', undefined, ctl.origin) : composerMid || `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      /* 输入框那条：账等这张卡片落盘再划 */
+      if (composerMid) steerLedgerMove(composerMid, id, { queueCard: true });
       ctl?.report({ routed: 'queued', messageId: id });
       setQueuesBySession((prev) => ({
         ...prev,
@@ -3770,7 +3908,8 @@ const App: React.FC = () => {
     if (ctl) ctl.report({ routed: 'sent', messageId: messageId! });
     queueSendingRef.current.add(sessionId);
     try {
-      await sendQueuedMessage(sessionId, content, attachments, display || messageId ? { ...display, ...(messageId ? { messageId } : {}) } : undefined);
+      const sendId = messageId || composerMid;
+      await sendQueuedMessage(sessionId, content, attachments, display || sendId ? { ...display, ...(sendId ? { messageId: sendId } : {}) } : undefined);
     } catch (error: any) {
       // 经控制入口发的那条没发出去：标红那条照样带标记，之后「作为下一条发送」也认得出来
       addFailedSteer(sessionId, content, attachments, String(error?.message || error || ''), carryControlMark(messageId, 'steer'));
@@ -3882,9 +4021,11 @@ const App: React.FC = () => {
   useEffect(() => {
     if (pendingHandoffsTakenRef.current) return;
     pendingHandoffsTakenRef.current = true;
+    if (!window.kiroApi.takePendingHandoffs) handoffIdsRef.current!.resolve(new Set());
     void window.kiroApi.takePendingHandoffs?.().then((res) => {
       const recover = res?.recover || {};
       const live = res?.live || {};
+      handoffIdsRef.current!.resolve(new Set([...Object.values(live), ...Object.values(recover)].flatMap((l) => (Array.isArray(l) ? l.map((h) => h.id) : []))));
       /* 主进程还排着的（只是窗口刷新了）：把「已交给 …」卡片画回来 —— 轮到它时照常撤掉，没轮到就失败时照常放回队列 */
       const liveSids = Object.keys(live).filter((sid) => live[sid]?.length);
       if (liveSids.length) {
@@ -3928,11 +4069,16 @@ const App: React.FC = () => {
         return merged;
       });
       for (const sid of sids) for (const h of recover[sid]) void window.kiroApi.ackHandoffFailed?.(sid, h.id);
-    }).catch(() => {});
+    }).catch(() => { handoffIdsRef.current!.resolve(new Set()); });
   }, []);
 
-  const handleSteerMessage = useCallback(async (text: string, pastes?: PastedBlock[], paneSid?: string, ctl?: ControlSendCtx) => {
+  const handleSteerMessage = useCallback(async (text: string, pastes?: PastedBlock[], paneSid?: string, ctl?: ControlSendCtx, ledgered?: string) => {
     const steerSid = paneSid || currentSessionId;
+    const composerId = ledgered ?? (ctl ? undefined : takeSteerSubmit(steerSid));   // 按键那一行的消息 id（sendTrace.noteSteerSubmit）
+    /* 输入框忙时 Enter 那条：第一个 await 之前整条记账（steerWithLedger），再走下面原来的判定 */
+    if (composerId && !ledgered && steerSid) return steerWithLedger(composerId, steerSid, text, pastes, () => handleSteerMessageRef.current?.(text, pastes, paneSid, ctl, composerId));
+    /* loop 会话仍然不接受 steer；输入框那条也不静默丢掉 —— 和直接发同样进「等你决定」的卡片（handleQueueMessage 的 looping），不会自己发 */
+    if (composerId && steerSid && loopingIds.includes(steerSid)) { nextQueueIdRef.current = composerId; queueMessageRef.current?.(text, pastes, steerSid); steerLedgerMove(composerId, undefined, { queueCard: true }); }
     if (steerSid && loopingIds.includes(steerSid)) return;   // loop owns the session
     // 控制入口发来的：不抢你的焦点（下面全是按 sessionId 发的），也不带走你输入框里的附件
     if (!ctl) await focusSession(steerSid);
@@ -3954,15 +4100,20 @@ const App: React.FC = () => {
       /* 记路由实际用的引擎（主进程给的，见 `busyEnterFor`）；还没问到才是列表里的 */
       const engine = mainEngineRef.current[sessionId] || sessions.find((s) => s.id === sessionId)?.engine;
       window.kiroApi.logBusyEnter?.({ sessionId, engine: engine || 'kiro', mode: busyEnterLogMode(engine, busyEnterRef.current[sessionId]), route, reason: busyReason });
+      traceSend('route', { sessionId, messageId: composerId, reason: `busy-enter: ${route}${busyReason ? ` (${busyReason})` : ''}` });
     };
 
     // A history rebuild is a LOCKED task: it is a hidden turn whose whole purpose
     // is to restore the context, so steering into it would be answered without
     // that context and would never be visible. Park it as "send after rebuild".
+    /* 「这一轮已结束、作为新消息发」：输入框那条用它自己的消息 id 发，账也换回这个 id —— 刷新后对账按它认出已经落盘的，不再发第二遍 */
+    const noteSendNow = () => { if (composerId) { steerLedgerMove(composerId, composerId); noteSendNowId(sessionId, composerId); } };
     const parkUntilRebuilt = () => {
       logBusyEnter('after-rebuild');
       const parkedId = ctl ? controlMessageId('queue', undefined, ctl.origin) : `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       ctl?.report({ routed: 'queued', messageId: parkedId });
+      traceSend('enqueue', { sessionId, messageId: composerId, queueId: parkedId, reason: 'busy-enter: after rebuild' });
+      if (composerId) steerLedgerMove(composerId, parkedId, { queueCard: true, afterRebuild: true });
       setQueuesBySession((prev) => ({
         ...prev,
         [sessionId]: withAfterRebuild(prev[sessionId] || [], {
@@ -3981,6 +4132,8 @@ const App: React.FC = () => {
       logBusyEnter('kirolex-queue');
       const queuedId = ctl ? controlMessageId('queue', undefined, ctl.origin) : `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       ctl?.report({ routed: 'queued', messageId: queuedId });
+      traceSend('enqueue', { sessionId, messageId: composerId, queueId: queuedId, reason: 'busy-enter: KiroLex queue' });
+      if (composerId) steerLedgerMove(composerId, queuedId, { queueCard: true });
       setQueuesBySession((prev) => ({
         ...prev,
         [sessionId]: [...(prev[sessionId] || []), {
@@ -3998,6 +4151,7 @@ const App: React.FC = () => {
     */
     const handOff = async () => {
       const handoffId = ctl ? controlMessageId('user', undefined, ctl.origin) : `user_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (composerId) steerLedgerMove(composerId, handoffId);
       setHandoffsBySession((prev) => ({
         ...prev,
         [sessionId]: [...(prev[sessionId] || []), {
@@ -4015,6 +4169,7 @@ const App: React.FC = () => {
       if (r.reason === 'idle') {
         logBusyEnter('sent-as-new');
         noteSessionLocally(sessionId, tRef.current('This turn had already ended, so your message was sent as a new one.'));
+        noteSendNow();
         await sendNowOrNext(sessionId, content, attachments, pastes?.length ? { displayText: shown, pastes } : undefined, ctl);
         return;
       }
@@ -4036,7 +4191,9 @@ const App: React.FC = () => {
     if (busyRoute === 'queue') { queueAsNext(); return; }
     if (enterKind === 'handoff') { await handOff(); return; }
 
-    const steerId = ctl ? controlMessageId('steer', undefined, ctl.origin) : undefined;
+    /* 输入框那条的 steer id 由它的消息 id 推出来（user_… → steer_…）：账跟着记在它下面，落盘的 pending steer 也是这个 id */
+    const steerId = ctl ? controlMessageId('steer', undefined, ctl.origin) : composerId?.replace(/^user_/, 'steer_');
+    if (composerId && steerId) steerLedgerMove(composerId, steerId);
     const res = await steerMessage(content, sessionId, { attachments, sendText: steerPayload(content, attachments), msgId: steerId });
     if (res.steered) { logBusyEnter('steered'); if (ctl) ctl.report({ routed: 'steer', messageId: steerId! }); return; }
     const route = steerFailureRoute(res.reason);
@@ -4053,6 +4210,7 @@ const App: React.FC = () => {
       // the next message. Sent straight away unless a queued item is already on
       // its way out — then it goes right behind that one (head of the queue).
       noteSessionLocally(sessionId, tRef.current('This turn had already ended, so your message was sent as a new one.'));
+      noteSendNow();
       await sendNowOrNext(sessionId, content, attachments, pastes?.length ? { displayText: shown, pastes } : undefined, ctl);
       return;
     }
@@ -4062,16 +4220,21 @@ const App: React.FC = () => {
     ctl?.report({ routed: 'steer', messageId: failedId, steerFailed: res.reason || 'unknown' });
   }, [currentSessionId, sessions, busyEnterFor, attachedFor, clearAttachments, focusSession, steerMessage, handOffMessage, dropHandoff, loopingIds, sendNowOrNext, addFailedSteer]);
 
-  const handleQueueMessage = useCallback((text: string, pastes?: PastedBlock[], paneSid?: string, ctl?: ControlSendCtx) => {
+  /** handleQueueMessage 用：输入框交过来的 id（直接传的 Ctrl+Enter / 经 handleSendMessage 转过来的那次，nextQueueIdRef），用掉就清 */
+  const takeQueueId = (id?: string) => { const v = id || nextQueueIdRef.current; nextQueueIdRef.current = undefined; return v; };
+  const handleQueueMessage = useCallback((text: string, pastes?: PastedBlock[], paneSid?: string, ctl?: ControlSendCtx, composerId?: string) => {
     const content = text.trim();
     const sessionId = paneSid || currentSessionId;
-    if (!sessionId) return;
+    const explicitId = takeQueueId(composerId);
+    if (!sessionId) { traceSend('dropped', { reason: 'queue: no session' }); return; }
     /* 只有附件、没有文字也是一条消息（和输入框 / 直接发送同一条规则）：连接中按 Enter 排进来的就常是这种 —— 不能丢。
        控制入口发来的不带走输入框里的附件，所以它没文字就是空的 */
     if (!queueableMessage(content, ctl ? 0 : attachedFor(sessionId).length)) return;
-    if (loopingIds.includes(sessionId)) return;   // loop owns the session
+    if (loopingIds.includes(sessionId) && ctl) return;   // loop owns the session
+    const held: QueueHold | undefined = loopingIds.includes(sessionId) ? 'looping' : undefined;
     const item: QueuedMessage = {
-      id: ctl ? controlMessageId('queue', undefined, ctl.origin) : `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      id: explicitId || (ctl ? controlMessageId('queue', undefined, ctl.origin) : `queue_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
+      ...(held ? { held } : {}),
       content,
       // 控制入口发来的不带走你输入框里的附件
       attachments: ctl ? [] : [...attachedFor(sessionId)],
@@ -4079,12 +4242,23 @@ const App: React.FC = () => {
       createdAt: Date.now(),
     };
     ctl?.report({ routed: 'queued', messageId: item.id });
+    traceSend('enqueue', { sessionId, messageId: item.id, queueId: item.id, via: ctl ? ctl.origin : 'composer', reason: held ? `held: ${held}` : undefined, chars: content.length });
+    /* 输入框交过来的：卡片落盘之前先按它的 id 记账（队列落盘那段再划） */
+    if (explicitId) { composerQueuedRef.current.add(explicitId); updateOutbox((box) => withOutboxEntry(box, sessionId, composerQueueEntry(item))); }
+    if (held) noteSessionError(sessionId, tRef.current('A loop is running in this chat, so the message was not sent. It is waiting in the queue; stop the loop, then press Send on its card.'));
     if (!ctl) clearAttachments(sessionId);
     setQueuesBySession((prev) => ({
       ...prev,
       [sessionId]: [...(prev[sessionId] || []), item],
     }));
-  }, [currentSessionId, attachedFor, clearAttachments, loopingIds]);
+  }, [currentSessionId, attachedFor, clearAttachments, loopingIds, noteSessionError]);
+  /** 卡片上点了「发送」：这一条（同一批的一起）不再等你决定，排空照常发 */
+  const handleResumeQueuedMessage = useCallback((queueId: string, paneSid?: string) => {
+    const sid = paneSid || currentSessionId;
+    if (!sid) return;
+    traceSend('requeue', { sessionId: sid, messageId: queueId, reason: 'released by user (Send on the card)' });
+    setQueuesBySession((prev) => ({ ...prev, [sid]: releaseHeld(prev[sid] || [], queueId) }));
+  }, [currentSessionId]);
   // Publish it for handleSendMessage's rebuild diversion (declared above).
   queueMessageRef.current = handleQueueMessage;
   sendMessageRef.current = handleSendMessage;
@@ -4300,6 +4474,44 @@ const App: React.FC = () => {
     return window.kiroApi.onPendingQuit?.(setQuitPending);
   }, []);
 
+  /*
+    排空那一批的诊断和账本（sendOutbox / sendTrace，第 7 轮「断线重连后发的消息被吞」）—— 抽成这几个，排空 effect 本身照旧好读：
+    取出来之前记账；归档了退回输入框；放回队列时把原因写进日志和卡片；结果回来后划账（主进程说「没发出去」的留着，刷新后退回输入框）。
+  */
+  const queueDequeued = (sessionId: string, messageId: string, consumed: QueuedMessage[]) => {
+    updateOutbox((box) => withOutboxEntry(box, sessionId, queueOutboxEntry(messageId, consumed)));
+    traceSend('dequeue', { sessionId, messageId, queueId: consumed.map((item) => item.id).join(','), chars: consumed.reduce((n, item) => n + item.content.length, 0) });
+  };
+  const returnArchivedQueue = (error: unknown, sessionId: string, messageId: string, consumed: QueuedMessage[]): boolean => {
+    if (!(error instanceof QueuedSendRefused) || error.reason !== 'archived') return false;
+    /* 归档的会话不接消息：原样放回队头、标「等你决定」（原文、附件、粘贴块都在），说清为什么 —— 不自动重试，也不丢 */
+    traceSend('requeue', { sessionId, messageId, reason: 'held: archived' });
+    const back = sealRetryBatch(consumed, messageId).map((item) => ({ ...item, held: 'archived' as const }));
+    updateOutbox((box) => awaitQueueCard(box, sessionId, messageId));   // 卡片（整批）落盘后再划账
+    setQueuesBySession((prev) => ({ ...prev, [sessionId]: requeueAtHead(prev[sessionId] || [], back) }));
+    noteSessionError(sessionId, tRef.current('This chat is archived, so the queued message was not sent. It is kept in the queue; unarchive the chat, then press Send on its card.'));
+    return true;
+  };
+  const noteQueueRetry = (sessionId: string, messageId: string, error: any) => {
+    const failure = error instanceof QueuedSendRefused ? tRef.current('this chat is still loading') : cleanIpcError(error) || String(error?.message || error || '');
+    traceSend('requeue', { sessionId, messageId, reason: failure });
+    /* 接着就把这一批放回队头（排空的 catch）：账等卡片（整批）落盘再划，不在 finally 里立刻划 */
+    updateOutbox((box) => awaitQueueCard(box, sessionId, messageId));
+    /* 卡片上写出来（不再只有控制台里一句）：连不上的原因 + 会自动重试 */
+    setQueueFailure((prev) => ({ ...prev, [sessionId]: failure }));
+  };
+  const queueSettled = (sessionId: string, messageId: string, failed: boolean, heldUnsent: boolean) => {
+    if (!failed) {
+      traceSend('prompt-done', { sessionId, messageId, reason: 'queued' });
+      setQueueFailure((prev) => { if (!(sessionId in prev)) return prev; const next = { ...prev }; delete next[sessionId]; return next; });
+    } else if (heldUnsent) {
+      traceSend('prompt-failed', { sessionId, messageId, reason: 'unsent (marked for Resend, not re-queued)' });
+    }
+    /* 结果回来了：成功 → 划掉；标了没发出去的留着；**放回了队列的（已标 awaitCard）等那张卡片（整批）落盘再划**（setQueues 只是排了一次更新） */
+    updateOutbox((box) => (heldUnsent ? holdOutboxEntry(box, sessionId, messageId)
+      : box[sessionId]?.some((e) => e.messageId === messageId && e.awaitCard) ? box : withoutOutboxEntry(box, sessionId, messageId)));
+  };
+
   // Drain every session independently when it becomes idle. This continues in
   // the background after the user switches chats, matching MeshClaw slots.
   useEffect(() => {
@@ -4309,6 +4521,7 @@ const App: React.FC = () => {
     for (const [sessionId, queue] of Object.entries(queuesBySession)) {
       if (
         queue.length === 0 ||
+        !!queue[0].held ||
         streamingIds.includes(sessionId) ||
         // Backend occupied (turn / attaching / model swap / HISTORY REBUILD).
         // Draining into a rebuild would be rejected by main as "active turn";
@@ -4316,7 +4529,7 @@ const App: React.FC = () => {
         isBackendOccupied(busyBySession[sessionId]) ||
         /* 新建的会话还没就绪（或启动失败）：就绪后自动发；失败了等你点「重试 / 改成本机运行」 */
         startupBlocksSend(createStages[sessionId]) ||
-        /* 还在连（应用连后端 / 这条会话挂执行器）：连上再发（connectingSend.ts，和 Enter 先排队同一个判据） */
+        /* 还在连：连上再发（connectingSend.ts） */
         waitsForConnection(connectingFactsFor(sessionId)) ||
         // A loop owns its session, and it is idle BETWEEN iterations — exactly when
         // this drain would fire and slip a queued message between two loop turns.
@@ -4358,6 +4571,7 @@ const App: React.FC = () => {
         .filter((file, i, arr) => arr.findIndex((other) => other?.path === file?.path) === i);
 
       queueSendingRef.current.add(sessionId);
+      queueDequeued(sessionId, picked.messageId, consumed);
       setQueuesBySession((prev) => ({
         ...prev,
         [sessionId]: (prev[sessionId] || []).filter((item) => !consumedIds.has(item.id)),
@@ -4374,9 +4588,12 @@ const App: React.FC = () => {
         messageId: picked.messageId,
         ...(fromHandoff.length ? { fromHandoff } : null),
       };
+      let failed = false, heldUnsent = false;
       Promise.resolve(sendQueuedMessage(sessionId, deliveredContent, attachments, sendOpts))
         .then(() => { queueBackoffRef.current.ok(sessionId); })
         .catch((error) => {
+          failed = true;
+          if (returnArchivedQueue(error, sessionId, picked.messageId, consumed)) return;
           /* 主进程说这一条已经发过、也答过了：再放回去发多少次都是这个结论 —— 不放回 */
           if (isDuplicateMessageError(String(error?.message || error))) {
             console.warn('Queued message already answered; not re-queued:', error);
@@ -4397,11 +4614,13 @@ const App: React.FC = () => {
             （useAcp.sendQueuedMessage），不放回队列自动重发 —— 按了停止还自己再发，等于停止没用。
           */
           if (isUnsentReport(String(error?.message || error))) {
+            heldUnsent = true;
             console.warn('Queued message not sent (network / stopped); marked for Resend, not re-queued:', error);
             queueBackoffRef.current.ok(sessionId);
             return;
           }
           /* 等一等再试：退避到点叫醒这个 effect（不到点它会跳过这条会话） */
+          noteQueueRetry(sessionId, picked.messageId, error);
           const now = Date.now();
           const retryAt = queueBackoffRef.current.fail(sessionId, now);
           window.setTimeout(() => setQueueRetryTick((n) => n + 1), Math.max(0, retryAt - now) + 50);
@@ -4419,6 +4638,7 @@ const App: React.FC = () => {
         })
         .finally(() => {
           queueSendingRef.current.delete(sessionId);
+          queueSettled(sessionId, picked.messageId, failed, heldUnsent);
         });
     }
   }, [
@@ -4438,6 +4658,54 @@ const App: React.FC = () => {
     queueRetryTick,
     recoveringIds,
   ]);
+
+  /*
+    **窗口刷新 / 重启之后对一遍「已交给主进程、还没确认」的账**（sendOutbox.ts，第 7 轮「断线重连后发的消息被吞」）。
+    会话列表读回来之后跑一次：transcript 里已经有的（主进程落盘了，这一轮的恢复归 turnRecovery）划掉；没有的放回这条会话的队头
+    （可见的排队卡片、`restored`，同一个消息 id —— 主进程按 id 去重）；标了「没发出去、等你决定」的退回输入框并说一声。
+    会话已经不在了（删掉了）也划掉；transcript 读不到的先留着，下次再对。
+  */
+  const outboxCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!hydrated || !createStagesLoaded || outboxCheckedRef.current) return;
+    outboxCheckedRef.current = true;
+    const snapshot = outboxRef.current;
+    const sids = Object.keys(snapshot);
+    if (!sids.length) return;
+    void (async () => {
+      const onDisk: Record<string, Set<string> | null> = {};
+      for (const sid of sids) {
+        if (!sessions.some((x) => x.id === sid)) {
+          for (const e of snapshot[sid]) traceSend('dropped', { sessionId: sid, messageId: e.messageId, reason: 'outbox: session no longer exists' });
+          updateOutbox((box) => { const next = { ...box }; delete next[sid]; return next; });
+          continue;
+        }
+        try {
+          const t = await window.kiroApi.readTranscript(sid);
+          onDisk[sid] = new Set((Array.isArray(t) ? t : []).map((m: any) => String(m?.id || '')));
+        } catch { onDisk[sid] = null; }
+      }
+      /* 忙时 Enter 那条交给了 steer / 适配器（账记在那个 id 下）：pending steer 落了盘、主进程记着 handoff → 由它们那段放回，不放第二遍 */
+      const handedOver = new Set([...(orphanSteerIdsRef.current || []), ...await Promise.race([handoffIdsRef.current!.promise, new Promise<Set<string>>((r) => setTimeout(() => r(new Set()), 5000))])]);
+      for (const ids of Object.values(onDisk)) if (ids) for (const id of handedOver) ids.add(id);
+      const r = recoverOutbox(Object.fromEntries(Object.entries(snapshot).filter(([sid]) => sid in onDisk)), (sid) => onDisk[sid] ?? null);
+      for (const { sessionId, messageId } of r.onDisk) {
+        traceSend('outbox-on-disk', { sessionId, messageId });
+        updateOutbox((box) => withoutOutboxEntry(box, sessionId, messageId));
+      }
+      for (const [sessionId, items] of Object.entries(r.requeue)) {
+        for (const it of items) traceSend('outbox-recovered', { sessionId, messageId: it.retryBatch?.id || it.id, queueId: it.id, chars: it.content.length });
+        setQueuesBySession((prev) => ({ ...prev, [sessionId]: requeueAtHead(prev[sessionId] || [], items as QueuedMessage[]) }));
+        /* 卡片落盘之后再划（队列落盘那段 withoutQueuedEntries，整批都在才划）：在那之前刷新，账上的还在、下次照样放回 */
+        for (const id of r.requeued[sessionId] || []) updateOutbox((box) => awaitQueueCard(box, sessionId, id));
+      }
+      for (const { sessionId, messageId } of r.held) {
+        /* 已经随上面那批放回了卡片（带 held）：说一声，等你在卡片上点「发送」 */
+        traceSend('outbox-recovered', { sessionId, messageId, reason: 'held: unsent before reload' });
+        noteSessionError(sessionId, tRef.current('A message that was not sent before the window reloaded is waiting in the queue. Press Send on its card to send it.'));
+      }
+    })();
+  }, [hydrated, createStagesLoaded, sessions, noteSessionError]);
 
   /*
     **钉住的会话真正闲下来 → 系统通知**（判定见 `idleNotify.ts`）。
@@ -4839,6 +5107,7 @@ const App: React.FC = () => {
         status={status}
         sessionConnected={!!sid && attachedSessionIds.includes(sid) && !connectingSessionIds.includes(sid)}
         waitingForConnection={!!sid && waitsForConnection(connectingFactsFor(sid))}
+        queueFailure={sid ? queueFailure[sid] : undefined}
         compacting={!!sid && (busyBySession[sid] === 'compacting' || compactingIds.includes(sid))}
         compactingSince={sid ? compactingSince[sid] : undefined}
         readySessionIds={readySessionIds}
@@ -4918,7 +5187,7 @@ const App: React.FC = () => {
         onForkMessage={messageCallbacks.onFork}
         onRerunMessage={messageCallbacks.onRerun}
         onRollbackToMessage={rollbackToMessage}
-        onSend={(text, pastes) => { void handleSendMessage(text, pastes, sid || undefined); }}
+        onSend={(text, pastes, messageId) => { void submitFromComposer(text, pastes, sid || undefined, messageId); }}
         onSteerMessage={(text, pastes) => { void handleSteerMessage(text, pastes, sid || undefined); }}
         onCancel={() => { void handleStopStream(sid || undefined); }}
         onDropFiles={(files) => handleDropFiles(files, sid || undefined)}
@@ -4945,7 +5214,8 @@ const App: React.FC = () => {
             onConsumeRestoredDraft={(id) => setRestoredQueueDraft((cur) => consumeHandoff(cur, id))}
             onConsumeRestoredInputDraft={consumeRestoredInputDraft}
         restoredInputDraft={restoredInputDraft}
-        onQueueMessage={(text, pastes) => handleQueueMessage(text, pastes, sid || undefined)}
+        onQueueMessage={(text, pastes, messageId) => handleQueueMessage(text, pastes, sid || undefined, undefined, messageId)}
+        onResumeQueuedMessage={(queueId) => handleResumeQueuedMessage(queueId, sid || undefined)}
         onCancelQueuedMessage={(queueId) => handleCancelQueuedMessage(queueId, sid || undefined)}
         onFailedSteer={(msgId, action) => handleFailedSteer(msgId, action, sid || undefined)}
         onEditQueuedMessage={(queueId, content) => handleEditQueuedMessage(queueId, content, sid || undefined)}

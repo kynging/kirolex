@@ -207,6 +207,7 @@ import {
 import { ConvertOnce, LO_PROFILE_DIR, userInstallationArg } from './convertOnce.ts';
 import { logger } from './logger';
 import { createLagMonitor, createSerialLane, lagPhases, yieldToLoop } from './mainLag';
+import { formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
 import { applyDockIcon, dockIconPath } from './dockIcon';
@@ -13060,6 +13061,8 @@ ${hint}` : ''}` };
      * 实测的样子：flow 重置一步 → 那条 worker 被回收进回收站 → **7 秒后**它那一发在途的 prompt 到了 →
      * 目录重新出现，成了一条没有任何节点引用的孤儿 worker。这就是「很多没用的子会话还在那」的来源之一。
      */
+    /* 到了就记（任何等待 / 判断之前）：原来 `[prompt] received` 在等切换 / 等压缩 / 查执行器之后才记，没连着时拒掉的那条一行都不留（第 7 轮） */
+    logger.info('send', formatSendTrace({ step: 'ipc-received', sessionId, messageId: display?.messageId, chars: String(display?.displayText || '').length }));
     { const advRefused = refuseAdvancedOnly(sessionId, 'prompt'); if (advRefused) throw new Error(advRefused); }
     if (deletedSessionIds.has(sessionId)) {
       logger.warn('prompt', `refused: sessionId=${sessionId} was deleted —— 不再复活它`);
@@ -13194,7 +13197,11 @@ ${hint}` : ''}` };
     // session's executor, and the rest of the turn must continue on the new one.
     let entry = sessionClients.get(sessionId);
     /* 还没提交：带「没连着」的错误码，唤醒队列据此等连上再发（`wakeQueue.ts`） */
-    if (!entry) throw Object.assign(new Error(tr('Session not connected')), { code: SESSION_NOT_CONNECTED });
+    if (!entry) {
+      /* 落盘之前就拒了：这条消息主进程手上没有 —— 渲染层据此把它放进可见的队列（不再自己重连重发），这里留一行 */
+      logger.info('send', formatSendTrace({ step: 'refused', sessionId, messageId: display?.messageId, reason: 'not-connected' }));
+      throw Object.assign(new Error(tr('Session not connected')), { code: SESSION_NOT_CONNECTED });
+    }
     /* 开始新的一轮：上一轮怎么收场的不再算数（`turnOutcomes`） */
     if (attempt === 0) turnOutcomes.delete(sessionId);
     /*
@@ -17230,6 +17237,12 @@ ${hint}` : ''}` };
    *  以前「为什么进了 KiroLex 队列」在日志里一个字都没有。 */
   ipcMain.on('acp:busy-enter-log', (_event, d: { sessionId?: string; engine?: string; mode?: string; route?: string; reason?: string }) => {
     logger.info('prompt', busyEnterLogLine(d || {}));
+  });
+
+  /** 渲染层发送路径的每一步（按了发送 / 走哪条路 / 进队列 / 出队 / 调 prompt / 退回 / 丢弃）：`[send] step=… sid=… mid=…`（sendLog.ts） */
+  ipcMain.on('app:log-send', (_event, d: unknown) => {
+    const e = sanitizeSendTrace(d);
+    if (e) logger.info('send', formatSendTrace(e));
   });
 
   /** 上下文占用提醒 / 压缩（输入框上方那条提示、设置里的自动压缩），渲染端报一行：`[context] remind|compact sessionId=… pct=…`（`contextReminder.contextLogLine`）。 */

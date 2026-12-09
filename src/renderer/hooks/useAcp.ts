@@ -2,6 +2,8 @@ import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { consumeHandoff } from '../handoffDraft';
 import { type SubagentRow, type TurnSubagent, asTurnSubagents, appendSubagentOutput, foldTurnRoster, noteSubagent } from '../../main/subagents.ts';
 import { withTurnSubagents } from '../subagentGroups.ts';
+import { traceSend } from '../sendTrace.ts';
+import { isNotConnectedError, queuedSendRefusal } from '../connectingSend.ts';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
 import { TASK_LISTS_KEY, normalizeTaskList, parseTaskLists, serializeTaskLists, updateTaskLists, type TaskLists } from '../taskList';
 import { remoteWarmCut, sessionsToWarm } from '../projectActivity';
@@ -244,7 +246,7 @@ export const WEDGE_CONTINUE_PROMPT = '上一轮被 KiroLex 判定"静默太久"�
 /** KiroLex 自动续写发的那几句 —— 被停的一轮是它们的话不算你打的（`turnOriginOf`） */
 const AUTO_CONTINUE_PROMPTS = [WEDGE_CONTINUE_PROMPT, SWITCH_CONTINUE_PROMPT];
 
-const PENDING_STEERS_KEY = 'kirolex-pending-steers';
+export const PENDING_STEERS_KEY = 'kirolex-pending-steers';
 /** 没能追加到这一轮、还在等用户选的 steer（见 `addFailedSteer`）。重启后**仍是标红的失败消息**（带原因、附件和两个按钮），
  *  不变成排队 —— 只有用户点「作为下一条发送」才进队列（见 steerPending.withFailedSteers）。 */
 const FAILED_STEERS_KEY = 'kirolex-failed-steers';
@@ -464,6 +466,21 @@ function noticeForEmptyTurn(result: any): string | null {
     ? t('⚠️ This turn produced no output ({reason}). Resend, or press Rerun.', { reason: r })
     : t('⚠️ This turn produced no output. Resend, or press Rerun.');
 }
+
+/** `sendMessage` 的第 5 个参数：显示用的文字 / 粘贴块 / 消息 id，以及发不出去时交还给调用方的两个钩子（第 7 轮） */
+type SendDisplay = {
+  text?: string;
+  pastes?: any[];
+  /** 调用方指定的用户消息 id（自动重发经控制入口发的那条时带标记） */
+  messageId?: string;
+  /**
+   * 主进程手上没有这条（会话没连着、在落盘之前就拒了 / 重连本身没成）时交还给调用方 —— 输入框那条路据此把它放进可见的队列，
+   * 不再在这里自己重连重发（远端连不上时那一等就是几分钟，期间窗口一刷新消息就没了，第 7 轮）。乐观气泡同时撤掉（卡片接手）。
+   */
+  onNotDelivered?: (reason: string) => void;
+  /** 主进程说「没发出去」（isUnsentReport）：气泡标了「没发出去 · 重发」—— 调用方据此在账本上把它标成「等你决定」（刷新后退回输入框） */
+  onUnsent?: () => void;
+};
 
 export function useAcp() {  const [status, setStatus] = useState<ConnectionStatus>('disconnected');
   /** Error banner text PER CHAT.
@@ -4507,7 +4524,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     return () => window.removeEventListener('kirolex:sessions-restored', onRestored);
   }, []);
 
-  const sendMessage = useCallback(async (prompt: any[], localResponse?: string, attachments?: any[], model?: string, display?: { text?: string; pastes?: any[]; /** 调用方指定的用户消息 id（自动重发经控制入口发的那条时带标记） */ messageId?: string }, targetSid?: string) => {
+  const sendMessage = useCallback(async (prompt: any[], localResponse?: string, attachments?: any[], model?: string, display?: SendDisplay, targetSid?: string) => {
     // `targetSid` makes this send TARGET-ADDRESSED. Without it this function always
     // sent to whatever chat was focused, which is wrong for every caller that acts
     // on a specific chat: rerunFromMessage truncated the transcript of chat A (it
@@ -4790,15 +4807,26 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     lastPromptedSessionRef.current = sid;
     setSessionActivity(sid, t('Sent, waiting for {engine} to respond…', { engine: engineLabel(sessionsRef.current.find((s) => s.id === sid)?.engine) }));
 
+    traceSend('prompt-ipc', { sessionId: sid, messageId: userMessageId, reason: 'direct', chars: textContent.length });
+    const handBack = (reason: string): boolean => {
+      if (!display?.onNotDelivered) return false;
+      mutateSessionMessages(sid!, (current) => current.filter((m) => m.id !== userMessageId));
+      traceSend('prompt-failed', { sessionId: sid, messageId: userMessageId, reason: `not delivered: ${reason}` });
+      display.onNotDelivered(reason);
+      return true;
+    };
     try {
       const res = await window.kiroApi.prompt(sid, prompt, activeModel, projectForSession(sid), { messageId: userMessageId, displayText: textContent, attachments, pastes });
       addAttached(sid!);   // 这一轮跑完了：执行器确实连着
+      traceSend('prompt-done', { sessionId: sid, messageId: userMessageId });
       const notice = noticeForStopReason((res as any)?.stopReason, res) || noticeForEmptyTurn(res);
       // No focus condition any more: the notice is stored against the chat it
       // describes, so it shows in that chat's pane whether or not it has focus.
       if (notice) noteError(sid, notice);
     } catch (err: any) {
       const msg = String(err?.message || '');
+      if (isNotConnectedError(msg) && handBack('not-connected')) return;
+      traceSend('prompt-failed', { sessionId: sid, messageId: userMessageId, reason: msg.slice(0, 160) });
       // Session is busy with a long turn / context compaction — NOT a dropped
       // connection. Do not reconnect or show a raw remote-method error; show a
       // soft, clear status so it doesn't look broken. The message text stays put.
@@ -4808,10 +4836,12 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         // leaving a dead-looking chat. Its turn-end event clears this normally.
         if (!msg.includes('change to finish')) addStreaming(sid);
         setSessionActivity(sid, t('⏳ The current turn is still running (maybe compacting context); send after it finishes.'));
+        if (handBack('busy')) return;
       } else if (isUnsentReport(msg)) {
         /* 主进程说这条没发出去（断网 / 重建历史没完成）：不再自己重连重发（主进程已经等过 / 试过了），标「没发出去」+「重发」 */
         noteError(sid, msg);
         markUnsent(sid!, userMessageId);
+        display?.onUnsent?.();
       } else if (isSafeguardReport(msg)) {
         /*
           **模型的安全过滤把整条会话标记了**（main 的 noteSafeguardBlock）：可操作的卡片已经落在会话里（换模型 / 换后端会话 / 申请链接），
@@ -4861,6 +4891,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           // so re-submitting reruns that turn.
           if (/active turn|context compaction|still (busy|running)|当前这一轮|上下文压缩/i.test(msg)) {
             /* 状态行会在下面 finally 里清掉：消息上也标「没发出去」+「重发」，别让它悬着 */
+            if (handBack('busy')) { removeStreaming(sid); return; }
             noteError(sid, t('⏳ The previous turn is still wrapping up, so this was not sent; resend it shortly'));
             markUnsent(sid!, userMessageId);
             removeStreaming(sid);
@@ -4871,6 +4902,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           if (isUnsentReport(msg)) {
             noteError(sid, msg);
             markUnsent(sid!, userMessageId);
+            display?.onUnsent?.();
             return;
           }
           /* 连不上是因为缺 Claude Code / Codex 的适配器：给「没连上」那条（带「安装」按钮），不给一个答不了的助手气泡 */
@@ -4882,6 +4914,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           }
           /* 重连本身就没成（限流、网络超时 …）：这条会话没连上 —— 保持 / 恢复红点（按了停止的那次没去连，不算） */
           if (!reattached && !recoveryCancelledRef.current.has(sid!)) markFailed(sid!);
+          if (!reattached && handBack(`reconnect failed: ${cleanIpcError(retryErr) || msg}`)) return;
           /* 写进**这条**会话：await 期间焦点可能已经换了，分屏里发的也常常不是焦点那一格 */
           const errTs = Date.now();
           /* 只留我们自己的那句：Electron 包的「Error invoking remote method 'acp:load-session': Error: 」不给人看 */
@@ -5243,6 +5276,11 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
   // the user switches to another chat. The main process owns durable transcript
   // persistence; the renderer mirrors the user/error messages into the correct
   // session cache for immediate UI consistency.
+  /*
+    **sendQueuedMessage 不许「什么都没发就算发成了」**（第 7 轮）：原来会话不在列表里 / pending / 归档时直接 return —— 排空把它当成发成功，
+    条目就从队列里没了。窗口刚刷新、会话列表还没从磁盘读回来时排空先跑，正好走到这里。现在抛 QueuedSendRefused 说清楚：
+    还没加载 → 排空放回去、退避再试；归档了 → 排空把文字退回输入框并说一声（归档的会话不接消息）。
+  */
   const sendQueuedMessage = useCallback(async (
     sessionId: string,
     text: string,
@@ -5255,7 +5293,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       maintenance?: boolean },
   ): Promise<'skipped' | void> => {
     const session = sessionsRef.current.find((candidate) => candidate.id === sessionId);
-    if (!session || session.archived || sessionId.startsWith('pending_')) return;
+    { const refused = queuedSendRefusal(session, sessionId); if (refused) throw refused; }
     if (options?.maintenance && overwriteTargetRef.current.has(sessionId)) return 'skipped';
 
     // Cancel/interrupt overwrite: if this session was interrupted (cancel or
@@ -5396,6 +5434,7 @@ ${text}`,
       ...(options?.fromHandoff?.length ? { fromHandoff: options.fromHandoff } : {}),
     };
     let deliveryError: any = null;
+    traceSend('prompt-ipc', { sessionId, messageId: userMessageId });
     try {
       const res = await window.kiroApi.prompt(sessionId, prompt, activeModel, projectForSession(sessionId), { ...display, attachments });
       const notice = noticeForStopReason((res as any)?.stopReason, res) || noticeForEmptyTurn(res);
@@ -6389,6 +6428,10 @@ ${text}`,
 
   return {
     status,
+    /** 会话列表从磁盘读回来了（窗口刷新后对「已交给主进程、还没确认」的账要等它，见 App 的 outbox 恢复） */
+    hydrated,
+    /** 在某条会话上出一条提示（横幅），null = 清掉 */
+    noteSessionError: noteError,
     errorBySession,
     pendingSwitches,
     pendingSwitchSince,

@@ -72,7 +72,8 @@ describe('接线（读源码）', () => {
     const attach = composer.slice(composer.indexOf('onClick={handleFilePick}'), composer.indexOf('<IconPaperclip'));
     assert.match(attach, /disabled=\{isLooping\}/);
     assert.doesNotMatch(attach, /status !== 'connected'/);
-    const queue = composer.slice(composer.indexOf('onClick={handleQueue}'), composer.indexOf('<IconQueue />'));
+    /* 第 7 轮：点按钮时带上来源（'button'），发送路径的诊断日志据此区分 Enter / 按钮 */
+    const queue = composer.slice(composer.indexOf("onClick={() => handleQueue('button')}"), composer.indexOf('<IconQueue />'));
     assert.match(queue, /disabled=\{isLooping\}/);
     assert.doesNotMatch(queue, /status !== 'connected'/);
   });

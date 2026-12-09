@@ -3436,6 +3436,29 @@ button, input, select, textarea {
   letter-spacing: 0.05em;
 }
 
+/* 「等你决定」的卡片（第 7 轮）：原因 + 右边一个「发送」，点了才发 */
+.queue-card-held {
+  display: block;
+  margin-top: 2px;
+  color: var(--warning);
+  font-size: 11px;
+}
+.queue-card-actions .queue-card-resume {
+  width: auto;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 上一次没发出去的原因（第 7 轮：连不上时卡片上写出来，不再只在控制台里一句）。卡片还在、会自动重试 */
+.queue-stack-failure {
+  padding: 2px 4px 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* Which way this queue will be delivered. Sits in the header because the setting
    changes the queue's semantics (1 turn vs N turns). */
 .queue-mode-badge {

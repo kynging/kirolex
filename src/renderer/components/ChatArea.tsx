@@ -38,7 +38,9 @@ import hljs from 'highlight.js';
 import { isFeatureOn, useFeatureFlags } from '../hooks/useFeatureFlags';
 import { isKirolexNote } from '../../main/kirolexNote.ts';
 import { isConnectFailureNotice } from '../connectFailure.ts';
-import { draftAfterSessionSwap } from '../connectingSend.ts';
+import { draftAfterSessionSwap, newComposerMessageId } from '../connectingSend.ts';
+import { traceSend, noteSteerSubmit } from '../sendTrace.ts';
+import { handOffWithPastes, type PasteHandoffHost } from '../pasteHandoff.ts';
 import { adapterInstallOffer, engineLoginOffer } from '../adapterInstallOffer.ts';
 import { kiroLoginOffer } from '../kiroLoginView.ts';
 import { KiroLoginCard } from './KiroLoginCard';
@@ -2641,7 +2643,11 @@ const QueueStack = memo<{
   waitingForConnection?: boolean;
   /** 压缩还在后台跑（主进程 compactWait.ts）：标题换成「正在压缩上下文，完成后自动发送」 */
   compacting?: boolean;
-}>(({ queuedMessages, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, onSteerQueuedMessage, steerState, mergeQueued, waitingForEngine, waitingForConnection, compacting }) => {
+  /** 上一次没发出去的原因（连不上 / 还在加载…）：卡片上写出来「上次没发出去：… 会自动重试」，不再只在控制台里一句（第 7 轮） */
+  lastFailure?: string;
+  /** 「等你决定」的卡片上点「发送」（QueuedMessage.held） */
+  onResumeQueuedMessage?: (queueId: string) => void;
+}>(({ queuedMessages, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, onSteerQueuedMessage, steerState, mergeQueued, waitingForEngine, waitingForConnection, compacting, lastFailure, onResumeQueuedMessage }) => {
   const t = useT();
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
@@ -2650,7 +2656,7 @@ const QueueStack = memo<{
     <div className="queue-row">
       <div className="queue-stack">
         <div className="queue-stack-header">
-          <span>{waitingForEngine ? t('Queued — sends automatically once {engine} is ready', { engine: waitingForEngine }) : waitingForConnection ? t('Queued — sends once connected') : compacting ? t('Compacting the context — messages send automatically when it finishes') : t('Queued follow-ups')}</span>
+          <span>{lastFailure && !waitingForEngine && !waitingForConnection && !compacting ? t('Queued — sends once connected') : waitingForEngine ? t('Queued — sends automatically once {engine} is ready', { engine: waitingForEngine }) : waitingForConnection ? t('Queued — sends once connected') : compacting ? t('Compacting the context — messages send automatically when it finishes') : t('Queued follow-ups')}</span>
           {/* The merge setting CHANGES the meaning of this queue (one turn vs N
               turns), so it has to be visible right here — not only in Settings. */}
           <span
@@ -2665,6 +2671,10 @@ const QueueStack = memo<{
           </span>
           <span>{queuedMessages.length}</span>
         </div>
+        {lastFailure && (
+          /* 上一次没发出去：原因 + 会自动重试（卡片和里面的消息都还在，可以取消 / 编辑） */
+          <div className="queue-stack-failure" role="status">{t('Last attempt did not go through: {reason}. Retrying automatically.', { reason: lastFailure.replace(/[。.．\s]+$/, '') })}</div>
+        )}
         {queuedMessages.map((item, index) => {
           /* 别的会话发来的（📨）：显示来源标签 + 正文，不露原始来源标记；编辑只改正文，保存时 App 把来源那一行原样接回去（`rejoinQueueEdit`） */
           const view = queueCardView(item.content);
@@ -2719,8 +2729,15 @@ const QueueStack = memo<{
               {item.attachments.length > 0 && (
                 <span className="queue-card-attachments">📎 {item.attachments.length}</span>
               )}
+              {item.held && (
+                /* 等你决定、不自动发（第 7 轮）：原因写出来，点右边的「发送」才发 */
+                <span className="queue-card-held" role="status">{t(item.held === 'archived' ? 'Not sent: this chat is archived' : item.held === 'looping' ? 'Not sent: a loop is running in this chat' : 'Not sent before the window reloaded')}</span>
+              )}
             </div>
             <div className="queue-card-actions">
+              {item.held && onResumeQueuedMessage && editingQueueId !== item.id && (
+                <button type="button" className="queue-card-resume" onClick={() => onResumeQueuedMessage(item.id)} title={t('Send this message now')}>{t('Send')}</button>
+              )}
               {editingQueueId === item.id ? (
                 <>
                   <button
@@ -2921,7 +2938,7 @@ const ChatInputBox = memo<{
   enginePlan?: { on: boolean; busy: boolean; pending: boolean; onToggle: () => void } | null;
   /** 权限（kiro 的 Auto/Ask 或那两家的权限模式）是这一轮跑完再换的：给了就显示「⏳」和 ✕ */
   permissionPending?: { target: string; onCancel: () => void } | null;
-  onSend: (text: string, pastes?: PastedBlock[]) => void;
+  onSend: (text: string, pastes?: PastedBlock[], messageId?: string) => void;
   onSteer: (text: string, pastes?: PastedBlock[]) => void;
   /** 能不能追加到正在跑的一轮（`engineCanSteer`，按执行器的能力声明）。不能：忙时 Enter 是排队，文案也说排队 */
   canSteer: boolean;
@@ -2929,7 +2946,7 @@ const ChatInputBox = memo<{
   compacting?: boolean;
   onCancel: () => void;
   onStopLoop: () => void;
-  onQueueCommand: (text: string, pastes?: PastedBlock[]) => void;
+  onQueueCommand: (text: string, pastes?: PastedBlock[], messageId?: string) => void;
   queuedMessages: QueuedMessage[];
   restoredDraft: { id: number; text: string; sessionId?: string } | null;
   restoredInputDraft: { id: number; text: string; sessionId?: string } | null;
@@ -2974,6 +2991,8 @@ const ChatInputBox = memo<{
   const [cmdEscaped, setCmdEscaped] = useState(false);
   const [queueModifierHeld, setQueueModifierHeld] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /** 这几条会话的粘贴块正在从盘上读回原文、还没交出去（见 handleSend）：这期间在那条会话再按 Enter 不重复提交 */
+  const pasteHandoffRef = useRef(new Set<string | null>());
   // Paste blocks are keyed BY SESSION in `draftPastes` (disk-backed), not held
   // in a single ref shared by every chat.
   useEffect(() => { void loadDraftPastesOnce(); }, []);
@@ -3003,6 +3022,17 @@ const ChatInputBox = memo<{
   }, [input, sessionId]);
   // Flush the draft on unmount/reload (e.g. window close) so nothing is lost.
   useEffect(() => () => stashComposerDraft(draftSessionRef.current, inputRef.current), []);
+  /** 带粘贴块提交时读回原文那段的交接（pasteHandoff.ts）：输入框此刻属于哪条会话、它的文字、各会话存着的草稿和粘贴块 */
+  const pasteHost = (): PasteHandoffHost<PastedBlock> => ({
+    composerSession: () => draftSessionRef.current,
+    readInput: () => inputRef.current,
+    writeInput: (text) => { inputRef.current = text; setInput(text); },
+    readDraft: (sid) => (sid && composerDrafts[sid]) || '',
+    writeDraft: (sid, text) => stashComposerDraft(sid, text),
+    readPastes: (sid) => (sid ? (draftPastes[sid] || []) : []),
+    writePastes: (sid, blocks) => persistDraftPastes(sid, blocks),
+    referenced: (text, blocks) => pastesReferencedBy(text, [...blocks]),
+  });
 
   const slashMatch = /^\/(\S*)$/.exec(input);
   const cmdMatches = (!cmdEscaped && status === 'connected' && slashMatch)
@@ -3075,9 +3105,17 @@ const ChatInputBox = memo<{
   // empty text box must NOT block sending when something is attached.
   const canSend = input.trim() !== '' || attachedFiles.length > 0;
 
-  const handleSend = useCallback(() => {
+  const handleSend = useCallback((via: 'enter' | 'button' = 'enter') => {
     const text = input.trim();
     if (!text && attachedFiles.length === 0) return;
+    /* 粘贴块还在从盘上读回原文：这次 Enter 不算（文字还在框里，读完就发出去 —— 不发两遍） */
+    if (pasteHandoffRef.current.has(sessionId)) return;
+    /*
+      **消息 id 在按下的这一刻定**（第 7 轮）：之后的分流、进队列、出队、发给主进程、退回都带这一个 id，诊断日志里一条消息从头到尾对得上；
+      App 也按它记账（sendOutbox），刷新 / 重启后找得回来。
+    */
+    const messageId = newComposerMessageId();
+    traceSend('submit', { sessionId, messageId, via: `${via}${isStreaming ? ' (turn running)' : ''}`, chars: text.length });
     setInput('');   // clears the chip highlighting too: selection is derived from this
     if (text === '/stop') {
       onSend(text);
@@ -3101,28 +3139,45 @@ const ChatInputBox = memo<{
     // Only blocks the text still references travel with the message; hydrate their
     // content so a draft restored after a restart still expands for the model.
     const referenced = pastesReferencedBy(text, own);
-    persistDraftPastes(sessionId, []);
     if (!referenced.length) {
-      if (isStreaming) onSteer(text); else onSend(text);
+      persistDraftPastes(sessionId, []);
+      if (isStreaming) { noteSteerSubmit(sessionId, messageId); onSteer(text); } else onSend(text, undefined, messageId);
       return;
     }
-    void hydratePasteContents(referenced).then((pastes) => {
+    /*
+      **粘贴块要先从盘上读回原文**（一次 IPC，主进程被卡住时能等很久）：读回来之前文字和粘贴块留在输入框里（看得见、按会话存着），
+      读完才交出去 —— 原来是先清了再等，等的时候窗口一刷新，这条消息哪儿都没有（第 7 轮）。
+      等的时候照样能打字、粘贴、切会话：读完只清掉提交的那部分、只动提交那条会话的草稿（pasteHandoff.ts，第 9 轮）。
+    */
+    setInput(text);
+    inputRef.current = text;
+    pasteHandoffRef.current.add(sessionId);
+    void handOffWithPastes(pasteHost(), sessionId, text, referenced, hydratePasteContents, (text, pastes) => {
+      if (isStreaming) noteSteerSubmit(sessionId, messageId);
       if (isStreaming) onSteer(text, pastes);
-      else onSend(text, pastes);
-    });
+      else onSend(text, pastes, messageId);
+    }).finally(() => { pasteHandoffRef.current.delete(sessionId); });
   }, [input, isStreaming, onSend, onSteer, attachedFiles, sessionId, onSlashPicker]);
 
-  const handleQueue = useCallback(() => {
+  const handleQueue = useCallback((via: 'enter' | 'button' = 'enter') => {
     const text = input.trim();
     if (!text && attachedFiles.length === 0) return;
+    if (pasteHandoffRef.current.has(sessionId)) return;
+    const messageId = newComposerMessageId();
+    traceSend('submit', { sessionId, messageId, via: `${via} (queue)`, chars: text.length });
     setInput('');   // clears the chip highlighting too: selection is derived from this
     // The queue card keeps the PLACEHOLDER text (a queued 500-line paste used to
     // render as a wall of text); the blocks ride along so the drain can expand it.
     const own = sessionId ? (draftPastes[sessionId] || []) : [];
     const referenced = pastesReferencedBy(text, own);
-    persistDraftPastes(sessionId, []);
-    if (!referenced.length) { onQueueCommand(text); return; }
-    void hydratePasteContents(referenced).then((pastes) => onQueueCommand(text, pastes));
+    if (!referenced.length) { persistDraftPastes(sessionId, []); onQueueCommand(text, undefined, messageId); return; }
+    /* 同 handleSend：读回粘贴原文之前，文字和粘贴块留在输入框里；读完只清提交的那部分 */
+    setInput(text);
+    inputRef.current = text;
+    pasteHandoffRef.current.add(sessionId);
+    void handOffWithPastes(pasteHost(), sessionId, text, referenced, hydratePasteContents, (text, pastes) => {
+      onQueueCommand(text, pastes, messageId);
+    }).finally(() => { pasteHandoffRef.current.delete(sessionId); });
   }, [input, onQueueCommand, attachedFiles, sessionId]);
 
   useEffect(() => {
@@ -3142,9 +3197,9 @@ const ChatInputBox = memo<{
 
   const handleActionClick = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
     if (event.metaKey || event.ctrlKey || queueModifierHeld) {
-      handleQueue();
+      handleQueue('button');
     } else {
-      handleSend();
+      handleSend('button');
     }
   }, [queueModifierHeld, handleQueue, handleSend]);
 
@@ -3507,7 +3562,7 @@ const ChatInputBox = memo<{
               (no text AND no attachments), which is the honest no-op. */}
           <button
             className="composer-icon-btn"
-            onClick={handleQueue}
+            onClick={() => handleQueue('button')}
             title={t('Queue message ({key}+Enter)', { key: MOD_KEY })}
             /* 连接中也能排队：排着的等连上再发 */
             disabled={isLooping}
@@ -4388,6 +4443,8 @@ interface ChatAreaProps {
   sessionConnected: boolean;
   /** 这条会话还在连（connectingSend.ts 的 waitsForConnection）：排队卡片标题写「已排队，连上后发送」 */
   waitingForConnection?: boolean;
+  /** 这条会话的队列上一次没发出去的原因（App 的 queueFailure），排队卡片上写出来 */
+  queueFailure?: string;
   /** 压缩还在后台跑（/compact 那一轮结束了、主进程还报 compacting）：输入框上方说「正在压缩上下文，完成后自动发送」，发的消息进排队 */
   compacting?: boolean;
   /** 从什么时候开始压的（收到 `acp:compacting` 的时刻）：底部「正在压缩上下文… N 秒」 */
@@ -4474,7 +4531,7 @@ interface ChatAreaProps {
   onStallSwitchEngine?: (engine: 'kiro' | 'claude' | 'codex', label: string) => Promise<{ ok: boolean; error?: string } | void>;
   onStallNewBackend?: () => Promise<{ ok: boolean; error?: string } | void>;
   onStallCompact?: () => Promise<{ ok: boolean; error?: string } | void>;
-  onSend: (text: string, pastes?: PastedBlock[]) => void;
+  onSend: (text: string, pastes?: PastedBlock[], messageId?: string) => void;
   onSteerMessage: (text: string, pastes?: PastedBlock[]) => void;
   /** 没能追加到这一轮的 steer 上那两个按钮（App `handleFailedSteer`）。 */
   onFailedSteer?: (msgId: string, action: 'send-next' | 'restore') => void;
@@ -4498,7 +4555,9 @@ interface ChatAreaProps {
   /** 接完这份交接就调它 —— 交接是一次性的（见 `handoffDraft`），不清就会每次挂载重放一遍 */
   onConsumeRestoredDraft?: (id: number) => void;
   onConsumeRestoredInputDraft?: (id: number) => void;
-  onQueueMessage: (text: string, pastes?: PastedBlock[]) => void;
+  onQueueMessage: (text: string, pastes?: PastedBlock[], messageId?: string) => void;
+  /** 卡片上点了「发送」：这张「等你决定」的卡片放行（App 的 handleResumeQueuedMessage） */
+  onResumeQueuedMessage?: (queueId: string) => void;
   onCancelQueuedMessage: (queueId: string) => void;
   onEditQueuedMessage: (queueId: string, content: string) => void;
   onMoveQueuedMessage: (queueId: string, direction: -1 | 1) => void;
@@ -4607,6 +4666,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   status,
   sessionConnected,
   waitingForConnection = false,
+  queueFailure,
   compacting = false,
   compactingSince,
   readySessionIds,
@@ -4675,6 +4735,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onConsumeRestoredDraft,
   onConsumeRestoredInputDraft,
   onQueueMessage,
+  onResumeQueuedMessage,
   onCancelQueuedMessage,
   onFailedSteer,
   onEditQueuedMessage,
@@ -6749,6 +6810,7 @@ ${t('Click to see what it is doing')}`}
         <QueueStack
           queuedMessages={plainQueue}
           onCancelQueuedMessage={onCancelQueuedMessage}
+          onResumeQueuedMessage={onResumeQueuedMessage}
           onEditQueuedMessage={onEditQueuedMessage}
           onMoveQueuedMessage={onMoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
@@ -6756,6 +6818,7 @@ ${t('Click to see what it is doing')}`}
           mergeQueued={mergeQueuedMessages}
           waitingForEngine={startup && startup.stage !== 'ready' ? engineDisplayName(startup.engine) : undefined}
           waitingForConnection={waitingForConnection}
+          lastFailure={queueFailure}
           compacting={compacting}
         />
       )}

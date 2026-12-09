@@ -186,6 +186,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   sessionEngine: (sessionId: string) => ipcRenderer.invoke('acp:session-engine', sessionId),
   /* 忙时 Enter 走了哪条路，进主进程日志（`[prompt] busy-enter …`） */
   logBusyEnter: (d: { sessionId: string; engine?: string; mode?: string; route: string; reason?: string }) => ipcRenderer.send('acp:busy-enter-log', d),
+  /** 发送路径每一步写一行主日志 `[send] step=…`（main/sendLog.ts），只发不等 */
+  logSend: (d: { step: string; sessionId?: string | null; messageId?: string | null; queueId?: string | null; reason?: string | null; via?: string | null; chars?: number | null }) => ipcRenderer.send('app:log-send', d),
   /* 上下文占用提醒 / 压缩进主进程日志（`[context] remind|compact sessionId=… pct=…`） */
   logContext: (d: { kind: 'remind' | 'compact' | 'queued'; sessionId: string; pct?: number; via?: string }) => ipcRenderer.send('acp:context-log', d),
   /* 渲染端挂好 session:engine-models 监听了（窗口刷新后）：请主进程把连着的会话的能力各推一次 */
