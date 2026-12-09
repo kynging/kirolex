@@ -143,16 +143,15 @@ const PdfZoom: React.FC<{
    */
   tools?: React.ReactNode;
   /**
-   * 挂在**备注下面**的那一坨 —— 「改 ppt 的按钮应该在 note 和 ppt 之间，改 note 的在下面」。
+   * 放大时的**整块讲稿区**（顶上一行页码 + 💬 / ✎，下面意见框、讲稿正文 / 编辑框）—— 给了就代替只读的 `note`。
    *
-   * 两个入口在这里也得各自贴着它评的东西：版面那个在页和备注**之间**（`tools`），备注那个在备注
-   * **后面**（这个）。原来两个挤在备注下面，于是"这条意见是对什么说的"又只能靠猜 ——
-   * 而位置是这个界面最强的线索（评论不叠在页上，靠的就是位置）。
+   * 「讲稿的 💬 移到讲稿格子右上角……放大看某一页时，讲稿区的入口也放在讲稿区右上角，不放底下」（2026-12-09）：
+   * 原来入口挂在备注**后面**，讲稿一长就得滚过整篇才点得到。版面那个入口照旧在页和备注之间（`tools`）。
    */
-  noteTools?: React.ReactNode;
+  noteArea?: React.ReactNode;
   onPage: (page: number) => void;
   onClose: () => void;
-}> = ({ doc, page, pages, note, tools, noteTools, onPage, onClose }) => {
+}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -262,15 +261,14 @@ const PdfZoom: React.FC<{
             onKeyDown={(e) => e.stopPropagation()}
           >{tools}</div>
         )}
-        {note && <div className="rv-zoom-note">{note}</div>}
-        {/* **备注那个入口在备注后面** —— 和后面那一列（页底下 / 备注框下）同一个分法 */}
-        {noteTools && (
+        {/* 讲稿区：入口在它**顶上**；事件不许冒上去（点框 / 打字不该关大图、翻页） */}
+        {noteArea ? (
           <div
-            className="rv-zoom-tools"
+            className="rv-zoom-notes"
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
-          >{noteTools}</div>
-        )}
+          >{noteArea}</div>
+        ) : note ? <div className="rv-zoom-note">{note}</div> : null}
       </div>
     </div>
   );
@@ -348,9 +346,9 @@ export const PdfView: React.FC<{
    * 所以这里和后面那一份显示的是同一句话，在哪边写都一样。
    */
   zoomToolsFor?: (page: number) => React.ReactNode;
-  /** 放大时挂在**备注下面**的那一坨（版面那个走 `zoomToolsFor`，在页和备注之间）。 */
-  zoomNoteToolsFor?: (page: number) => React.ReactNode;
-}> = ({ bytes, onPages, zoomKey, sideFor, overlayFor, noteFor, belowFor, zoomToolsFor, zoomNoteToolsFor }) => {
+  /** 放大时的整块讲稿区（入口在讲稿区顶上；版面那个走 `zoomToolsFor`，在页和备注之间）。没给就只读显示 `noteFor`。 */
+  zoomNoteFor?: (page: number) => React.ReactNode;
+}> = ({ bytes, onPages, zoomKey, sideFor, overlayFor, noteFor, belowFor, zoomToolsFor, zoomNoteFor }) => {
   const t = useT();
   /**
    * 备注那一栏多宽 —— **中间那条可以左右拖** ——「中间加一个可以左右调整大小的拉拽功能」。
@@ -591,7 +589,7 @@ export const PdfView: React.FC<{
           pages={pages}
           note={noteFor?.(zoomAt)}
           tools={zoomToolsFor?.(zoomAt)}
-          noteTools={zoomNoteToolsFor?.(zoomAt)}
+          noteArea={zoomNoteFor?.(zoomAt)}
           onPage={setZoomAt}
           onClose={() => setZoomAt(null)}
         />

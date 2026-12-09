@@ -9944,7 +9944,6 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 /* 最下面提交那一行：左边是标了几处，右边是按钮 */
 .rv-review .rv-review-whole-actions { justify-content: space-between; }
 .rv-review-count { font-size: 10px; color: var(--text-tertiary); }
-.rv-note-tools-row { flex-direction: column; align-items: stretch; }
 /* 最下面：整篇的意见 + 提交 */
 .rv-review-whole { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
 .rv-review .rv-review-whole-input { min-height: 0; }
@@ -9993,12 +9992,11 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 .rv-pdf-side {
   flex: 0 0 var(--rv-side-w, clamp(240px, 34%, 460px));
   align-self: stretch;
-  /* 备注的入口现在是那个带边框格子的**兄弟**（「不要让 comment 按钮在 note 框内」）——
-     所以这一栏自己排：格子占满上面，入口那一行压在最下面，和页底下那个齐平 */
+  /* 这一栏就是一个讲稿格子：讲稿的 💬 / ✎ 在格子**顶上那一行**（2026-12-09「讲稿的 💬 移到讲稿格子右上角」），
+     不再是压在格子最底下的兄弟 —— 讲稿一长，那个入口要滚很久才点得到 */
   display: flex; flex-direction: column;
 }
 .rv-pdf-side > .rv-review-pagecell { flex: 1 1 auto; }
-.rv-pdf-side > .rv-page-tools { margin-top: auto; }
 .rv-pdf-grip {
   flex: none; width: 6px; margin: -4px -3px; align-self: stretch;
   cursor: col-resize; background: transparent;
@@ -10009,9 +10007,27 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 .rv-pdf-grip:hover { background: color-mix(in srgb, var(--accent) 55%, transparent); }
 body.rv-col-resizing { cursor: col-resize; user-select: none; }
 body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
+/*
+  讲稿限高、在格子里自己滚 —— 顶上那行（页码 + 💬 + ✎）不跟着走，所以入口总在眼前。
+  40vh：一屏里放得下顶上那行 + 一大段讲稿；滚到头也不带着整列页面一起滚（overscroll-behavior）。
+*/
 .rv-review-note {
   font-size: 11px; line-height: 1.65; color: var(--text-secondary);
   white-space: pre-wrap;
+  max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; min-height: 0;
+}
+/* 讲稿格子顶上那一行：「第 N 页」靠左，💬 / ✎ 靠右；它们在流里，不是文本那侧那种贴右上角的 absolute */
+.rv-page-head .rv-note-tools { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.rv-review .rv-page-head .rt-note-btn,
+.rv-review .rv-page-head .rv-edit-btn { position: static; opacity: .8; }
+.rv-review .rv-page-head .rt-note-btn:is(:hover, :focus-visible, .has-note),
+.rv-review .rv-page-head .rv-edit-btn:is(:hover, :focus-visible) { opacity: 1; }
+.rv-review-pagecell > .rv-page-head { flex: 0 0 auto; min-height: 22px; margin-bottom: 2px; }
+/* ✎ 直接改讲稿：原地一个框，和讲稿一样的字号；同样限高、自己滚 */
+.rv-note-edit { display: flex; flex-direction: column; min-height: 0; }
+.rv-review .rv-note-edit-input {
+  min-height: 80px; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
+  font-size: 11px; line-height: 1.65; white-space: pre-wrap;
 }
 .rv-review-note.empty { color: var(--text-tertiary); font-style: italic; }
 .rv-pdf { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; }
@@ -10057,7 +10073,11 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-zoom-note {
   margin: 10px auto 0; max-width: 900px; text-align: left;
   font-size: 12px; line-height: 1.7; color: var(--text-secondary); white-space: pre-wrap;
+  max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
 }
+/* 放大图里的讲稿区：就是右边那一格（入口在它顶上），宽度和只读那份一样 */
+.rv-zoom-notes { margin: 10px auto 0; max-width: 900px; text-align: left; display: flex; flex-direction: column; }
+.rv-zoom-notes .rv-review-note { font-size: 12px; line-height: 1.7; }
 .rv-pdf-cell { cursor: zoom-in; }
 .rv-pdf-cell:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 

@@ -5,6 +5,7 @@ import { pageBlocks, lineBlocks, dropSpan, displayGroups, groupAnchorOf, mdLine,
 import { rewritePatch, singleRange, exactKeep, type EditRange } from '../rewritePatch';
 import { diffChanges, trustedChanges, remapChanges, planUndo, markLayout, UNDO_REFUSED, type AiMark, type AiMarkState } from '../aiChanges';
 import { lostFields, lostFieldsByChange } from '../../main/reviseBlock.ts';
+import { noteChanged } from '../../main/deckPreview.ts';
 import { getAiMarks, updateAiMarks, subscribeAiMarks, aiRoundOf, beginAiRound, recordAiWrite } from '../aiMarkStore';
 import { MarkdownView } from './ChatArea';
 import { restoreGetJson, restoreSet } from '../uiRestore';
@@ -297,6 +298,13 @@ export const ReviewPane: React.FC<{
   /** 讲稿那条通道哪一页的框开着。 */
   const [noteOpenAt, setNoteOpenAt] = useState<number | null>(null);
   /**
+   * 讲稿的 **✎ 直接改** 开在哪一页 + 框里的字 + 在写 / 没写成的原因。不是标记：「保存」就当场写回 .pptx。
+   * 同一时刻只开一个（别的页的 ✎ 先藏起来），免得换一页就把没保存的字丢了。
+   * `base`：打开时这一页的讲稿 —— 保存时拿它当 `expect`：编辑期间这一页被别的改动动过（会话改了 pptx、
+   * PowerPoint 里存了一下）就不写，免得把那次改动整页盖掉。
+   */
+  const [noteEdit, setNoteEdit] = useState<{ page: number; text: string; base: string; busy?: boolean; why?: string } | null>(null);
+  /**
    * **标记**（= 草稿）—— 键：💬 是锚点行号 / 页号，＋ 是 `+行号`，讲稿是 `note:页`。写了字就算标记了。
    *
    * 这一层拿着、不放在 `CommentBox` 里：框挂在**别的行**下面（整节的框挂在整节末尾），上层任何一次让它
@@ -455,6 +463,8 @@ export const ReviewPane: React.FC<{
 
   /* 换文件时把镜像清掉 —— 不清的话新文件会被"同一份"那个判断当成旧的，于是不重画 */
   useEffect(() => { lastPdfRef.current = null; lastHashRef.current = null; bytesRef.current = null; }, [path]);
+  /* ✎ 直接改讲稿的框只属于开它的那份文件 —— 换了文件还开着，「保存」就会把那几行字写进另一份 deck 的同一页 */
+  useEffect(() => { setNoteEdit(null); }, [path]);
 
   useEffect(() => {
     if (!isDeck) return;
@@ -683,6 +693,14 @@ export const ReviewPane: React.FC<{
   const hasNotes = !!notes?.some((t) => t.trim());
   /** 能不能当场改：有主人会话 + `.pptx`（主进程判的）。否则 deck 那侧的标记拼成一条消息发给会话。 */
   const live = !!sessionId && editable;
+  /**
+   * 右边那一栏（讲稿格子）出不出。有讲稿就出；**能当场改的 .pptx 讲稿全空也出** —— 不然一份还没写讲稿的 deck
+   * 没有地方点 ✎，而把最后一页讲稿清空保存之后整栏一消失，那一页没提交的讲稿意见也跟着没了入口。
+   * 还挂着讲稿意见（`note:页` 草稿）时同样留着。
+   */
+  const showNotes = hasNotes
+    || (on && editable && Array.isArray(notes))
+    || Object.entries(draftLive).some(([k, v]) => k.startsWith('note:') && !!String(v || '').trim());
   const fileName = path.split(/[\\/]/).pop() || path;
 
   /** 一个位置的说法（跟着界面语言）：整节写范围，单行写行号 —— 框上、标记、排队那一行、会话里显示的 label 都用它。 */
@@ -1588,25 +1606,133 @@ export const ReviewPane: React.FC<{
   };
 
   /**
-   * **讲稿**那条通道的 💬 + 框 —— 和版面那套是两套，不共用：共用的话就得判断"这条意见是说版面还是说讲稿"，
-   * 而那个判断没有依据 —— 你写的时候知道，代码不知道。两个入口 = 你在点的时候就把这件事说清了。
+   * 讲稿 **✎ 直接改** 的保存 ——「点了以后讲稿原地变成一个可编辑的文本框……保存直接把这页讲稿写回 .pptx」。
+   * 不经过会话 / 模型：走讲稿意见写回用的同一条 `deck:write-note`（主进程写前备份、按 `expect` 核对这一页
+   * 没被别的改动动过）。写完拿**重抽出来的**讲稿核对写进去的就是框里那份；没写成 / 对不上就留着框和你写的字、写明原因。
+   * 这一页还没提交的讲稿意见（`note:页` 草稿）不动 —— 直接改和 💬 是两件事。
    */
-  const noteToolRow = (page: number) => {
+  const saveNoteEdit = async () => {
+    const cur = noteEdit;
+    if (!cur || cur.busy || !sessionId) return;
+    const { page, text } = cur;
+    const fail = (why: string) => setNoteEdit((e) => (e && e.page === page ? { ...e, busy: false, why } : e));
+    setNoteEdit({ ...cur, busy: true, why: '' });
+    /* 讲稿读到过才拿它核对 —— 没读到时只是个空串，拿它比会把每次都判成冲突（和 `queueNote` 同一个口径） */
+    const expectNote = Array.isArray(notes) ? cur.base : undefined;
+    let wrote: any;
+    try {
+      wrote = await window.kiroApi.deckWriteNote?.(sessionId, path, page, text, expectNote);
+    } catch (err: any) {
+      wrote = { ok: false, error: String(err?.message || err) };
+    }
+    if (!wrote?.ok) {
+      fail(t('Couldn\'t write this page\'s notes: {err}', { err: wrote?.error || t('unknown reason') }));
+      return;
+    }
+    if (Array.isArray(wrote.notes)) livePane().setNotes(wrote.notes);
+    if (!Array.isArray(wrote.notes) || noteChanged(wrote.notes, page, text)) {
+      fail(t('The notes read back from the file don\'t match what you typed. Your text is still here; check the file and save again.'));
+      return;
+    }
+    setNoteEdit((e) => (e && e.page === page ? null : e));
+  };
+
+  /** ✎ 打开时讲稿原地换成这个框（限高可滚，见 CSS）；下面「保存」「取消」，Esc 取消，⌘/Ctrl+Enter 保存。 */
+  const noteEditor = (page: number) => {
+    if (!noteEdit || noteEdit.page !== page) return null;
+    const cancel = () => setNoteEdit(null);
+    return (
+      <div className="rv-note-edit" onClick={(e) => e.stopPropagation()}>
+        <textarea
+          className="rt-note rv-note-edit-input nopan nodrag"
+          autoFocus
+          rows={Math.min(14, Math.max(4, noteEdit.text.split('\n').length + 1))}
+          value={noteEdit.text}
+          disabled={!!noteEdit.busy}
+          placeholder={t('Speaker notes for page {page}', { page })}
+          onChange={(e) => { const v = e.target.value; setNoteEdit((c) => (c && c.page === page ? { ...c, text: v, why: '' } : c)); }}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+            else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void saveNoteEdit(); }
+          }}
+        />
+        {noteEdit.why && <div className="rt-note-applied">{noteEdit.why}</div>}
+        <div className="rt-note-actions">
+          <button type="button" className="rt-note-cancel nopan nodrag" disabled={!!noteEdit.busy} onClick={cancel}>{t('Cancel')}</button>
+          <button type="button" className="rt-note-apply nopan nodrag" disabled={!!noteEdit.busy}
+            title={t('Write these notes into the file now (backed up first; no model)')}
+            onClick={() => void saveNoteEdit()}>{noteEdit.busy ? t('Saving…') : t('Save')}</button>
+        </div>
+      </div>
+    );
+  };
+
+  /** 讲稿那条通道在格子**顶上、按钮那行下面**的东西：在跑的那条、收起的 🗒 标记、提交那一行、开着的意见框。 */
+  const noteBoxes = (page: number) => {
     if (!on) return null;
     const busy = jobs.filter((j) => j.line === page && j.kind === 'note');
     if (busy.length) return <>{busy.map(jobRow)}</>;
     const key = `note:${page}`;
     const open = noteOpenAt === page;
     return (
-      <div className="rv-page-tools rv-note-tools-row">
-        {!open && (
-          <div className="rv-review-tools rv-note-tools">
-            <CommentOpener onClick={() => { closeBoxes(); setNoteOpenAt(page); }} active={!!draftOf(key).trim()} title={t('Comment on this page\'s speaker notes')} />
-          </div>
-        )}
+      <>
         {!open && markChip(key, '🗒', () => { closeBoxes(); setNoteOpenAt(page); })}
         {submitHerePage(page, true) && submitRow}
         {open && markBox(key, t('🗒 Revise the speaker notes of page {page}', { page }), t('This changes the notes, not the text on the slide'), '🗒', () => setNoteOpenAt(null))}
+      </>
+    );
+  };
+
+  /**
+   * **讲稿**那条通道的入口：💬 + ✎，在讲稿格子顶上那一行、靠右 —— 和版面那套是两套，不共用：共用的话就得判断
+   * "这条意见是说版面还是说讲稿"，而那个判断没有依据 —— 你写的时候知道，代码不知道。两个入口 = 你在点的时候就把这件事说清了。
+   * ✎ 只在这份文件能当场改时给（主进程 `canEditDeck` → `editable`：本机 .pptx）；.pdf / 只能看的 deck 不给。
+   */
+  const noteToolRow = (page: number) => {
+    if (!on) return null;
+    /* 这一页的讲稿正在交给会话改：两个入口都先收起（排队那一行在下面 `noteBoxes` 里） */
+    if (jobs.some((j) => j.line === page && j.kind === 'note')) return null;
+    const key = `note:${page}`;
+    const open = noteOpenAt === page;
+    return (
+      <div className="rv-review-tools rv-note-tools">
+        {!open && (
+          <CommentOpener onClick={() => { closeBoxes(); setNoteOpenAt(page); }} active={!!draftOf(key).trim()} title={t('Comment on this page\'s speaker notes')} />
+        )}
+        {editable && !noteEdit && (
+          <button
+            type="button"
+            className="rv-edit-btn rv-note-edit-btn nopan nodrag"
+            title={t('Edit the speaker notes of page {page} directly (no model; written to the file when you click Save)', { page })}
+            onClick={(e) => { e.stopPropagation(); { const base = notes?.[page - 1] || ''; setNoteEdit({ page, text: base, base }); } }}
+          >✎</button>
+        )}
+      </div>
+    );
+  };
+
+  /**
+   * 讲稿那一格 —— 右边那一栏和放大图里共用。顶上一行：「第 N 页」+ 靠右的 💬 / ✎（`noteToolRow`）；
+   * 下面先是意见框 / 标记（`noteBoxes`），再是讲稿正文（限高、在格子里自己滚）或者 ✎ 的编辑框。
+   *
+   * 「讲稿的 💬 移到讲稿格子右上角」（2026-12-09）—— 推翻了之前「不要让 comment 按钮在 note 框内」：
+   * 那时入口压在格子最底下，讲稿一长，要滚很久才点得到。
+   */
+  const noteCell = (page: number, zoom = false) => {
+    const note = notes?.[page - 1] || '';
+    return (
+      <div className={`rv-review-pagecell${zoom ? ' rv-zoom-notecell' : ''}${dropped[page] ? ' dropped' : ''}`}>
+        <div className="rv-page-head">
+          <span className="rv-review-anchor">{t('Page {n}', { n: page })}</span>
+          {noteToolRow(page)}
+        </div>
+        {noteBoxes(page)}
+        {noteEdit?.page === page
+          ? noteEditor(page)
+          : note
+            ? <div className="rv-review-note">{note}</div>
+            : <div className="rv-review-note empty">{t('(No notes on this page)')}</div>}
       </div>
     );
   };
@@ -1745,24 +1871,9 @@ export const ReviewPane: React.FC<{
             /* **版面那条通道的入口在页底下** ——「ppt comment 的在 ppt 下面，note comment 的在 note 下面」 */
             belowFor={(page) => pageToolRow(page)}
             zoomToolsFor={(page) => pageToolRow(page)}
-            zoomNoteToolsFor={(page) => (hasNotes ? noteToolRow(page) : null)}
-            sideFor={hasNotes ? (page) => {
-              const note = notes?.[page - 1] || '';
-              return (
-                <>
-                  <div className={`rv-review-pagecell${dropped[page] ? ' dropped' : ''}`}>
-                    <div className="rv-page-head">
-                      <span className="rv-review-anchor">{t('Page {n}', { n: page })}</span>
-                    </div>
-                    {note
-                      ? <div className="rv-review-note">{note}</div>
-                      : <div className="rv-review-note empty">{t('(No notes on this page)')}</div>}
-                  </div>
-                  {/* 讲稿的入口在那个带边框的格子**外面**（「不要让 comment 按钮在 note 框内」） */}
-                  {noteToolRow(page)}
-                </>
-              );
-            } : undefined}
+            /* 放大图里的讲稿区和右边那一格是同一个（入口在讲稿区顶上，不在底下） */
+            zoomNoteFor={(page) => (showNotes ? noteCell(page, true) : null)}
+            sideFor={showNotes ? (page) => noteCell(page) : undefined}
             /* **在图上**留个痕迹 —— 有标记的页在图上角挂一个标记，点它直接展开那条 */
             overlayFor={(page) => {
               const said = draftOf(String(page)).trim();
