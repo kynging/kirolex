@@ -20,6 +20,7 @@ import { sinceLastClear, isClearCommand, clearNoteText } from '../clearBoundary'
 import { findDebounceDelay, findLabel, matchOffsets, shouldExpandForFind, shouldSearch, stepIndex } from '../paneFind';
 import { clearPane, rangesIn, setActive, setPaneRanges, textOf } from '../findHighlight';
 import { useLang, useT } from '../hooks/useLang';
+import type { Lang } from '../i18n';
 import { ContextReminder } from './ContextReminder.tsx';
 import { displayTitle, shownIn } from '../i18n';
 import { pickVariant } from '../../main/uiText.ts';
@@ -67,7 +68,7 @@ import type { SlashCommand, PermissionRequest } from '../hooks/useAcp';
 import { validateSchedule, describeSchedule, DEFAULT_MAX_RUNS, MIN_INTERVAL_SEC, type ScheduleSpec } from '../../main/schedule';
 import { takeOverDetails, type ScheduleSummary } from '../scheduleView';
 import { ScheduleExpiryPopover, type ScheduleExpiryChange } from './ScheduleExpiryPopover';
-import { bgElapsedText, bgEndedText, bgRerunDetails, bgRunnerLost, type BgJobRow } from '../bgJobsView';
+import { bgDetailMeta, bgElapsedText, bgEndedText, bgJobTitle, bgRerunDetails, bgRunnerLost, type BgJobDetailView, type BgJobRow } from '../bgJobsView';
 import { decidePaste } from '../pasteDecision';
 import { EngineIcon, IconCopy, IconEdit, IconFork, IconPaperclip, IconQueue, IconSteer } from './Icons';
 import { ConfirmDialog, ConfirmRequest } from './ConfirmDialog';
@@ -86,7 +87,7 @@ import { runSessionRequest, setErr, statusFor, dismissErr, clearErrOnReady, swit
 import { comboSelectView, type ComboListView } from '../comboPick.ts';
 import { effortPickerView } from '../effortPick.ts';
 import { engineModelPlaceholder, engineModelsReaskDelay, shouldReaskEngineModels } from '../engineModelView.ts';
-import { toolRowsOf, mainlineCommands, toolState, toolDuration, toolResultSummary, childProgress, isSubagentCall, toolsSummaryOf, callPreview } from '../toolRows.ts';
+import { toolRowsOf, mainlineCommands, toolState, toolDuration, toolResultSummary, childProgress, isSubagentCall, toolsSummaryOf, callPreview, bgToolJobId } from '../toolRows.ts';
 import { subagentGroups, mergeTurnSubagents, currentStep, type SubagentGroup } from '../subagentGroups.ts';
 import { subagentFocusStore, panelMemo, subagentPanelView, togglePanel, toggleRow, toggleTask, setThinkingOpen, focusSubagent, takeScroll } from '../subagentFocus.ts';
 import type { CommandToolKind } from '../../main/toolTrace.ts';
@@ -3793,6 +3794,8 @@ const CommandsPanel = memo<{ fileChanges: ToolCall[]; live?: boolean; remoteHost
                       {open ? t('Collapse') : t('+{n} lines', { n: more })}
                     </button>
                   )}
+                  {/* bg_run / watch：标出起的那个后台任务的 jobId（和会话顶部的卡、结束消息对得上） */}
+                  {bgToolJobId(c) && <span className="commands-item-jobid" title={t('Background task id')}>{bgToolJobId(c)}</span>}
                   {c.status === 'failed' && <span className="stat-del">{t('Failed')}</span>}
                   {commandStillRunning(c.status) && <span className="stat-add">{t('Running')}</span>}
                 </div>
@@ -4303,6 +4306,80 @@ const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; en
     </div>
   );
 });
+
+/** 展开着的本机后台任务多久刷新一次输出。 */
+const BG_DETAIL_POLL_MS = 2000;
+
+/**
+ * **本机在跑的后台命令 / 监视**（会话顶部那一行）：默认收起、高度和原来一样；点这一行展开，看命令全文（可复制）、
+ * 工作目录、jobId / 开始时间 / 超时、实时输出末尾（`bg:detail`，只给这条会话自己的；展开时每 2 秒刷新，收起不刷新）。
+ * 停止按钮照旧（点它不会顺带展开）。
+ */
+const LocalBgJob: React.FC<{ job: BgJobRow; now: number; lang: Lang; onStopBgJob?: (jobId: string) => void }> = ({ job, now, lang, onStopBgJob }) => {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const [detail, setDetail] = useState<BgJobDetailView | null>(null);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    const load = () => {
+      void window.kiroApi.bgDetail?.(job.sessionId, job.jobId)
+        .then((d) => { if (alive) setDetail(d ?? null); })
+        .catch(() => {});
+    };
+    load();
+    const timer = setInterval(load, BG_DETAIL_POLL_MS);
+    return () => { alive = false; clearInterval(timer); };
+  }, [open, job.sessionId, job.jobId]);
+  const command = detail?.command ?? job.command;
+  const copy = () => {
+    void navigator.clipboard.writeText(command).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    }).catch(() => {});
+  };
+  return (
+    <div className={`bg-job-local${open ? ' open' : ''}`}>
+      <div
+        className="bg-job-row expandable"
+        title={open ? t('Hide details') : t('Show the full command, working directory and latest output')}
+        onClick={(ev) => { if (!(ev.target as HTMLElement).closest('button')) setOpen((v) => !v); }}
+      >
+        <span className="bg-job-caret">{open ? '▾' : '▸'}</span>
+        <span className="bg-job-icon">{job.kind === 'watch' ? '👀' : '⚙️'}</span>
+        <span className="bg-job-kind">{job.kind === 'watch' ? t('Watching') : t('Background command')}</span>
+        <span className="bg-job-label">{bgJobTitle(job)}</span>
+        <span className="bg-job-elapsed">{t('running for {time}', { time: bgElapsedText(job.startedAt, now, lang) })}</span>
+        {job.kind === 'watch' && job.events > 0 && <span className="bg-job-events">{t('{n} event(s)', { n: job.events })}</span>}
+        {/* 本机失联期间被别的电脑在那边重跑了：标出来（本机进程照旧，要停就点停止） */}
+        {job.rerunElsewhere && (
+          <span className="bg-job-events" title={t('This computer lost contact while it ran, so {machine} started it again as {id}. This one keeps running here until you stop it.', { machine: job.rerunElsewhere.byName, id: job.rerunElsewhere.newJobId })}>
+            {t('🔁 Re-run elsewhere ({machine})', { machine: job.rerunElsewhere.byName })}
+          </span>
+        )}
+        <button
+          className="bg-job-stop"
+          onClick={() => onStopBgJob?.(job.jobId)}
+          title={t('Stop it (only the process it started is ended)')}
+        >{t('⏹️ Stop')}</button>
+      </div>
+      {open && (
+        <div className="bg-job-details bg-job-local-details">
+          <div className="bg-job-command-head">
+            <span>{t('Command')}</span>
+            <button className="bg-job-copy" onClick={copy} title={t('Copy the full command')}>{copied ? t('Copied') : t('📋 Copy')}</button>
+          </div>
+          <pre className="bg-job-command">{command}</pre>
+          <div className="bg-job-cwd">{t('Working directory:')} {detail?.cwd ?? '…'}</div>
+          <div className="bg-job-cwd">{bgDetailMeta({ jobId: job.jobId, startedAt: job.startedAt, timeoutMs: detail?.timeoutMs ?? 0 }, lang)}</div>
+          <div className="bg-job-command-head"><span>{job.kind === 'watch' ? t('Latest events') : t('Latest output (stdout / stderr)')}</span></div>
+          <pre className="bg-job-tail">{detail ? (detail.output || t('(no output yet)')) : '…'}</pre>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface ChatAreaProps {
   messages: Message[];
@@ -6326,24 +6403,8 @@ ${t('Click to see what it is doing')}`}
               </div>
             );
           })() : (
-            <div key={job.jobId} className="bg-job-row" title={job.command}>
-              <span className="bg-job-icon">{job.kind === 'watch' ? '👀' : '⚙️'}</span>
-              <span className="bg-job-kind">{job.kind === 'watch' ? t('Watching') : t('Background command')}</span>
-              <span className="bg-job-label">{job.label}</span>
-              <span className="bg-job-elapsed">{t('running for {time}', { time: bgElapsedText(job.startedAt, bgNow, findLang) })}</span>
-              {job.kind === 'watch' && job.events > 0 && <span className="bg-job-events">{t('{n} event(s)', { n: job.events })}</span>}
-              {/* 本机失联期间被别的电脑在那边重跑了：标出来（本机进程照旧，要停就点停止） */}
-              {job.rerunElsewhere && (
-                <span className="bg-job-events" title={t('This computer lost contact while it ran, so {machine} started it again as {id}. This one keeps running here until you stop it.', { machine: job.rerunElsewhere.byName, id: job.rerunElsewhere.newJobId })}>
-                  {t('🔁 Re-run elsewhere ({machine})', { machine: job.rerunElsewhere.byName })}
-                </span>
-              )}
-              <button
-                className="bg-job-stop"
-                onClick={() => onStopBgJob?.(job.jobId)}
-                title={t('Stop it (only the process it started is ended)')}
-              >{t('⏹️ Stop')}</button>
-            </div>
+            /* 本机在跑的：点这一行展开看命令全文 / cwd / 输出末尾（LocalBgJob） */
+            <LocalBgJob key={job.jobId} job={job} now={bgNow} lang={findLang} onStopBgJob={onStopBgJob} />
           ))}
         </div>
       )}

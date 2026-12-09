@@ -60,6 +60,25 @@ export const WATCH_RATE_LIMIT = { events: 20, windowMs: 60_000 };
 const EXIT_DRAIN_MS = 1500;
 /** 日志 / 重启登记里命令只留这么长。 */
 export const COMMAND_HEAD = 80;
+/** 会话顶部展开的监视：显示最近这么多行输出。 */
+export const WATCH_DETAIL_LINES = 20;
+
+/** 会话顶部那张卡展开后看的（`BgJobManager.detail`）：完整命令、cwd、超时、输出末尾。 */
+export interface BgJobDetail {
+  jobId: string;
+  sessionId: string;
+  kind: BgKind;
+  label: string;
+  command: string;
+  cwd: string;
+  state: BgState;
+  startedAt: number;
+  endedAt: number | null;
+  timeoutMs: number;
+  exitCode: number | null;
+  events: number;
+  output: string;
+}
 
 export interface BgJobView {
   jobId: string;
@@ -333,6 +352,23 @@ export class BgJobManager {
       .filter((j) => j.kind !== 'check' && (!sessionId || j.sessionId === sessionId))
       .sort((a, b) => a.startedAt - b.startedAt)
       .map((j) => this.view(j));
+  }
+
+  /**
+   * 会话顶部那张卡展开后看的（`bg:detail`）：完整命令、cwd、超时、输出末尾 —— `bg_run` 是 stdout / stderr 最近的 `BG_TAIL_BYTES`，
+   * `watch` 是最近 `WATCH_DETAIL_LINES` 行。**只认这条会话自己的**（给了别的会话的 jobId = null）。只读，不改任务状态。
+   */
+  detail(sessionId: string, jobId: string): BgJobDetail | null {
+    const job = this.jobs.get(jobId);
+    if (!job || job.sessionId !== sessionId || job.kind === 'check') return null;
+    const tail = outputTail(job.out, BG_TAIL_BYTES, this.lang());
+    const output = job.kind === 'watch'
+      ? tail.split(/\r?\n/).filter((l) => l.trim() !== '').slice(-WATCH_DETAIL_LINES).join('\n')
+      : tail;
+    return {
+      jobId: job.jobId, sessionId: job.sessionId, kind: job.kind, label: job.label, command: job.fullCommand, cwd: job.cwd,
+      state: job.state, startedAt: job.startedAt, endedAt: job.endedAt, timeoutMs: job.timeoutMs, exitCode: job.exitCode, events: job.events, output,
+    };
   }
 
   /**

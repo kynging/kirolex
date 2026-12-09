@@ -2824,6 +2824,25 @@ button, input, select, textarea {
   font-size: 11px;
 }
 .bg-job-cwd { word-break: break-all; }
+/* 本机在跑的那一行：点整行展开（默认收起，高度不变） */
+.bg-job-local { display: flex; flex-direction: column; gap: 2px; }
+.bg-job-row.expandable { cursor: pointer; }
+.bg-job-caret { flex-shrink: 0; width: 10px; color: var(--text-muted); font-size: 10px; }
+.bg-job-local-details { padding: 4px 12px 6px 34px; }
+.bg-job-command-head { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.bg-job-copy {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.bg-job-copy:hover { border-color: var(--accent); }
+.commands-item-jobid { flex-shrink: 0; padding: 0 5px; border-radius: 4px; background: var(--bg-tertiary, rgba(0,0,0,0.2)); color: var(--text-muted); font-size: 11px; font-family: var(--font-mono, monospace); user-select: text; }
+.bg-job-local-details .bg-job-command,
+.bg-job-local-details .bg-job-tail { user-select: text; }
 /* 确认框里要逐字核对的全文（ConfirmDialog 的 detail）：弹窗限高，全文区可滚动、会换行，按钮始终在下面看得见 */
 .permission-dialog.has-detail {
   display: flex;

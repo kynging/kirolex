@@ -15750,6 +15750,8 @@ ${hint}` : ''}` };
     return [...own, ...foreignBgRows()];
   });
   ipcMain.handle('bg:stop', (_event, jobId: string) => bgJobs.stop(String(jobId || ''), 'user'));
+  /* 会话顶部那张卡展开：完整命令 / cwd / 超时 / 输出末尾。只读；只给这条会话自己的 job（别的会话的 jobId 拿到 null） */
+  ipcMain.handle('bg:detail', (_event, sessionId: string, jobId: string) => bgJobs.detail(String(sessionId || ''), String(jobId || '')));
 
   /**
    * **别的电脑上的后台任务：请求停止**。只记一个停止请求（jobId + 会话 + 时刻，传上去时就这些），跑它的那台拉到后

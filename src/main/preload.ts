@@ -481,6 +481,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
 
   /* ── 模型起的后台命令 / 监视（bg_run / watch，进程在 MAIN 里）—— 这里只列出来、给一个停止按钮 ── */
   bgList: () => ipcRenderer.invoke('bg:list'),
+  /* 本机在跑的那条展开后看的：完整命令、cwd、超时、输出末尾（只读，只给这条会话自己的） */
+  bgDetail: (sessionId: string, jobId: string) => ipcRenderer.invoke('bg:detail', sessionId, jobId),
   bgStop: (jobId: string) => ipcRenderer.invoke('bg:stop', jobId),
   /* 别的电脑上的（跨电脑同步来的，只读）：停止 = 写一个停止请求，由跑它的那台执行；失联时确认全文后在本机重新运行 */
   bgRequestStop: (jobId: string) => ipcRenderer.invoke('bg:request-stop', jobId),

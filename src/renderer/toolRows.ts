@@ -172,6 +172,17 @@ function inputValue(input: string | undefined, key?: string): string | undefined
  *   · 其他工具 → 短工具名（去掉 `mcp__xxx__` 前缀）+ 主要参数（`Read src/x.ts`、`session_send → s_…`）；
  *     没有入参时：标题本来就是描述（带空格）就用标题，否则只给短工具名。
  */
+/**
+ * bg_run / watch 那一条起的后台任务的 jobId：从工具结果（「已在后台运行 bg_xxx…」/「已开始监视 watch_xxx…」）里认；
+ * 不是这两个工具、或者还没有结果 → null。「⚡ 执行的命令」里据此标出 jobId，和会话顶部那张卡、结束消息对得上。
+ */
+export function bgToolJobId(c: ToolCallLike): string | null {
+  const tag = commandToolKind(c);
+  if (tag !== 'background' && tag !== 'watch') return null;
+  const hit = typeof c.content === 'string' ? c.content.match(/\b((?:bg|watch)_[A-Za-z0-9]+)\b/) : null;
+  return hit ? hit[1] : null;
+}
+
 export function callPreview(c: ToolCallLike): { text: string; tag: CommandToolKind | null } {
   const tag = commandToolKind(c);
   const short = bareToolName(c.toolName) || bareToolName(c.title);

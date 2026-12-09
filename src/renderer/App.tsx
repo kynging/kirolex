@@ -12,7 +12,7 @@ import { autoFoldPanels, filePanelMax } from './panelFit';
 // A scheduled chat must SAY it is scheduled, in the transcript header and on its sidebar row.
 // Both lines come from this one pure module so they cannot word the same job differently.
 import { SCHEDULE_DISMISSED_KEY, endedElsewhereSummary, schedulesBySession, sessionScheduleSummary, type ScheduleSummary } from './scheduleView';
-import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobRow } from './bgJobsView';
+import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobDetailView, type BgJobRow } from './bgJobsView';
 import { startupBlocksSend } from './createStages';
 import { queueUntilConnected, queueableMessage, waitsForConnection, type ConnectingFacts } from './connectingSend.ts';
 // 给主会话的交底 —— 它原本对流程一无所知，连执行会话都不知道
@@ -148,6 +148,7 @@ declare global {
       onScheduleChanged?: (cb: (payload: any) => void) => () => void;
       /** 模型起的后台命令 / 监视（进程在 main 里）。 */
       bgList?: () => Promise<BgJobRow[]>;
+      bgDetail?: (sessionId: string, jobId: string) => Promise<BgJobDetailView | null>;
       bgStop?: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
       bgRequestStop?: (jobId: string) => Promise<{ ok: boolean; error?: string }>;
       bgRerunHere?: (jobId: string, hash: string) => Promise<{ ok: boolean; error?: string; jobId?: string }>;

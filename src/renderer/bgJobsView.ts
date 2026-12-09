@@ -52,6 +52,40 @@ export interface BgElsewhere {
 /** 别的电脑上结束了的，结束后最多在会话顶部留这么久（结束消息一直没同步过来也一样）。 */
 export const ENDED_ELSEWHERE_SHOW_MS = 30 * 60_000;
 
+/** 本机那条展开后看的（main 的 `bg:detail`）：完整命令、cwd、超时、输出末尾。 */
+export interface BgJobDetailView {
+  jobId: string;
+  sessionId: string;
+  kind: string;
+  label: string;
+  command: string;
+  cwd: string;
+  state: string;
+  startedAt: number;
+  endedAt: number | null;
+  timeoutMs: number;
+  exitCode: number | null;
+  events: number;
+  output: string;
+}
+
+/** 卡片标题：label；没有 label 就用命令第一行。 */
+export function bgJobTitle(row: Pick<BgJobRow, 'label' | 'command'>): string {
+  const label = (row.label || '').trim();
+  if (label) return label;
+  return (row.command || '').split(/\r?\n/).find((l) => l.trim())?.trim() || '';
+}
+
+/** 展开后那一行信息：jobId · 开始时间 · 超时。 */
+export function bgDetailMeta(d: Pick<BgJobDetailView, 'jobId' | 'startedAt' | 'timeoutMs'>, lang: Lang = 'zh'): string {
+  const mins = Math.max(1, Math.round(d.timeoutMs / 60_000));
+  return [
+    d.jobId,
+    t(lang, 'started {time}', { time: new Date(d.startedAt).toLocaleString() }),
+    t(lang, 'Time limit: {n} min', { n: mins }),
+  ].join(' · ');
+}
+
 export function runningBgJobs(list: BgJobRow[], sessionId: string | null): BgJobRow[] {
   if (!sessionId) return [];
   return list.filter((j) => j.sessionId === sessionId && j.state === 'running').sort((a, b) => a.startedAt - b.startedAt);
