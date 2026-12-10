@@ -38,6 +38,11 @@ export interface ComboWatchSession {
 export interface McpComboWatchDeps {
   /** 读一遍文件：`text` 做内容指纹；`error` = 解析 / 校验不过（这时 `combos` 不可信） */
   read(): { text: string; error?: string; combos: McpCombo[] };
+  /**
+   * 待确认记录（`mcp-combos-untrusted.json`）的原文：组合文件没变、只是确认了几条（或记录变了）也要同样判断要不要重挂 ——
+   * `resolve` 去掉没确认的，确认之后该用的那份就变了。不给 = 只看组合文件。
+   */
+  readTrust?(): string;
   /** 连着、用组合的会话（Claude Code / Codex） */
   sessions(): ComboWatchSession[];
   /** 按这份文件这条会话该用的组合（找不到退回通用；按这台电脑套 perMachine） */
@@ -87,7 +92,14 @@ export class McpComboWatcher {
 
   /** 启动时记下当前内容做基线（之后只对变化反应）。 */
   prime(): void {
-    try { this.lastText = this.deps.read().text; } catch { this.lastText = undefined; }
+    try { this.lastText = this.stateKey(this.deps.read().text); } catch { this.lastText = undefined; }
+  }
+
+  /** 「变没变」的判据：组合文件原文 + 待确认记录原文（`readTrust`）。 */
+  private stateKey(text: string): string {
+    let trust = '';
+    try { trust = this.deps.readTrust?.() ?? ''; } catch { trust = '\u0000unreadable'; }
+    return `${text}\u0000${trust}`;
   }
 
   /** 文件可能变了（fs.watch 事件 / 自己保存 / S3 拉下来）：防抖后再看。 */
@@ -103,8 +115,9 @@ export class McpComboWatcher {
       this.deps.log(`读组合文件失败：${err?.message || err}`);
       return [];
     }
-    if (r.text === this.lastText) return [];
-    this.lastText = r.text;
+    const key = this.stateKey(r.text);
+    if (key === this.lastText) return [];
+    this.lastText = key;
     this.deps.onFileChanged?.();
     if (r.error) {
       /* 改坏了：不重挂、不动现有 MCP；等着的也不再按这份重挂（改好了再判一次） */

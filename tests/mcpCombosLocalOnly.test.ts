@@ -52,7 +52,7 @@ describe('sessionCombo 先按本机套 perMachine，再算没确认的', () => {
     const at = M.indexOf('function sessionCombo(');
     const body = M.slice(at, M.indexOf('\n}\n', at));
     assert.match(body, /withholdUntrustedLocal\(combo, readUntrusted\(os\.homedir\(\)\), thisMachine\(\)\)/);
-    assert.match(body, /withheldBySession\.set\(sessionId, \{ combo: comboDisplayName\(combo\), names: trusted\.withheld \}\)/);
+    assert.match(body, /withheldBySession\.set\(sessionId, \{ combo: comboDisplayName\(combo\), names: trusted\.withheld, pending: trusted\.pending \}\)/);
   });
 });
 
@@ -69,7 +69,7 @@ describe('提示点名 MCP 配置', () => {
   });
   test('不再说「经 S3 同步来的」', () => {
     assert.doesNotMatch(M, /synced from another computer via S3 and not confirmed/);
-    assert.match(M, /withheldBySession\.get\(sessionId\)[\s\S]{0,200}untrustedItem\(name, w\.combo\)/);
+    assert.match(M, /withheldBySession\.get\(sessionId\)[\s\S]{0,500}untrustedItem\(name, w\.combo, /);
   });
 });
 

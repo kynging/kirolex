@@ -80,7 +80,8 @@ const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
 
 /** 主进程 `McpUnavailableView`：没带上的 MCP（名字 + 简短原因 + 详情那句）、合并提示的全文、对话记录里说过没有。 */
 export interface McpUnavailableView {
-  items: Array<{ name: string; label: string; detail: string }>;
+  /** `confirm`：没确认过、可以就地确认的那条（摘要 + 本机套用 perMachine 之后的配置） */
+  items: Array<{ name: string; label: string; detail: string; confirm?: { key: string; config: Record<string, unknown> } }>;
   text: string;
   noted: boolean;
   /** `mcp-unavailable:<MCP 配置>`（「不再提醒」按它记） */
@@ -516,6 +517,8 @@ declare global {
       /** 这条会话最近一次准备时没带上的 MCP（输入框上方「⚠ N 个 MCP 不可用」徽标，主进程 `announceMcpUnavailable`） */
       mcpUnavailable?: (sessionId: string) => Promise<McpUnavailableView | null>;
       onMcpUnavailable?: (callback: (data: McpUnavailableView & { sessionId: string }) => void) => () => void;
+      /** 就地确认没确认过的 MCP（主进程 `acp:mcp-confirm-untrusted`） */
+      confirmUntrustedMcp?: (keys: string[], via: 'notice' | 'settings') => Promise<{ ok: boolean; confirmed?: string[]; error?: string; untrusted?: Array<{ comboId: string; server: string; key: string }> }>;
       onTurnRestart: (callback: (data: { sessionId: string }) => void) => () => void;
       onNetStatus?: (callback: (data: { sessionId: string; offline: boolean; text?: string }) => void) => () => void;
       onTurnQuiet: (callback: (data: { sessionId: string; quietSeconds: number; openTools?: number; toolIdleSeconds?: number; interruptInSeconds?: number | null; boundBy?: 'tool' | 'quiet'; boundSeconds?: number }) => void) => () => void;

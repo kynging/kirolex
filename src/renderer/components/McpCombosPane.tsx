@@ -47,11 +47,12 @@ export const McpCombosPane: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   /* 正在填「为这台电脑设置命令」的那条（`fileId\u0000server`）和填的内容 */
   const [editing, setEditing] = useState<{ key: string; command: string } | null>(null);
   /* 从 S3 同步来、这台电脑上还没确认过的 MCP（`mcpComboTrust.ts`）：看过、点保存才会挂 */
-  const [untrusted, setUntrusted] = useState<Array<{ comboId: string; server: string }>>([]);
+  const [untrusted, setUntrusted] = useState<Array<{ comboId: string; server: string; key?: string }>>([]);
+  const [confirming, setConfirming] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    void api()?.mcpCombosFile?.().then((r: { path: string; exists: boolean; text: string; template?: string; error?: string; untrusted?: Array<{ comboId: string; server: string }> }) => {
+    void api()?.mcpCombosFile?.().then((r: { path: string; exists: boolean; text: string; template?: string; error?: string; untrusted?: Array<{ comboId: string; server: string; key?: string }> }) => {
       if (!alive || !r) return;
       /* 打开就展开成 2 空格缩进（不合法的原样显示，下面标出错位置）；initial 也用展开后的，光打开不算改动 */
       const text = formatJsonOnOpen(r.text);
@@ -220,6 +221,37 @@ export const McpCombosPane: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           )}
         </div>
       </div>
+      {/*
+        待确认的每一条旁边一个「确认」：只确认这一条（按摘要，主进程只认磁盘上组合文件里有的），不用整份保存。
+        **编辑框有没存的改动时不让点**：确认放行的是磁盘上那份，不是编辑框里看到的这份 —— 改了命令再点「确认」，
+        真正挂上的会是旧命令。先保存（保存 = 整份确认）或撤销改动。
+      */}
+      {(!status || status.ok) && untrusted.some((u) => u.key) && (
+        <div className="mcp-untrusted-confirm">
+          {dirty && <span className="mcp-untrusted-confirm-hint">{t('You have unsaved edits: Confirm applies to the file on disk, so save (which confirms everything) or undo your edits first.')}</span>}
+          {untrusted.filter((u, i, all) => u.key && all.findIndex((x) => x.key === u.key) === i).map((u) => (
+            <button
+              key={u.key}
+              type="button"
+              className="btn deny mcp-untrusted-confirm-btn"
+              disabled={confirming || dirty}
+              title={dirty
+                ? t('You have unsaved edits: Confirm applies to the file on disk, so save (which confirms everything) or undo your edits first.')
+                : `${u.comboId} / ${u.server}`}
+              onClick={() => {
+                setConfirming(true);
+                void api()?.confirmUntrustedMcp?.([u.key!], 'settings').then((r: { ok: boolean; error?: string; untrusted?: Array<{ comboId: string; server: string; key: string }> }) => {
+                  if (Array.isArray(r?.untrusted)) setUntrusted(r.untrusted);
+                  if (!r?.ok && r?.error !== 'not-pending') setStatus({ ok: false, text: t('Could not confirm: {err}', { err: r?.error || '?' }) });
+                }).catch((err: any) => setStatus({ ok: false, text: t('Could not confirm: {err}', { err: String(err?.message || err) }) }))
+                  .finally(() => setConfirming(false));
+              }}
+            >
+              {t('Confirm {name}', { name: u.server })}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="agent-config-editor-actions">
         {status && <span className={status.ok ? 'saved' : 'error'} title={status.text}>{status.text}</span>}
         {(!status || status.ok) && untrusted.length > 0 && <span className="error" title={untrusted.map((u) => `${u.comboId} / ${u.server}`).join('\n')}>{t('These MCP servers came from another computer via S3 sync and are not used on this computer until you review them and click Save: {names}', { names: [...new Set(untrusted.map((u) => u.server))].join(', ') })}</span>}

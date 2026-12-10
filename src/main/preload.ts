@@ -210,7 +210,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
     ipcRenderer.invoke('acp:mcp-combos-machine-override', text, fileId, server, override),
   /** 这条会话最近一次准备时没带上的 MCP（输入框上方的徽标） */
   mcpUnavailable: (sessionId: string) => ipcRenderer.invoke('acp:mcp-unavailable', sessionId),
-  onMcpUnavailable: (cb: (d: { sessionId: string; items: Array<{ name: string; label: string; detail: string }>; text: string; noted: boolean }) => void) => {
+  /** 就地确认没确认过的 MCP（按摘要，只认组合文件里真有的）：`via` = 从会话提示 / 设置里点的 */
+  confirmUntrustedMcp: (keys: string[], via: 'notice' | 'settings') => ipcRenderer.invoke('acp:mcp-confirm-untrusted', keys, via),
+  onMcpUnavailable: (cb: (d: { sessionId: string; items: Array<{ name: string; label: string; detail: string; confirm?: { key: string; config: Record<string, unknown> } }>; text: string; noted: boolean }) => void) => {
     const handler = (_e: any, d: any) => cb(d);
     ipcRenderer.on('acp:mcp-unavailable', handler);
     return () => ipcRenderer.removeListener('acp:mcp-unavailable', handler);

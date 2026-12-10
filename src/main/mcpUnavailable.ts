@@ -24,6 +24,11 @@ export interface McpUnavailable {
   detail: string;
   /** 「同一个原因」的判据（不给人看）：种类 + 具体原因（命令路径 / 报错原文…） */
   fingerprint: string;
+  /**
+   * 没确认过、可以就地确认的那一条（`untrustedItem`）：确认用的摘要（`serverTrustKey`）+ 本机套用 perMachine 之后的配置（给人看）。
+   * 界面上每条一个「确认并挂上」，点了把 `key` 交给 `acp:mcp-confirm-untrusted`。
+   */
+  confirm?: { key: string; config: Record<string, unknown> };
 }
 
 /** 主句里名字后面括号里那几个字（同一原因的名字并在一起，原因只写一次）。 */
@@ -72,9 +77,10 @@ export function skippedItem(name: string, reason: string): McpUnavailable {
  * 以前从别的电脑同步来、这台电脑上还没确认的那一个（`mcpComboTrust.ts`）：点名是哪个 MCP 配置里的，
  * 不让人误读成「整条会话是别的电脑同步来的」。
  */
-export function untrustedItem(name: string, combo: string): McpUnavailable {
+export function untrustedItem(name: string, combo: string, confirm?: { key: string; config: Record<string, unknown> }): McpUnavailable {
   return {
     name, kind: 'skipped', fingerprint: 'skipped:untrusted',
+    ...(confirm ? { confirm } : {}),
     detail: tr('The MCP "{name}" in MCP profile "{combo}" came from another computer and is not confirmed on this computer yet; review it in Settings → MCP profiles and save to use it', { name, combo }),
   };
 }

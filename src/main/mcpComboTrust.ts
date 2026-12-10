@@ -117,6 +117,33 @@ export function carryUntrusted(home: string, oldText: string | undefined, newTex
   if (changed) writeUntrusted(home, next);
 }
 
+/**
+ * **就地确认几条**（会话里「没带上的 MCP」提示 / 徽标、设置里每条旁边的「确认」）—— 和 `trustCombosText` 同样是去掉待确认记录，
+ * 但**只去掉点了的那几条**（按 `serverTrustKey` 摘要），别的待确认照旧拦着。
+ * 只认 `fileText`（磁盘上的组合文件）里真有的摘要：不在文件里的一律不收（不能借这个口子放行别的配置）。
+ * 记录读不了（null = 全都不挂）：文件里除了点了的那几条，其余照旧算没确认过。返回真去掉的摘要；写不进去就抛。
+ */
+export function trustServerKeys(home: string, fileText: string, keys: readonly unknown[]): string[] {
+  const inFile = comboTextKeys(fileText);
+  const want = new Set((Array.isArray(keys) ? keys : []).filter((k): k is string => typeof k === 'string' && inFile.has(k)));
+  if (!want.size) return [];
+  const prev = readUntrusted(home);
+  const base = prev ?? inFile;
+  const removed = [...want].filter((k) => base.has(k));
+  if (!removed.length) return [];
+  writeUntrusted(home, new Set([...base].filter((k) => !want.has(k))));
+  return removed;
+}
+
+/** 给人看的那份配置（确认之前要看清它会起什么 / 连哪）：本机套用 perMachine 之后的 command / args / env / url / headers。 */
+export type ConfirmConfig = Partial<Pick<McpComboServer, 'command' | 'args' | 'env' | 'url' | 'headers' | 'forwardFromLocal'>>;
+const CONFIRM_FIELDS = ['command', 'args', 'env', 'url', 'headers', 'forwardFromLocal'] as const;
+export function confirmConfigOf(s: McpComboServer): ConfirmConfig {
+  const out: Record<string, unknown> = {};
+  for (const k of CONFIRM_FIELDS) if (s?.[k] !== undefined) out[k] = s[k];
+  return out as ConfirmConfig;
+}
+
 /** 用户在设置里保存了这份组合文件 = 看过、确认过：里面的 MCP 配置都不再算没确认过。 */
 export function trustCombosText(home: string, text: string): void {
   const prev = readUntrusted(home);
@@ -146,28 +173,34 @@ export function withholdUntrusted<T extends Pick<McpCombo, 'mcpServers'>>(
  */
 export function withholdUntrustedLocal<T extends Pick<McpCombo, 'mcpServers'>>(
   combo: T, untrusted: Set<string> | null, m: MachineIdentity,
-): { combo: T; withheld: string[] } {
+): { combo: T; withheld: string[]; pending: Array<{ name: string; key: string; config: ConfirmConfig }> } {
   const held = new Set(withholdUntrusted(combo, untrusted).withheld);
   const localized = localizeCombo(combo, m);
-  if (!held.size) return { combo: localized, withheld: [] };
+  if (!held.size) return { combo: localized, withheld: [], pending: [] };
   const withheld: string[] = [];
+  /* 要提示的每一条：确认用的摘要（按文件里原样那条算）+ 本机那份配置（给人看） */
+  const pending: Array<{ name: string; key: string; config: ConfirmConfig }> = [];
   const kept: Record<string, McpComboServer> = {};
   for (const [name, s] of Object.entries(localized.mcpServers)) {
     if (!held.has(name)) kept[name] = s;
-    else if (!s?.disabled) withheld.push(name);
+    else if (!s?.disabled) {
+      withheld.push(name);
+      pending.push({ name, key: serverTrustKey(combo.mcpServers[name]), config: confirmConfigOf(s) });
+    }
   }
-  return { combo: { ...localized, mcpServers: kept }, withheld };
+  return { combo: { ...localized, mcpServers: kept }, withheld, pending };
 }
 
-/** 文本里哪些 MCP 还没确认过（给设置面板看）：`[{ comboId, server }]`。 */
-export function untrustedInText(home: string, text: string): Array<{ comboId: string; server: string }> {
+/** 文本里哪些 MCP 还没确认过（给设置面板看）：`[{ comboId, server, key }]`（`key` 给就地「确认」用）。 */
+export function untrustedInText(home: string, text: string): Array<{ comboId: string; server: string; key: string }> {
   const r = parseMcpCombos(text);
   if (!r.ok) return [];
   const untrusted = readUntrusted(home);
-  const out: Array<{ comboId: string; server: string }> = [];
+  const out: Array<{ comboId: string; server: string; key: string }> = [];
   for (const c of r.combos) {
     for (const [server, s] of Object.entries(c.mcpServers)) {
-      if (!untrusted || untrusted.has(serverTrustKey(s))) out.push({ comboId: c.id, server });
+      const key = serverTrustKey(s);
+      if (!untrusted || untrusted.has(key)) out.push({ comboId: c.id, server, key });
     }
   }
   return out;

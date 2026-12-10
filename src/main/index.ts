@@ -215,7 +215,7 @@ import { zoomKeyAction } from './zoomKeys.ts';
 import { primeVerdict, primeGiveUpNote } from './primeRetry.ts';
 import { setUiLang, uiLang, tr, trConcat, trList, bothLangs, textVariants, asVariants, type TextVariants } from './uiText.ts';
 import { defaultComboForNewSession, normalizeComboId, readGlobalDefaultCombo, writeGlobalDefaultCombo, resolveDefaultCombo } from './defaultCombo.ts';
-import { carryUntrusted, trustCombosText, readUntrusted, withholdUntrusted, withholdUntrustedLocal, untrustedInText } from './mcpComboTrust.ts';
+import { carryUntrusted, trustCombosText, trustServerKeys, serverTrustKey, untrustedPath, readUntrusted, withholdUntrusted, withholdUntrustedLocal, untrustedInText } from './mcpComboTrust.ts';
 import { readMcpCombos, saveMcpCombos, pickCombo, findCombo, comboDisplayName, buildAcpMcpServers, maskAcpServers, mcpCombosPath, MCP_COMBOS_TEMPLATE, BUILTIN_COMBO_ID, localizeCombo, type McpCombo, type MachineIdentity } from './mcpCombos.ts';
 import { resolveCommand, commandMissingReason } from './commandResolve.ts';
 import { comboLocalAvailability, comboForwardStdio, setMachineOverride } from './comboAvailability.ts';
@@ -550,7 +550,7 @@ const permissionWaitStartedAt = new Map<string, number>();
  * 每条会话最近一次准备时没带上的 MCP（`announceMcpUnavailable`）：输入框上方那个「⚠ N 个 MCP 不可用」徽标的数据。
  * `noted` = 这条会话的对话记录里已经说过（说过的就不再挂徽标 —— 同一件事只说一处）。
  */
-type McpUnavailableView = { items: Array<{ name: string; label: string; detail: string }>; text: string; noted: boolean; group: string };
+type McpUnavailableView = { items: Array<{ name: string; label: string; detail: string; confirm?: { key: string; config: Record<string, unknown> } }>; text: string; noted: boolean; group: string };
 const mcpUnavailableBySession = new Map<string, McpUnavailableView>();
 /** `permissionWaitStartedAt` 的键：会话 + 请求 id。 */
 const permissionWaitKey = (sessionId: string, requestId: string): string => `${sessionId}:${requestId}`;
@@ -3143,7 +3143,7 @@ function announceMcpUnavailable(sessionId: string, scopeId: string, items: McpUn
   if ((!plan.say || noted) && JSON.stringify(plan.next) !== JSON.stringify(seen)) writeMcpNoticeSeen(home, plan.next);
   const prev = mcpUnavailableBySession.get(sessionId);
   const view: McpUnavailableView = {
-    items: items.map((i) => ({ name: i.name, label: mcpUnavailableLabel(i.kind), detail: i.detail })),
+    items: items.map((i) => ({ name: i.name, label: mcpUnavailableLabel(i.kind), detail: i.detail, ...(i.confirm ? { confirm: i.confirm } : {}) })),
     text,
     group,
     /* 同一条会话重连又准备一遍：前面已经在这条会话里说过同样的，照旧算说过；有只进徽标的就一直挂着 */
@@ -3619,7 +3619,7 @@ function sessionCombo(sessionId: string, profile: AgentProfile): McpCombo {
   */
   const trusted = withholdUntrustedLocal(combo, readUntrusted(os.homedir()), thisMachine());
   if (trusted.withheld.length) {
-    withheldBySession.set(sessionId, { combo: comboDisplayName(combo), names: trusted.withheld });
+    withheldBySession.set(sessionId, { combo: comboDisplayName(combo), names: trusted.withheld, pending: trusted.pending });
     logger.warn('mcp-combo', `组合「${combo.name}」里来自别的电脑、这台电脑上还没确认的 MCP 不挂：${trusted.withheld.join(', ')} sessionId=${sessionId}`);
   } else withheldBySession.delete(sessionId);
   const localized = trusted.combo;
@@ -3631,10 +3631,14 @@ function sessionCombo(sessionId: string, profile: AgentProfile): McpCombo {
 }
 
 /** 上一次 `sessionCombo` 因为没确认过（以前从 S3 同步来的）而去掉的 MCP：哪个组合、哪几个名字 —— 准备 MCP 时并进「没带上的 MCP」一起说。 */
-const withheldBySession = new Map<string, { combo: string; names: string[] }>();
+const withheldBySession = new Map<string, { combo: string; names: string[]; pending: Array<{ name: string; key: string; config: Record<string, unknown> }> }>();
 const withheldItems = (sessionId: string): McpUnavailable[] => {
   const w = withheldBySession.get(sessionId);
-  return w ? w.names.map((name) => untrustedItem(name, w.combo)) : [];
+  /* 每条带上确认用的摘要和本机那份配置：提示卡 / 徽标里就地「确认并挂上」（`acp:mcp-confirm-untrusted`） */
+  return w ? w.names.map((name) => {
+    const p = w.pending.find((x) => x.name === name);
+    return untrustedItem(name, w.combo, p ? { key: p.key, config: p.config } : undefined);
+  }) : [];
 };
 
 /** 每条会话的执行器挂上时那份组合的指纹（`comboFingerprint`）—— 只在内存里，`sessionCombo` 每次准备 MCP 时更新。 */
@@ -17776,6 +17780,37 @@ ${hint}` : ''}` };
   /** 输入框上方「⚠ N 个 MCP 不可用」徽标：这条会话最近一次准备时没带上的（`announceMcpUnavailable`；界面重载后来取）。 */
   ipcMain.handle('acp:mcp-unavailable', (_event, sessionId: string) => mcpUnavailableBySession.get(String(sessionId ?? '')) ?? null);
   /**
+   * **就地确认没确认过的 MCP**（会话里的提示卡 / 徽标：`via=notice`；设置里每条旁边：`via=settings`）——
+   * 只去掉点了的那几条的待确认记录（`trustServerKeys`），而且只认磁盘上组合文件里真有的摘要。
+   * 确认后：界面上的列表马上去掉它们；组合文件盯梢（`McpComboWatcher`，也看待确认记录）判断哪些开着的会话要重挂 ——
+   * 空闲的立刻重挂，忙的等这一轮结束。
+   */
+  ipcMain.handle('acp:mcp-confirm-untrusted', (_event, keys: unknown, via: unknown) => {
+    const how = via === 'settings' ? 'settings' : 'notice';
+    const file = readMcpCombos(os.homedir());
+    if (!file.exists || file.error) return { ok: false, error: file.error || 'mcp-combos.json not found' };
+    let removed: string[];
+    try { removed = trustServerKeys(os.homedir(), file.text, Array.isArray(keys) ? keys : []); } catch (err: any) {
+      logger.warn('mcp-combo', `记不下「已确认」：${err?.message || err}`);
+      return { ok: false, error: String(err?.code || err?.message || err) };
+    }
+    if (!removed.length) return { ok: false, error: 'not-pending', untrusted: untrustedInText(os.homedir(), file.text) };
+    const done = new Set(removed);
+    const names = [...new Set(file.combos.flatMap((c) => Object.entries(c.mcpServers).filter(([, sv]) => done.has(serverTrustKey(sv))).map(([n]) => n)))];
+    logger.info('mcp-combo', `confirmed ${names.join(', ')} via=${how}`);
+    /* 界面马上去掉确认了的那几条（重挂之后 sessionCombo / announceMcpUnavailable 会按新状态再报一遍） */
+    for (const [sid, v] of mcpUnavailableBySession) {
+      const items = v.items.filter((i) => !(i.confirm && done.has(i.confirm.key)));
+      if (items.length === v.items.length) continue;
+      const next = { ...v, items };
+      if (items.length) mcpUnavailableBySession.set(sid, next); else mcpUnavailableBySession.delete(sid);
+      mainWindow?.webContents.send('acp:mcp-unavailable', { sessionId: sid, ...next });
+    }
+    mainWindow?.webContents.send('acp:mcp-combos-changed');
+    mcpComboWatcher?.changed();
+    return { ok: true, confirmed: names, untrusted: untrustedInText(os.homedir(), file.text) };
+  });
+  /**
    * **新会话默认组合**（`defaultCombo.ts`）：全局一个（config.json），项目可覆盖（project.json）。
    * 只影响之后新建的 Claude Code / Codex 会话（`acp:new-session`），已有会话不动。
    * 返回本机的组合清单 + 两层各自设的值；设的那个本机没有时界面要说出来（`missing`）。
@@ -17992,6 +18027,8 @@ ${hint}` : ''}` };
   */
   mcpComboWatcher = new McpComboWatcher({
     read: () => readMcpCombos(os.homedir()),
+    /* 待确认记录变了（就地确认 / 设置里保存）也要判断：确认之后该挂的那份变了 */
+    readTrust: () => { try { return fs.readFileSync(untrustedPath(os.homedir()), 'utf-8'); } catch (err: any) { return err?.code === 'ENOENT' ? '' : '\u0000unreadable'; } },
     sessions: () => [...sessionClients.entries()]
       .filter(([sid, e]) => engineOf(e.profile) !== 'kiro' && !deletedSessionIds.has(sid))
       .map(([sid, e]) => ({ sessionId: sid, comboId: e.profile.mcpCombo, mountedFp: mountedComboFp.get(sid) })),
@@ -18004,6 +18041,7 @@ ${hint}` : ''}` };
     },
     remount: async (sid) => { await remountMcpForSession!(sid, 'mcp-combos-changed'); },
     noteReloaded: (sid, combo) => {
+      logger.info('mcp-combo', `按新配置重挂好了 sessionId=${sid} 组合=${combo.name}`);
       noteInSession(sid, tr('🔌 The MCP profile "{name}" changed; reconnected with the new configuration. The context goes along with your next message.', { name: comboDisplayName(combo) }), undefined, 'mcp-combo-reloaded');
     },
     noteReloadFailed: (sid, combo, error) => {
@@ -18029,10 +18067,11 @@ ${hint}` : ''}` };
   mcpComboWatcher.prime();
   try {
     const comboFile = path.basename(mcpCombosPath(os.homedir()));
+    const trustFile = path.basename(untrustedPath(os.homedir()));
     fs.mkdirSync(KIROLEX_HOME, { recursive: true });
     const w = fs.watch(KIROLEX_HOME, (_event, filename) => {
       /* 有的平台不给文件名：当作可能改了（读一遍很便宜，内容没变什么都不做） */
-      if (!filename || String(filename) === comboFile) mcpComboWatcher?.changed();
+      if (!filename || String(filename) === comboFile || String(filename) === trustFile) mcpComboWatcher?.changed();
     });
     w.on('error', (err) => logger.warn('mcp-combo', `盯不住 ${KIROLEX_HOME}（组合文件改了不会自动重挂）：${err?.message || err}`));
     w.unref();

@@ -398,6 +398,8 @@ export const ZH_SETTINGS_PANELS: Record<string, string> = {
     '已保存 —— 正在用这个 MCP 配置的会话要下次重连时才按新内容起；想马上生效，在左下角先切到别的 MCP 配置、再切回来。',
   'Not saved: {error}': '没有保存：{error}',
   'Not saved yet: the file does not exist, the text above is only a template. Click Save to create it.': '还没保存：文件还不存在，上面只是样板，点「保存」才会建出来。',
+  'Confirm {name}': '确认 {name}',
+  'You have unsaved edits: Confirm applies to the file on disk, so save (which confirms everything) or undo your edits first.': '编辑框里有没保存的改动：「确认」放行的是磁盘上那份，请先保存（保存即整份确认）或撤销改动。',
   'These MCP servers came from another computer via S3 sync and are not used on this computer until you review them and click Save: {names}': '这些 MCP 是从别的电脑经 S3 同步来的，这台电脑上看过、点「保存」之后才会用：{names}',
   'Validation failed': '校验没通过',
   'Shared by all sessions; stored only on this computer (not synced)': '所有会话共用；只存本机，不跟着 S3 同步',

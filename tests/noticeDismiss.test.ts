@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
+import { mcpBadgeVisible } from '../src/renderer/mcpBadge.ts';
 import {
   muteKeyOf, muteScope, isNoticeHidden, dismissNotice, muteNotice, noticeHideStore,
 } from '../src/renderer/noticeDismiss.ts';
@@ -150,15 +151,23 @@ describe('渲染源码：KiroLex 提示卡片有关闭按钮，关掉只改显�
     const badge = chat.slice(chat.indexOf('function McpUnavailableBadge'), chat.indexOf('定时到点发进会话的那条'));
     assert.match(badge, /className="kirolex-message-mute mcp-unavailable-mute"\s*onClick=\{\(\) => \{ muteNotice\(view\.group\); setOpen\(false\); \}\}/);
     assert.match(badge, /t\("Don't remind me \(this computer, this MCP profile\)"\)/);
-    assert.match(badge, /if \(k && hide\.muted\.has\(k\)\) return null/, '静音后徽标不再挂');
+    /* 静音后徽标不再挂 —— 除非还有等你确认的 MCP（2026-12-10「徽标不能哑」：不然被拦的永远没处点） */
+    assert.match(badge, /const muted = !!k && hide\.muted\.has\(k\);/);
+    assert.match(badge, /if \(!mcpBadgeVisible\(\{ noted: view\.noted, muted, toConfirm, cardShown \}\)\) return null;/, '静音后徽标不再挂（没有待确认的时候，见 mcpBadge.ts）');
+    assert.equal(mcpBadgeVisible({ noted: false, muted: true, toConfirm: 0, cardShown: false }), false);
   });
 
   test('输入框上方挂「⚠ N 个 MCP 不可用」徽标：对话记录里说过的不挂，点开看详情，× 只关显示', () => {
     const badge = chat.slice(chat.indexOf('function McpUnavailableBadge'), chat.indexOf('定时到点发进会话的那条'));
-    assert.match(badge, /view\.noted\) return null/);
+    assert.match(badge, /mcpBadgeVisible\(\{ noted: view\.noted,/);
+    assert.equal(mcpBadgeVisible({ noted: true, muted: false, toConfirm: 0, cardShown: true }), false, '对话记录里说过的不挂');
+    assert.equal(mcpBadgeVisible({ noted: false, muted: false, toConfirm: 0, cardShown: false }), true);
     assert.match(badge, /t\('⚠ \{n\} MCP\(s\) unavailable', \{ n: view\.items\.length \}\)/);
     assert.match(badge, /mcp-unavailable-pop/);
-    assert.match(badge, /window\.kiroApi\.onMcpUnavailable/);
+    /* 订阅挪进了徽标和提示卡共用的 useMcpUnavailableView（2026-12-10 就地确认） */
+    assert.match(badge, /const view = useMcpUnavailableView\(sessionId\);/);
+    const hook = chat.slice(chat.indexOf('function useMcpUnavailableView('), chat.indexOf('function McpConfirmList('));
+    assert.match(hook, /window\.kiroApi\.onMcpUnavailable/);
     assert.ok(chat.indexOf('<McpUnavailableBadge') >= 0 && chat.indexOf('<McpUnavailableBadge') < chat.indexOf('<ChatInputBox'), '在输入框上方');
   });
 });

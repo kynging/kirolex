@@ -51,6 +51,7 @@ import { parseBgWake, type BgWakeCard as BgWakeView } from '../../main/bgWakeVie
 import { livePendingNoteId, pendingTargetText, waitedSeconds, type PendingKind } from '../../main/pendingSwitch.ts';
 import { splitTextToolCall, foldTextToolCall } from '../../main/textToolCall.ts';
 import { bannerText, collapseAdjacent, noticeKey, repeatBadge } from '../noticeMerge.ts';
+import { mcpBadgeVisible } from '../mcpBadge.ts';
 import { dismissNotice, isMuted, isNoticeHidden, muteKeyOf, muteNotice, muteScope, noticeHideStore, CONNECT_FAILURE_GROUP, SESSION_ERROR_GROUP, STARTUP_FAILED_GROUP } from '../noticeDismiss.ts';
 import { usageChip, type UsageView } from '../usageChip.ts';
 import { combineTurnUsage, sessionTurnStats, sessionTurnTotals, turnUsageLabel } from '../turnUsageView.ts';
@@ -1015,6 +1016,74 @@ function AdapterInstallAction({ sessionId, message, remote }: { sessionId?: stri
   );
 }
 
+/** 这条会话最近一次准备时没带上的 MCP（主进程 `announceMcpUnavailable`），随主进程推送更新。徽标和提示卡共用。 */
+function useMcpUnavailableView(sessionId: string | null): McpUnavailableView | null {
+  const [view, setView] = useState<McpUnavailableView | null>(null);
+  useEffect(() => {
+    setView(null);
+    if (!sessionId) return;
+    let alive = true;
+    void window.kiroApi.mcpUnavailable?.(sessionId).then((v) => { if (alive) setView(v ?? null); }).catch(() => {});
+    const off = window.kiroApi.onMcpUnavailable?.((d) => { if (alive && d.sessionId === sessionId) setView(d.items.length ? d : null); });
+    return () => { alive = false; off?.(); };
+  }, [sessionId]);
+  return view;
+}
+
+/**
+ * **就地确认没确认过的 MCP** ——「context7 在 Claude Code 会话里一直被拦，提示第二次以后只剩徽标，看不出去哪里点」（2026-12-10）。
+ * 每条列出**完整配置**（本机套用 perMachine 之后的 command / args / env / url / headers），一个「确认并挂上」；
+ * 不止一条时另有「全部确认」。点了只确认那几条（主进程 `acp:mcp-confirm-untrusted` → `trustServerKeys`），
+ * 用到这个 MCP 配置的开着的会话随后按新配置重挂（空闲的立刻，忙的这一轮结束后）。
+ */
+function McpConfirmList({ items, via }: { items: McpUnavailableView['items']; via: 'notice' | 'settings' }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const pending = items.filter((i) => i.confirm);
+  if (!pending.length) return null;
+  const confirm = async (keys: string[]) => {
+    setBusy(true); setError('');
+    try {
+      const r = await window.kiroApi.confirmUntrustedMcp?.(keys, via);
+      if (!r?.ok) setError(r?.error === 'not-pending' ? t('Already confirmed, or no longer in the MCP profile file.') : t('Could not confirm: {err}', { err: r?.error || '?' }));
+    } catch (err: any) {
+      setError(t('Could not confirm: {err}', { err: String(err?.message || err) }));
+    } finally { setBusy(false); }
+  };
+  return (
+    <div className="mcp-confirm" role="group" aria-label={t('MCP servers waiting for your confirmation')}>
+      <div className="mcp-confirm-hint">{t('Check what each one runs or connects to before confirming. Confirming attaches it to sessions using this MCP profile on this computer.')}</div>
+      <ul className="mcp-confirm-list">
+        {pending.map((i) => (
+          <li key={i.confirm!.key} className="mcp-confirm-item">
+            <div className="mcp-confirm-head">
+              <strong>{i.name}</strong>
+              <button type="button" className="mcp-confirm-btn" disabled={busy} onClick={() => { void confirm([i.confirm!.key]); }}>
+                {t('Confirm and attach')}
+              </button>
+            </div>
+            <pre className="mcp-confirm-config">{JSON.stringify(i.confirm!.config, null, 2)}</pre>
+          </li>
+        ))}
+      </ul>
+      {pending.length > 1 && (
+        <button type="button" className="mcp-confirm-btn mcp-confirm-all" disabled={busy} onClick={() => { void confirm(pending.map((i) => i.confirm!.key)); }}>
+          {t('Confirm all ({n})', { n: pending.length })}
+        </button>
+      )}
+      {error && <div className="error mcp-confirm-error">{error}</div>}
+    </div>
+  );
+}
+
+/** 「没带上的 MCP」提示卡下面：这条会话现在还有待确认的，就地列出来确认（`McpConfirmList`）。 */
+function McpNoticeConfirm({ sessionId }: { sessionId: string | null }) {
+  const view = useMcpUnavailableView(sessionId);
+  if (!view) return null;
+  return <McpConfirmList items={view.items} via="notice" />;
+}
+
 /**
  * 右上角 ×：关掉这条（`dismissNotice`）；有类型的再给「不再提醒」（`muteNotice`，这台电脑 / 这个 MCP 配置）。
  * **只改显示状态** —— 不删对话记录、不改发给模型的内容（KiroLex 提示本来就不发给模型）。规则见 `noticeDismiss.ts`。
@@ -1081,26 +1150,26 @@ const KirolexMessageItem = memo<{ message: Message; count?: number; after?: Reac
  * **输入框上方的「⚠ N 个 MCP 不可用」徽标** —— 同一台电脑 + 同一个 MCP 配置 + 同一原因，对话记录里只在第一次说
  * （主进程 `announceMcpUnavailable`）；之后的会话只挂这个小徽标，点开看同一份详情（每个的原因和怎么改）。
  * 这条会话的对话记录里已经说过的（`noted`）不挂 —— 同一件事只说一处。× 只关掉这条会话的徽标（只改显示）；
- * 这个 MCP 配置点过「不再提醒」的也不挂。
+ * 这个 MCP 配置点过「不再提醒」的也不挂 —— 还有等你确认的（`McpConfirmList`）除外：那时徽标带待确认数量，点开就地确认。
  */
-function McpUnavailableBadge({ sessionId }: { sessionId: string | null }) {
+function McpUnavailableBadge({ sessionId, notes }: { sessionId: string | null; notes: Array<{ id: string; noteGroup?: string }> }) {
   const t = useT();
-  const [view, setView] = useState<McpUnavailableView | null>(null);
+  const view = useMcpUnavailableView(sessionId);
   const [open, setOpen] = useState(false);
   const [closedFor, setClosedFor] = useState<string | null>(null);
   const hide = useSyncExternalStore(noticeHideStore.subscribe, noticeHideStore.get);
-  useEffect(() => {
-    setView(null); setOpen(false);
-    if (!sessionId) return;
-    let alive = true;
-    void window.kiroApi.mcpUnavailable?.(sessionId).then((v) => { if (alive) setView(v ?? null); }).catch(() => {});
-    const off = window.kiroApi.onMcpUnavailable?.((d) => { if (alive && d.sessionId === sessionId) setView(d.items.length ? d : null); });
-    return () => { alive = false; off?.(); };
-  }, [sessionId]);
-  if (!sessionId || !view || !view.items.length || view.noted) return null;
+  useEffect(() => { setOpen(false); }, [sessionId]);
+  if (!sessionId || !view || !view.items.length) return null;
   if (closedFor === `${sessionId}\u0000${view.text}`) return null;
   const k = muteKeyOf(view.group);
-  if (k && hide.muted.has(k)) return null;
+  const muted = !!k && hide.muted.has(k);
+  /*
+    有等你确认的：只要这条会话里没有一张看得见的「没带上的 MCP」提示卡（确认按钮在卡下面）就挂 ——
+    卡被 × 关掉 / 被「不再提醒」藏了 / 没进对话记录时，徽标是唯一的入口（徽标不能哑，见 mcpBadge.ts）。
+  */
+  const toConfirm = view.items.filter((i) => i.confirm).length;
+  const cardShown = notes.some((n) => n.noteGroup === view.group && !isNoticeHidden(n, hide));
+  if (!mcpBadgeVisible({ noted: view.noted, muted, toConfirm, cardShown })) return null;
   return (
     <div className="mcp-unavailable-badge-wrap">
       <button
@@ -1108,9 +1177,13 @@ function McpUnavailableBadge({ sessionId }: { sessionId: string | null }) {
         className="mcp-unavailable-badge"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        title={view.items.map((i) => `${i.name}（${i.label}）`).join('\n')}
+        title={toConfirm
+          ? t('{n} MCP(s) waiting for your confirmation; click to review', { n: toConfirm })
+          : view.items.map((i) => `${i.name}（${i.label}）`).join('\n')}
       >
-        {t('⚠ {n} MCP(s) unavailable', { n: view.items.length })}
+        {toConfirm
+          ? t('⚠ {n} MCP(s) unavailable · {m} waiting for your confirmation', { n: view.items.length, m: toConfirm })
+          : t('⚠ {n} MCP(s) unavailable', { n: view.items.length })}
       </button>
       <button
         type="button"
@@ -1126,6 +1199,7 @@ function McpUnavailableBadge({ sessionId }: { sessionId: string | null }) {
               <li key={i.name}><strong>{i.name}</strong> <span className="mcp-unavailable-label">{i.label}</span><div>{i.detail}</div></li>
             ))}
           </ul>
+          <McpConfirmList items={view.items} via="notice" />
           {k && (
             <button
               type="button"
@@ -5787,6 +5861,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
     return out;
   }, [messages, findLang]);
+  /* 这条会话里「没带上的 MCP」提示卡（id + noteGroup）：徽标据此判断确认入口是不是已经在卡片下面看得见（mcpBadge.ts） */
+  const mcpNotes = useMemo(() => orderedMessages
+    .filter((m) => m.noteGroup?.startsWith('mcp-unavailable:'))
+    .map((m) => ({ id: m.id, noteGroup: m.noteGroup })), [orderedMessages]);
 
   /**
    * 定时唤醒（消息 id → 卡片）和定时结束 / 暂停那句 KiroLex 提示（消息 id → 收尾卡片 + 定时的名字）。
@@ -6604,7 +6682,10 @@ ${t('Click to see what it is doing')}`}
                 : parseMemoryCompactGroup(group.message.noteGroup)
                   /* 「已整理 <层> 记忆」：查看差异 / 撤销（MemoryCompactActions） */
                   ? <MemoryCompactActions backupPath={parseMemoryCompactGroup(group.message.noteGroup)!} />
-                  : undefined}
+                  /* 「没带上的 MCP」：还有等你确认的就地确认（McpNoticeConfirm） */
+                  : group.message.noteGroup?.startsWith('mcp-unavailable:')
+                    ? <McpNoticeConfirm sessionId={currentSessionId || null} />
+                    : undefined}
             />
           ) : group.kind === 'user' ? (
             <UserGroupItem
@@ -6972,7 +7053,7 @@ ${t('Click to see what it is doing')}`}
                   onNewBackend={onNewBackendContext}
                 />
               )}
-              <McpUnavailableBadge sessionId={currentSessionId || null} />
+              <McpUnavailableBadge sessionId={currentSessionId || null} notes={mcpNotes} />
               <ChatInputBox
                 choiceChips={choiceChips}
                 onSlashPicker={handleSlashPicker}

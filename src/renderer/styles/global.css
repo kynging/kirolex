@@ -2098,6 +2098,8 @@ button, input, select, textarea {
 .kirolex-message-time { flex: 0 0 auto; color: var(--text-tertiary); font-size: 10px; }
 /* 连接失败那张卡片下面挂着「安装」：卡片和按钮上下排 */
 .kirolex-message:has(> .adapter-install) { flex-direction: column; align-items: center; gap: 8px; }
+/* 「没带上的 MCP」提示卡下面挂着就地确认（McpConfirmList）：卡片和确认列表上下排 */
+.kirolex-message:has(> .mcp-confirm) { flex-direction: column; align-items: stretch; gap: 6px; }
 /* KiroLex 提示右上角的 × / 「不再提醒」（只改显示，见 noticeDismiss.ts） */
 /* 有 × / 不再提醒的卡片：窄格里正文优先占宽度，按钮放不下就折到下一行（不能把正文挤成一列一个字） */
 .kirolex-message-card:has(.kirolex-message-close) { flex-wrap: wrap; }
@@ -2148,6 +2150,21 @@ button, input, select, textarea {
 .mcp-unavailable-label { color: var(--text-tertiary); margin-left: 4px; }
 .mcp-unavailable-list div { white-space: pre-wrap; overflow-wrap: anywhere; }
 .mcp-unavailable-mute { display: block; margin-top: 8px; }
+/* 就地确认没确认过的 MCP（ChatArea McpConfirmList）：每条一段配置 + 「确认并挂上」 */
+.mcp-confirm { margin-top: 8px; text-align: left; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.mcp-confirm-hint { color: var(--text-tertiary); }
+.mcp-confirm-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.mcp-confirm-item { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; }
+.mcp-confirm-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mcp-confirm-head strong { color: var(--text-primary); }
+.mcp-confirm-config { margin: 4px 0 0; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono, monospace); font-size: 11px; color: var(--text-secondary); }
+.mcp-confirm-btn { flex: none; cursor: pointer; border: 1px solid var(--accent); background: transparent; color: var(--accent); border-radius: 5px; padding: 2px 8px; font-size: 12px; }
+.mcp-confirm-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+.mcp-confirm-btn:disabled { opacity: .5; cursor: default; }
+.mcp-confirm-all { align-self: flex-start; }
+.mcp-untrusted-confirm { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; padding: 6px 16px 0; }
+.mcp-untrusted-confirm-btn { padding: 3px 10px; font-size: 12px; }
+.mcp-untrusted-confirm-hint { color: var(--text-tertiary); font-size: 12px; margin-right: auto; }
 /* 「🧩 MCP 配置」面板：这台电脑不可用的 MCP（McpCombosPane） */
 .mcp-combos-unavailable { margin: 6px 0; padding: 6px 10px; border: 1px solid rgba(220,120,60,0.45); border-radius: 6px; background: rgba(220,120,60,0.10); font-size: 11.5px; }
 .mcp-combos-unavailable-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 0; }
