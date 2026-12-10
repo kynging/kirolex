@@ -4,6 +4,7 @@
   "author": "KiroLex contributors",
   "description": "KiroLex - Desktop chat client powered by kiro-cli ACP",
   "main": "dist/main/index.js",
+  "agentBoard": { "controlFile": "~/.kirolex/control.json" },
   "scripts": {
     "dev": "concurrently -k \"npm run dev:renderer\" \"npm run dev:main\"",
     "dev:renderer": "vite",
