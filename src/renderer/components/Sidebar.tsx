@@ -336,6 +336,7 @@ const SessionItem: React.FC<{
       style={style}
       className={`session-item ${isActive ? 'active' : ''}${splitOrder > 0 ? ' in-split' : ''}${off ? ' offloaded' : ''}`}
       title={off ? offTitle : undefined}
+      data-session-id={session.id}
       data-accent-engine={accentEngine(session.engine)}
       // One gesture only: clicking a chat opens it (and, in split view, puts it in
       // the next free slot). "Add without switching focus" was a made-up gesture
@@ -1293,6 +1294,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {`🔗 ${ctxSession.crossDevice ? t('Stop syncing to other computers') : t('Sync to other computers')}`}
             </div>
           )}
+          {/* 还没建后端的分叉会话（`pending_*`）：主进程那边还没有记录，同步开关无处可记 —— 置灰并说明，不静默不给 */}
+          {ctxSession.id.startsWith('pending_') && onToggleCrossDevice && (
+            <div className="context-menu-item disabled" aria-disabled="true" title={t('Available once this chat is created (send a message first)')} onClick={(e) => e.stopPropagation()}>
+              {`🔗 ${t('Sync to other computers')}`}
+            </div>
+          )}
           {/* 会话信息（里面能查看/复制 id）。还没落盘的 `pending_` 没有真 id，不给。 */}
           {!ctxSession.id.startsWith('pending_') && (
             <div
@@ -1337,38 +1344,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {splitOrder(ctxSession.id) > 0 ? `⇆ ${t('Remove from split')}` : `⇆ ${t('Add to split')}`}
             </div>
           )}
+          {/* 移动项目：还没建后端的分叉会话（`pending_*`）也给 —— 记在渲染层，首条消息建后端时按它建（见 useAcp moveSession） */}
+          <div className="context-menu-divider" />
+          {/* 项目一多，平铺的话菜单在屏幕里放不下 —— 收进一个右侧展开的子菜单（面板自己限高、滚动）。
+              入口名字固定，不带当前项目名：带上的话它看起来就像左边一个能点的项目，其实只是入口。
+              顶部是「📥 未分组」（会话在某个项目里时才有）：和拖到 Unassigned 同一条路径 moveInto(id, null)，
+              下面再列其他项目。 */}
+          <Submenu label={t('🏷️ Move to project')}>
+            {ctxSession.projectId && (
+              <>
+                <div
+                  className="context-menu-item"
+                  onClick={() => { moveInto(ctxSession.id, null); setContextMenu(null); }}
+                >
+                  📥 {t('Unassigned')}
+                </div>
+                {projects.some((p) => p !== ctxSession.projectId) && <div className="context-menu-divider" />}
+              </>
+            )}
+            {projects.filter((p) => p !== ctxSession.projectId).map((p) => (
+              <div
+                key={p}
+                className="context-menu-item"
+                onClick={() => { moveInto(ctxSession.id, p); setContextMenu(null); }}
+              >
+                🏷️ {p}
+              </div>
+            ))}
+            {!ctxSession.projectId && !projects.some((p) => p !== ctxSession.projectId) && (
+              <div className="context-menu-item disabled" onClick={(e) => e.stopPropagation()}>{t('No other projects')}</div>
+            )}
+          </Submenu>
           {!ctxSession.id.startsWith('pending_') && (
             <>
-              <div className="context-menu-divider" />
-              {/* 项目一多，平铺的话菜单在屏幕里放不下 —— 收进一个右侧展开的子菜单（面板自己限高、滚动）。
-                  入口名字固定，不带当前项目名：带上的话它看起来就像左边一个能点的项目，其实只是入口。
-                  顶部是「📥 未分组」（会话在某个项目里时才有）：和拖到 Unassigned 同一条路径 moveInto(id, null)，
-                  下面再列其他项目。 */}
-              <Submenu label={t('🏷️ Move to project')}>
-                {ctxSession.projectId && (
-                  <>
-                    <div
-                      className="context-menu-item"
-                      onClick={() => { moveInto(ctxSession.id, null); setContextMenu(null); }}
-                    >
-                      📥 {t('Unassigned')}
-                    </div>
-                    {projects.some((p) => p !== ctxSession.projectId) && <div className="context-menu-divider" />}
-                  </>
-                )}
-                {projects.filter((p) => p !== ctxSession.projectId).map((p) => (
-                  <div
-                    key={p}
-                    className="context-menu-item"
-                    onClick={() => { moveInto(ctxSession.id, p); setContextMenu(null); }}
-                  >
-                    🏷️ {p}
-                  </div>
-                ))}
-                {!ctxSession.projectId && !projects.some((p) => p !== ctxSession.projectId) && (
-                  <div className="context-menu-item disabled" onClick={(e) => e.stopPropagation()}>{t('No other projects')}</div>
-                )}
-              </Submenu>
               {/*
                 **换引擎** ——「我还需要现有会话也能切换 agent 运行类型」。和「运行位置」一样：
                 连着就换执行器（对话不动，上下文随下一条消息带过去），没连着就只改记录。
@@ -1455,6 +1463,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
             所以归档时这一项整个不渲染，只在**没归档**时给 Archive。
           */}
+          {/* 还没建后端的分叉会话：没有记录可归档 —— 置灰并说明（发出第一条、建好之后再归档） */}
+          {ctxSession.id.startsWith('pending_') && (
+            <>
+              <div className="context-menu-divider" />
+              <div className="context-menu-item disabled" aria-disabled="true" title={t('Available once this chat is created (send a message first)')} onClick={(e) => e.stopPropagation()}>
+                {`🗄️ ${t('Archive')}`}
+              </div>
+            </>
+          )}
           {!ctxSession.id.startsWith('pending_') && !ctxSession.archived && (
             <>
               <div className="context-menu-divider" />

@@ -612,6 +612,18 @@ async function awaitReconfigureIdle(sessionId: string, timeoutMs = 30000): Promi
  * **新执行器按最新记录设权限** —— 重连 / 挂载是按开始时那份 profile 起的；期间记录里的权限被改过
  * （例如重连途中切了「自动」）的话，以记录为准设到客户端上（切到自动时已经挂着的批准请求当场放行，见 acp-client）。
  */
+/**
+ * **新建建成写盘：不整份写回新建开始时那份 profile** ——「新建期间移到别的项目，界面上移过去了，盘上还是旧项目，重启又回去」：
+ * 新建要几秒到几十秒（远程），这期间右键「移动项目」/「未分组」/ 改名 / 归档…已经写进了记录。
+ * 以写盘那一刻的记录为底，只写这次新建定下来 / 改了的字段（引擎、机器、实际模型、权限…，`profileAfterReconnect`）；
+ * 项目归属一律以盘上为准（`keepRecordPlacement`）。活着的执行器（`entry.profile`）跟着改：记忆按新项目注入、权限按记录设。
+ */
+function mergeCreatedProfile(sessionId: string, entry: SessionEntry, rec: { profile: AgentProfile }, createdFrom: AgentProfile | undefined): void {
+  rec.profile = keepRecordPlacement(profileAfterReconnect(rec.profile, createdFrom, entry.profile), rec.profile);
+  if (rec.profile.projectId) entry.profile.projectId = rec.profile.projectId; else delete entry.profile.projectId;
+  if (rec.profile.unassigned) entry.profile.unassigned = true; else delete entry.profile.unassigned;
+  adoptRecordPermission(sessionId, entry, rec.profile);
+}
 function adoptRecordPermission(sessionId: string, entry: SessionEntry, recProfile: AgentProfile | undefined): void {
   if (!recProfile) return;
   const want = recordPermission(recProfile);
@@ -12953,6 +12965,8 @@ ${hint}` : ''}` };
         store.writeRecord(early);
       }
     }
+    /* 新建开始时盘上那份：建成写盘时只覆盖这次新建自己定下来 / 改了的字段（`profileAfterReconnect`），期间别处写进记录的不盖掉 */
+    const createdFrom = store.readRecord(kiroLexId)?.profile;
     /* 远端那台的模型清单 —— 交给 `connectWithModelFallback`，候选只留它有的 */
     let remoteModels: string[] | undefined;
     if (profile.remote?.sshHost) {
@@ -13025,7 +13039,7 @@ ${hint}` : ''}` };
     // Durable record (design §4), keyed by the KiroLex id; store the cli mapping.
     /* 上面已经先写过一份（没有 cliSessionId 的）：在它上面补，期间到的标题 / 标记不丢 */
     const rec = store.readRecord(kiroLexId) || store.createSession(kiroLexId, profile);
-    rec.profile = profile;
+    mergeCreatedProfile(kiroLexId, entry, rec, createdFrom);   // 不整份写回新建开始时那份 profile（见那个函数）
     rec.cliSessionId = cliSessionId; stampCliSessionOwner(rec, rec.profile);
     rec.executorState = 'attached';
     /* **本地工作目录进记录** —— 渲染层 attach 时传的是 `'~'`（三处硬写），
@@ -13045,6 +13059,8 @@ ${hint}` : ''}` };
       /* 新建一结束就切（第一条消息发送前 pendingSwitchRunner.settle 也会等它） */
       void creations.settle(kiroLexId).then(() => pendingSwitchRunner.kick(kiroLexId));
     }
+    /* 新建期间被归档了：归档的意思是把执行器的位置让出来 —— 建成之后放掉（记录照旧是归档的） */
+    if (rec.archived) void creations.settle(kiroLexId).then(() => detachExecutor(kiroLexId));
     mainWindow?.webContents.send('session:ready-for-first-prompt', { sessionId: kiroLexId, projectId: profile.projectId });
     return { sessionId: kiroLexId };
   }));
@@ -21731,6 +21747,8 @@ ${hint}` : ''}` };
       pinned: !!rec.pinned,
       /* 「在其他电脑上同步」（s3Pull.ts）：侧栏标题旁的 🔗、右键菜单的开 / 关 */
       crossDevice: rec.crossDevice === true,
+      /* 手动改过名的时刻：渲染层据此不让自动起标题盖掉它（名字以 New Chat 开头也一样） */
+      ...(typeof (rec as any).titleChangedAt === 'number' ? { titleChangedAt: (rec as any).titleChangedAt } : {}),
       // 持久化的角色标记：删除保护和「别回收主会话」都要靠它，重启后必须还在
       ...(rec.purpose ? { purpose: rec.purpose } : null),
       ...(rec.flow ? { flow: rec.flow } : null),
@@ -21845,6 +21863,9 @@ ${hint}` : ''}` };
       try {
         store.writeRecordKeepUpdatedAt({ ...rec, id: sessionId });
       } catch { /* best-effort */ }
+    } else if (!rec && !String(sessionId || '').startsWith('pending_')) {
+      /* 记录还没建（分叉会话首条消息正在建它）：挂起，createSession 时合并 —— 原来这里静默丢掉 */
+      store.patchRecord(sessionId, { pinned: !!pinned });
     }
     return { sessionId, pinned: !!pinned };
   });

@@ -273,7 +273,8 @@ describe('record.profile.engine 写明，记录在起执行器之前落盘', () 
     assert.ok(early < h.indexOf('await remotePreflight(profile.remote)'), '在远端预检之前');
     assert.ok(early < h.indexOf('connectWithModelFallback('), '在起执行器之前');
     assert.ok(early > h.indexOf("throw new Error(tr('Remote target {id} not found"), '机器找不到的不写');
-    assert.match(h, /const rec = store\.readRecord\(kiroLexId\) \|\| store\.createSession\(kiroLexId, profile\);\n\s*rec\.profile = profile;\n\s*rec\.cliSessionId = cliSessionId;/);
+    /* 在盘上那份上补：不整份写回新建开始时那份 profile（新建期间移过项目 / 改过的字段不被盖掉，见 sessionOpsMatrixE2e.test.ts） */
+    assert.match(h, /const rec = store\.readRecord\(kiroLexId\) \|\| store\.createSession\(kiroLexId, profile\);\n\s*mergeCreatedProfile\(kiroLexId, entry, rec, createdFrom\);[^\n]*\n\s*rec\.cliSessionId = cliSessionId;/);
     /* 重试 / 改成本机：没建成过的记录按这一次的机器和引擎改 */
     assert.match(h, /else if \(!early\.cliSessionId\) \{[\s\S]{0,200}early\.profile = \{ \.\.\.profile \};/);
   });

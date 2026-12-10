@@ -68,6 +68,7 @@ import { applyCreateStage, clearCreateStage, retryCreateArgs, settleStageOnAttac
 import { withoutPermissionCard, enqueuePermission, currentPermissions, settlePermission, allowAllPermissions, permissionToolKey } from '../permissionCards';
 import { alignSessions, applyProfileEntry, profileSyncEntryFromDiskRow, type ProfileSyncEntry } from '../../main/profileSync.ts';
 import { onEngineSwitchResult } from '../engineSwitch';
+import { isPendingSessionId, pendingCarryOver } from '../pendingSession';
 
 export type { LoopSpec } from '../loopMachine';
 export type { ScheduleSpec } from '../../main/schedule';
@@ -901,6 +902,76 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
   sessionsRef.current = sessions;
   const projectForSession = (sid: string | null): string | undefined =>
     sid ? sessionsRef.current.find((s) => s.id === sid)?.projectId : undefined;
+  /**
+   * **还没建后端的会话（`pending_*`）上的改动记在它自己的状态里** —— 原来模型 / 权限 / agent / 移项目在这里直接 return，
+   * 界面不变也不说一声。首条消息建后端时按这份状态建（newSession 带上模型 / 权限 / agent / 项目，见 pendingSession.ts）。
+   * 不是 pending 返回 false（调用方照常走主进程）。
+   */
+  const patchPendingSession = (sid: string, patch: Partial<Session>, also?: () => void, forward?: (realId: string) => void): boolean => {
+    if (!isPendingSessionId(sid)) return false;
+    setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, ...patch } : s)));
+    also?.();
+    /* 首条消息已经发出、真 id 正在建：主进程那边转给真 id（见 pendingRealIdRef） */
+    const real = realIdForPending(sid);
+    if (real && forward) forward(real);
+    return true;
+  };
+  /**
+   * **分叉会话首条消息已经发出、真 id 正在建（newSession 在路上，远程几十秒）**：pending id → 真 id（`pendingAgentFor` 记下）。
+   * 侧栏那一行要等 newSession 回来才换成真 id —— 这段时间里的改名 / 置顶 / 权限 / 模型 / agent / 移项目 / 定时任务 / 删除
+   * 照旧改 pending 那一行，同时转给主进程那条正在建的真 id：它的记录在 acp:new-session 一开始就写了，
+   * 权限 / 模型 / agent 在主进程走 creationSwitches（建好时应用），项目在建成写盘时以盘上为准（mergeCreatedProfile）。
+   * 建失败的话那条真 id 只剩一份没建成的记录，转过去的改动无害；pending 那一行的状态照样留着，再发一次时按它建（映射被新的真 id 顶掉）。
+   */
+  const pendingRealIdRef = useRef<Map<string, string>>(new Map());
+  const realIdForPending = (sid: string | null | undefined): string | undefined => (sid ? pendingRealIdRef.current.get(sid) : undefined);
+  /** pending 会话改名：记下是手动改的；真 id 正在建的话也转过去 */
+  const notePendingRename = (sid: string, title: string): void => {
+    renamedPendingRef.current.add(sid);
+    const real = realIdForPending(sid);
+    if (real) {
+      void window.kiroApi.renameSessionOnDisk?.(real, title);
+      void window.kiroApi.markSessionTitleChanged?.(real);
+    }
+  };
+  /**
+   * **先改界面，再等主进程** —— 主进程卡住（同步调用 / mainlag）时 IPC 排着，界面原来要等它回来才变（移项目、归档、跨电脑同步、权限），
+   * 看着像点了没反应。返回撤回函数：主进程拒绝 / 只是登记成 pending 时把界面改回去。
+   */
+  const optimisticSessionPatch = (sid: string, patch: Partial<Session>): (() => void) => {
+    const before = sessionsRef.current.find((s) => s.id === sid) as any;
+    const prev: Record<string, unknown> = {};
+    for (const k of Object.keys(patch)) prev[k] = before?.[k];
+    setSessions((list) => list.map((s) => (s.id === sid ? { ...s, ...patch } : s)));
+    return () => setSessions((list) => list.map((s) => (s.id === sid ? { ...s, ...prev } : s)));
+  };
+  /**
+   * pending 会话首条消息建后端（newSession 的 agent 参数）：带上 pending 期间选的 agent（patchPendingSession 记在它自己的状态里），
+   * 并把 pending 期间改的标题 / 置顶**先登记到真 id 上**（`applyPendingCarry`）—— 主进程那边记录还没建，patchRecord 挂起，
+   * acp:new-session 一建记录就合并进去（不会被建成 New Chat、没置顶）。IPC 按发出的顺序处理：这几条排在 newSession 前面。
+   */
+  const pendingAgentFor = (sid: string | null, realId: string): string | undefined => {
+    if (!sid || !isPendingSessionId(sid)) return undefined;
+    pendingRealIdRef.current.set(sid, realId);   // 从这一刻起，这一行上的操作也转给真 id（见 pendingRealIdRef）
+    applyPendingCarry(sid, realId);
+    return sessionsRef.current.find((s) => s.id === sid)?.kiroAgent || undefined;
+  };
+  /** 手动改过名的 pending 会话：建出真 id 时那个标题按「手动改名」写（记改名时刻） */
+  const renamedPendingRef = useRef<Set<string>>(new Set());
+  /** pending 会话首条消息建真 id 时：newSession 建的记录叫 New Chat、没置顶 —— 把 pending 期间改的写到真 id 上 */
+  const applyPendingCarry = (pendingId: string, realId: string): void => {
+    /*
+      「手动改过名」按这条会话自己的状态（renameSession 记的 titleManual），不在这里消耗掉 ——
+      这一次建可能失败（之后重发再建一次），那时还得照样带上。pending 那一行换成真 id 后它跟着 Session 走。
+    */
+    const session = sessionsRef.current.find((s) => s.id === pendingId);
+    const carry = pendingCarryOver(session, !!session?.titleManual || renamedPendingRef.current.has(pendingId));
+    if (carry.title) {
+      void window.kiroApi.renameSessionOnDisk?.(realId, carry.title);
+      if (carry.manualTitle) void window.kiroApi.markSessionTitleChanged?.(realId);
+    }
+    if (carry.pinned) window.kiroApi.setSessionPinned?.(realId, true).catch(() => {});
+  };
   const permissionModeForSession = (sid: string | null): 'auto-approve' | 'ask' =>
     /* 只用于兜底新建：找不到会话 = 新会话，按默认「先问」（auto-approve 要用户自己点开） */
     sid ? (sessionsRef.current.find((s) => s.id === sid)?.permissionMode || 'ask') : 'ask';
@@ -1143,6 +1214,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
        几千字的生成提示词。 */
     if (record.purpose === 'skill' || record.purpose === 'flow-main' || record.purpose === 'flow-worker') return;
     if (!/^New Chat\b/.test((record.title || '').trim())) return;
+    /* 手动改过名（哪怕叫「New Chat for work」）：不自动起标题 */
+    if (record.titleManual) return;
     const cached = messagesCacheRef.current.get(sid) || [];
     // 材料用**第一条用户消息**:话题在那儿,不是这一轮说的什么。
     /* KiroLex 自己的提示（也是 role:user，例如新建时插进来的换模型那句）不算 —— 见 `titleSource` */
@@ -1155,7 +1228,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       .filter((m) => m.role === 'assistant' && !m.content.startsWith('💭 ') && !m.content.startsWith('🔧 '))
       .map((m) => m.content).pop();
     // 只在它仍然叫 New Chat 时写:这中间你可能已经自己改过名字。
-    const stillNew = () => /^New Chat\b/.test((sessionsRef.current.find((s) => s.id === sid)?.title || '').trim());
+    const stillNew = () => { const s = sessionsRef.current.find((x) => x.id === sid); return !s?.titleManual && /^New Chat\b/.test((s?.title || '').trim()); };
     /* 两条写入口(模型给的名字、截断兜底)都走这里,而它**落盘** —— 原来直接 setSessions,
        侧栏显示得好好的,磁盘记录里却还是 New Chat,重启后就认不出这条会话。 */
     const applyTitle = (title: string) => {
@@ -2638,6 +2711,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
                 archived: rec.archived ?? existing.archived,
                 pinned: existing.pinned ?? rec.pinned, // durable pin survives origin/localStorage change
                 crossDevice: rec.crossDevice === true,   // 「在其他电脑上同步」只认记录（主进程拥有）
+                titleManual: existing.titleManual || typeof rec.titleChangedAt === 'number',
                 /**
                  * 角色标记也归记录所有 —— 「重启之后 flow 注册的那个 tag 就没有了」。
                  *
@@ -2675,6 +2749,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
                 archived: rec.archived,
                 pinned: rec.pinned,
                 crossDevice: rec.crossDevice === true,
+                titleManual: typeof rec.titleChangedAt === 'number',
                 purpose: rec.purpose,
                 flow: rec.flow,
                 kiroAgent: rec.kiroAgent,
@@ -4634,7 +4709,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
             '~',
             activeModel,
             pendingProjectId,
-            undefined,
+            pendingAgentFor(pendingId, newId),
             permissionModeForSession(pendingId),
             /*
               **本来要跑在哪台机器上就还是那台** ——「这个新会话怎么还变成了本地的了，WTF」。
@@ -4676,7 +4751,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
             }
             moveLocalOnly(prevId, sid);
             setSessions((prev) => prev.map((s) => (
-              s.id === prevId ? { ...s, id: sid!, projectId: pendingProjectId } : s
+              s.id === prevId ? { ...s, id: sid! } : s
             )));
             duplicateProjectRef.current.delete(prevId);
           } else {
@@ -5012,7 +5087,11 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
    * which is the only test of whether something is a loop rather than a scheduled task.
    */
   const createSchedule = useCallback(async (sessionId: string, spec: ScheduleSpec) => {
-    if (!sessionId || sessionId.startsWith('pending_')) return;
+    if (!sessionId) return;
+    /* 还没建后端的分叉会话：定时任务要挂在真的会话上 —— 明说，不静默丢掉 */
+    /* 分叉会话首条消息已经发出、真 id 正在建：挂到真 id 上（它的记录已经在了）；还没发：明说，不静默丢掉 */
+    if (realIdForPending(sessionId)) sessionId = realIdForPending(sessionId)!;
+    if (isPendingSessionId(sessionId)) { noteError(sessionId, t('Scheduled task not created: {reason}', { reason: t('the chat has not been created yet (send a message first)') })); return; }
     const result = await window.kiroApi.scheduleCreate?.(sessionId, spec);
     if (!result?.ok) {
       // Surfaced rather than swallowed: a mis-set job used to look like a created one.
@@ -5565,6 +5644,8 @@ ${text}`,
   }, [currentSessionId, endLoop]);
 
   const deleteSession = useCallback(async (sessionId: string) => {
+    /* 分叉会话首条消息已经发出、真 id 正在建：那条也删 —— 不然它建成后成了侧栏里没有的孤儿（主进程在 session/new 回来时作废它） */
+    { const real = realIdForPending(sessionId); if (real) void window.kiroApi.deleteSession(real).catch(() => {}); }
     // Abort/clear this session's live state up front so a deleted chat never
     // looks like it is still running (main also disconnects its kiro-cli
     // process via detachExecutor on acp:delete-session).
@@ -5716,8 +5797,10 @@ ${text}`,
 
   const renameSession = useCallback((sessionId: string, title: string) => {
     setSessions((prev) =>
-      prev.map((s) => s.id === sessionId ? { ...s, title } : s)
+      prev.map((s) => s.id === sessionId ? { ...s, title, titleManual: true } : s)
     );
+    /* 还没建后端的分叉会话：主进程那边还没有它的记录 —— 记下来，首条消息建出真 id 时写过去（pendingCarryOver） */
+    if (isPendingSessionId(sessionId)) { notePendingRename(sessionId, title); return; }
     /**
      * **也落盘** —— 原来这里只改内存，于是标题一刷新就退回磁盘上的 `New Chat`。
      *
@@ -6008,7 +6091,8 @@ ${text}`,
   // replacement executor before retiring the old one, while the renderer shows
   // the normal connecting state and persists the selected agent per session.
   const changeSessionAgent = useCallback(async (sessionId: string, kiroAgent: string) => {
-    if (!sessionId || sessionId.startsWith('pending_')) return;
+    if (!sessionId) return;
+    if (patchPendingSession(sessionId, { kiroAgent: kiroAgent || undefined }, undefined, (real) => void window.kiroApi.switchKiroAgent(real, kiroAgent).catch(() => {}))) return;
     /* 这一轮还在跑：主进程只是记下来（pending），跑完再切 —— 别把界面标成"连接中"、也别清命令表 */
     if (streamingIdsRef.current.has(sessionId)) {
       try {
@@ -6062,7 +6146,8 @@ ${text}`,
   // same ACP session into the replacement, so context survives and the change
   // applies atomically to the next message.
   const changeSessionModel = useCallback(async (sessionId: string, model: string) => {
-    if (!sessionId || sessionId.startsWith('pending_')) return;
+    if (!sessionId) return undefined;
+    if (patchPendingSession(sessionId, { model }, () => sessionModelRef.current.set(sessionId, model), (real) => { sessionModelRef.current.set(real, model); void window.kiroApi.switchModel(real, model).catch(() => {}); })) return model;
     /* 这一轮还在跑：主进程只是记下来（pending），跑完再切；实际值等 acp:pending-switch-result 回填 */
     if (streamingIdsRef.current.has(sessionId)) {
       let r: Awaited<ReturnType<typeof window.kiroApi.switchModel>>;
@@ -6118,9 +6203,13 @@ ${text}`,
     sessionId: string,
     permissionMode: 'auto-approve' | 'ask',
   ) => {
-    if (!sessionId || sessionId.startsWith('pending_')) return;
+    if (!sessionId) return;
+    if (patchPendingSession(sessionId, { permissionMode }, undefined, (real) => void window.kiroApi.switchPermissionMode(real, permissionMode).catch(() => {}))) return;
+    /* 先改按钮（主进程卡住时也马上变）；失败 / 只是登记成 pending（实际值还没变）时改回去 */
+    const revert = optimisticSessionPatch(sessionId, { permissionMode });
     try {
       const result = await window.kiroApi.switchPermissionMode(sessionId, permissionMode);
+      if (!result?.ok || result.pending) revert();
       /* 切到「自动」：已经挂着的请求主进程不会回头去答 —— 这里按允许全部答掉（这一轮还在跑、切换登记成 pending 时也要答，
          不然这一轮就停在这些请求上、永远跑不完） */
       if (result?.ok && permissionMode === 'auto-approve') {
@@ -6141,6 +6230,7 @@ ${text}`,
         if (result.permissionMode === 'auto-approve') setPermissionRequests((current) => withoutPermissionCard(current, sessionId));
       }
     } catch (err: any) {
+      revert();
       noteError(sessionId, err?.message || t('Failed to change tool permission mode'));
       throw err;
     }
@@ -6151,7 +6241,8 @@ ${text}`,
   // record yet, so it is rejected until its real id exists.
   const assignProject = useCallback(async (sessionId: string, projectId: string) => {
     const pid = projectId.trim();
-    if (!pid || sessionId.startsWith('pending_')) return;
+    if (!pid) return;
+    if (patchPendingSession(sessionId, { projectId: pid }, () => duplicateProjectRef.current.delete(sessionId), (real) => void window.kiroApi.moveSession(real, pid).catch(() => {}))) { setProjects((prev) => (prev.includes(pid) ? prev : [...prev, pid])); return; }
     const target = sessions.find((s) => s.id === sessionId);
     if (target?.projectId) return; // already assigned — write-once
     try {
@@ -6170,17 +6261,20 @@ ${text}`,
   // memory scope is used (no stale mixing); here we just update the sidebar's
   // grouping. No-op when the target equals the current project.
   const moveSession = useCallback(async (sessionId: string, projectId: string | null) => {
-    if (sessionId.startsWith('pending_')) return;
     const pid = projectId && projectId.trim() ? projectId.trim() : null;
+    /* 还没建后端的分叉会话：记在它自己的状态里，首条消息按这个项目建（分叉时继承的项目一并作废） */
+    if (patchPendingSession(sessionId, { projectId: pid ?? undefined }, () => duplicateProjectRef.current.delete(sessionId), (real) => void window.kiroApi.moveSession(real, pid).catch(() => {}))) {
+      if (pid) setProjects((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
+      return;
+    }
     const target = sessions.find((s) => s.id === sessionId);
     const current = target?.projectId ?? null;
     if (current === pid) return; // no change -> no executor reset
+    /* 先改侧栏分组（主进程卡住时 IPC 排着，分组不能跟着等）；主进程拒绝就改回去 */
+    const revert = optimisticSessionPatch(sessionId, { projectId: pid ?? undefined, archived: false });
+    if (pid) setProjects((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
     try {
-      await window.kiroApi.moveSession(sessionId, pid);
-      setSessions((prev) =>
-        prev.map((s) => (s.id === sessionId ? { ...s, projectId: pid ?? undefined, archived: false } : s))
-      );
-      if (pid) setProjects((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
+      try { await window.kiroApi.moveSession(sessionId, pid); } catch (err) { revert(); throw err; }
       // UI polish: the backend reset (detached) this chat's executor. Reconnect
       // it now with a connecting flash so it comes back live under the NEW
       // project's memory scope, instead of silently going dormant until the next
@@ -6208,14 +6302,17 @@ ${text}`,
   // its executor slot (backend detaches), and switches away if it was current.
   // Unarchiving just restores it to the list (attaches lazily on next open).
   const archiveSession = useCallback(async (sessionId: string, archived: boolean) => {
-    if (sessionId.startsWith('pending_')) return;
+    if (isPendingSessionId(sessionId)) return void noteError(sessionId, t('Available once this chat is created (send a message first)'));
     try {
-      await window.kiroApi.archiveSession(sessionId, archived);
       setSessions((prev) =>
         prev.map((s) => (s.id === sessionId
           ? { ...s, archived, ...(archived ? { projectId: undefined } : {}) }
           : s))
       );
+      /* 先改界面再等主进程（卡住时 IPC 排着）；主进程拒绝就改回去。sessionsRef 还是改之前那份（要到下一次渲染才更新） */
+      const before = sessionsRef.current.find((s) => s.id === sessionId);
+      try { await window.kiroApi.archiveSession(sessionId, archived); }
+      catch (err) { setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, archived: before?.archived, projectId: before?.projectId } : s))); throw err; }
       if (archived) {
         removeAttached(sessionId);
         clearConnecting(sessionId);
@@ -6332,16 +6429,24 @@ ${text}`,
       const next = prev.map((s) => (s.id === sessionId ? { ...s, pinned: !s.pinned } : s));
       const nowPinned = !!next.find((s) => s.id === sessionId)?.pinned;
       // Persist to the durable record so the pin survives restart / origin change.
-      window.kiroApi.setSessionPinned?.(sessionId, nowPinned).catch(() => {});
+      /* 还没建后端的分叉会话没有记录：建出真 id 时写过去（pendingCarryOver） */
+      const pinTarget = isPendingSessionId(sessionId) ? realIdForPending(sessionId) : sessionId;
+      if (pinTarget) window.kiroApi.setSessionPinned?.(pinTarget, nowPinned).catch(() => {});
       return next;
     });
   }, []);
 
   /** 右键「在其他电脑上同步」：主进程写记录；侧栏的小标识按回来的 session:cross-device-changed 改 */
   const setCrossDevice = useCallback(async (sessionId: string, on: boolean) => {
-    if (sessionId.startsWith('pending_')) return { ok: false };
-    try { return await (window as any).kiroApi?.setCrossDevice?.(sessionId, on); }
-    catch (e: any) { return { ok: false, error: String(e?.message || e) }; }
+    if (isPendingSessionId(sessionId)) return { ok: false, error: t('Available once this chat is created (send a message first)') };
+    /* 先亮 / 灭那个 🔗（主进程卡住时也马上变）；没成就改回去 */
+    const revert = optimisticSessionPatch(sessionId, { crossDevice: on });
+    try {
+      const r = await (window as any).kiroApi?.setCrossDevice?.(sessionId, on);
+      if (!r?.ok) revert();
+      return r;
+    }
+    catch (e: any) { revert(); return { ok: false, error: String(e?.message || e) }; }
   }, []);
 
   // Clear a conversation's VISIBLE history (messages + local cache). Used by

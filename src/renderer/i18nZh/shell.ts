@@ -213,6 +213,8 @@ export const ZH_SHELL: Record<string, string> = {
   'this session': '这个会话',
   /* 会话信息 / 复制会话 id / 找会话（Sidebar.tsx、sessionInfo.ts） */
   'Session info…': '会话信息…',
+  /* 还没建后端的分叉会话（pending_*）右键里置灰的那几项（Sidebar.tsx / useAcp） */
+  'Available once this chat is created (send a message first)': '会话建好后才能用（先发一条消息）',
   'Session info': '会话信息',
   'Session id': '会话 id',
   'Backend session id': '后端会话 id',

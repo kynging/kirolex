@@ -692,6 +692,8 @@ export interface Session {
   migratedFrom?: string | string[];
   /** 「在其他电脑上同步」开着（主进程 s3Pull.ts）：自动合并其他电脑上同一条会话的新消息。缺省关 = 只备份 */
   crossDevice?: boolean;
+  /** 手动改过名（记录里有 titleChangedAt）：自动起标题不再动它，哪怕名字以 New Chat 开头 */
+  titleManual?: boolean;
   /**
    * WHAT THIS CHAT IS FOR, when it is not a conversation the user started.
    *
@@ -5257,6 +5259,7 @@ const App: React.FC = () => {
       <div
         key={sid || 'empty'}
         className={`chat-pane${focused ? ' focused' : ''}`}
+        data-session-id={sid || undefined}
         data-accent-engine={accentEngine(session?.engine)}
         style={paneStyle}
         // Clicking anywhere in a pane (including its composer) focuses that
