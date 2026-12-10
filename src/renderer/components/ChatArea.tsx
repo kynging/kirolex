@@ -13,7 +13,7 @@ import { mdText } from '../mdText';
 import { copyTable, installTableCopy } from '../tableCopyDom';
 import { remarkTableSource } from '../tableCopy';
 // 「这段文字是不是路径」的判据 —— 抽出来是为了能被 node:test 测到（.tsx 跑不了测试）
-import { FILE_TOKEN_RE, PATH_RE, hrefToLocalPath } from '../filePaths';
+import { FILE_TOKEN_RE, PATH_RE, hrefToLocalPath, remarkLinkifyPaths, pathRefMode, remoteFileOpensPreview, type PathInfo } from '../filePaths';
 // 清空上下文那条分界线：默认视图收到它之后，并在原位画出来（判据见那个模块）
 import { sinceLastClear, isClearCommand, clearNoteText } from '../clearBoundary';
 // 这一格自己的会话内搜索：命中算术（纯，可测）+ 高亮（Range/CSS.highlights，不动 DOM）
@@ -85,7 +85,7 @@ import { revealPendingAsk } from '../askReveal.ts';
 import { slashIntent, resolveChoice, type SlashIntent } from '../slashPicker.ts';
 import { browserActionsOf } from '../localBrowserView.ts';
 import { ScrollMemory, PaneScroll, snapshotPosition, planRestore, restoreGate, anchorScrollTop, type AnchorBox, type ScrollMemo } from '../scrollMemory.ts';
-import { visit } from 'unist-util-visit';
+import { showToast } from './Toasts';
 import { runSessionRequest, setErr, statusFor, dismissErr, clearErrOnReady, switchFailureNotice, cleanIpcError, type RequestStatusMap, type SwitchWhat } from '../sessionRequestStatus.ts';
 import { comboSelectView, type ComboListView } from '../comboPick.ts';
 import { effortPickerView } from '../effortPick.ts';
@@ -197,25 +197,105 @@ function usePathExists(path: string, sessionId = ''): 'pending' | 'yes' | 'no' {
   }, [key, path, sessionId]);
   return state;
 }
-// Renders a file/dir path as a clickable in-app reference ONLY when it exists on
-// disk; otherwise (or while checking) it renders as plain text so broken links
-// never appear. Used for both linkified prose paths (<a>) and inline file tokens.
+/*
+  FileRef 用的「这条路径是什么」：本机文件 / 本机目录 / 远端机器上的 / 不存在（主进程 app:path-info）。
+  和上面那份缓存一样按"会话 + 路径"只问一次；点一个"不存在"的路径时会重新问（可能刚生成）。
+*/
+const pathInfoCache = new Map<string, PathInfo>();
+const pathInfoInflight = new Map<string, Promise<PathInfo>>();
+function fetchPathInfo(path: string, sessionId = '', fresh = false): Promise<PathInfo> {
+  const key = `${sessionId}|${path}`;
+  if (!fresh) {
+    const cached = pathInfoCache.get(key);
+    if (cached) return Promise.resolve(cached);
+    const inflight = pathInfoInflight.get(key);
+    if (inflight) return inflight;
+  }
+  const p = Promise.resolve(window.kiroApi.pathInfo?.(path, sessionId || undefined)).then(
+    (r: any): PathInfo => (r && typeof r === 'object'
+      ? { exists: !!r.exists, isDir: !!r.isDir, remoteHost: typeof r.remoteHost === 'string' && r.remoteHost ? r.remoteHost : undefined }
+      : { exists: false }),
+    (): PathInfo => ({ exists: false }),
+  ).then((info) => {
+    pathInfoCache.set(key, info);
+    pathInfoInflight.delete(key);
+    return info;
+  });
+  pathInfoInflight.set(key, p);
+  return p;
+}
+function usePathInfo(path: string, sessionId = ''): [PathInfo | null, (info: PathInfo) => void] {
+  const key = `${sessionId}|${path}`;
+  const [info, setInfo] = useState<PathInfo | null>(pathInfoCache.get(key) ?? null);
+  useEffect(() => {
+    let live = true;
+    const cached = pathInfoCache.get(key);
+    if (cached) { setInfo(cached); return; }
+    setInfo(null);
+    void fetchPathInfo(path, sessionId).then((i) => { if (live) setInfo(i); });
+    return () => { live = false; };
+  }, [key, path, sessionId]);
+  return [info, setInfo];
+}
+// Renders a file/dir path as a clickable reference (判据：filePaths.ts 的 pathRefMode):
+//   file -> KiroLex's preview; directory -> the system file manager (Explorer / Finder);
+//   an ABSOLUTE path that is not on this computer -> still clickable, and the click SAYS so
+//   (「这台电脑上没有 …」/「这是 <机器> 上的路径」) instead of doing nothing;
+//   anything else not (yet) known to exist -> plain text, so a relative-path guess never
+//   turns into a dead link. Used for linkified prose paths (<a>) and inline/fence file tokens.
 const FileRef = ({ path, as, className, children }: {
   path: string; as: 'a' | 'code'; className?: string; children: React.ReactNode;
 }) => {
   const t = useT();
   const sessionId = React.useContext(PathSessionContext);
-  const exists = usePathExists(path, sessionId);
+  const [info, setInfo] = usePathInfo(path, sessionId);
+  const mode = pathRefMode(path, info);
+  const exists = mode === 'preview' || mode === 'open-folder' ? 'yes' : info ? 'no' : 'pending';
+  const activate = async (e?: React.MouseEvent) => {
+    e?.preventDefault();
+    let now = mode;
+    let host = info?.remoteHost;
+    if (now === 'missing' || now === 'remote') {
+      /* 可能是刚生成的 —— 点的时候再问一次，别拿第一次渲染时的答案 */
+      const fresh = await fetchPathInfo(path, sessionId, true);
+      setInfo(fresh);
+      now = pathRefMode(path, fresh);
+      host = fresh.remoteHost;
+    }
+    if (now === 'open-folder') {
+      /* app:open-external → shell.openPath：目录在资源管理器 / Finder 里打开（同一个 resolveUserPath） */
+      const res = await window.kiroApi.openExternal?.(path, sessionId || undefined);
+      if (res && res.ok === false) showToast(t('Could not open the folder {path}: {reason}', { path, reason: res.error || t('unknown reason') }));
+    } else if (now === 'preview') {
+      openPathInApp(path, sessionId);
+    } else if (now === 'remote') {
+      showToast(t('This is a path on {host}, not on this computer: {path}', { host: host || '', path }));
+      /* 像文件的：说清楚之后照旧从那台机器读来预览（经 ssh，标签页里也标着是哪台）；目录到此为止 */
+      if (remoteFileOpensPreview(path)) openPathInApp(path, sessionId);
+    } else {
+      showToast(t('This computer has no {path}', { path }));
+    }
+  };
   if (exists !== 'yes') {
+    if (mode === 'missing' || mode === 'remote') {
+      /* 不在本机的绝对路径：样子弱一点（虚线、不是链接蓝），但点了有话说 —— 不静默 */
+      const title = mode === 'remote'
+        ? t('This is a path on {host}, not on this computer: {path}', { host: info?.remoteHost || '', path })
+        : t('This computer has no {path}', { path });
+      return as === 'code'
+        ? <code className="md-file-missing" title={title} onClick={() => void activate()}>{children}</code>
+        : <span className="md-file-missing" title={title} onClick={() => void activate()}>{children}</span>;
+    }
     // Not (yet) known to exist -> plain, non-clickable text. **不带链接的样式**：原来照样挂着
     // md-file-link，看起来能点、点了没反应 —— 那就是「文件链接打不开」的另一半。
     return as === 'code'
       ? <code className={className === 'md-file-link' ? undefined : className}>{children}</code>
       : <span>{children}</span>;
   }
+  const title = mode === 'open-folder' ? t('Open this folder in the file manager') : t('Open the file inside KiroLex');
   if (as === 'code') {
     return (
-      <code className="md-file-link" title={t('Open the file inside KiroLex')} onClick={() => openPathInApp(path, sessionId)}>
+      <code className="md-file-link" title={title} onClick={() => void activate()}>
         {children}
       </code>
     );
@@ -224,7 +304,8 @@ const FileRef = ({ path, as, className, children }: {
     <a
       href="#"
       className="md-link"
-      onClick={(e: React.MouseEvent) => { e.preventDefault(); openPathInApp(path, sessionId); }}
+      title={mode === 'open-folder' ? title : undefined}
+      onClick={(e: React.MouseEvent) => { void activate(e); }}
     >
       {children}
     </a>
@@ -466,35 +547,9 @@ const MdTable: React.FC<{ tableProps?: any; children?: React.ReactNode }> = ({ t
   );
 };
 
-// Linkify absolute file/dir paths in plain text. Tightened to avoid matching prose
-// like "/update/delete": require a Windows path, a path under a known root, or a
-// path ending in a file extension.
-function remarkLinkifyPaths() {
-  return (tree: any) => {
-    // Cast: this visitor RETURNS a new index to skip the nodes it just spliced in,
-    // which is valid unist-util-visit behaviour but does not fit the strict
-    // BuildVisitor<'text'> overload (it types `index` as number, never null). The
-    // cast is what removes a long-standing TS2769 here without changing behaviour.
-    visit(tree, 'text', ((node: any, index: number | null, parent: any) => {
-      if (!parent || index == null || parent.type === 'link') return;
-      const value: string = node.value || '';
-      PATH_RE.lastIndex = 0;
-      if (!PATH_RE.test(value)) return;
-      PATH_RE.lastIndex = 0;
-      const kids: any[] = [];
-      let last = 0;
-      let m: RegExpExecArray | null;
-      while ((m = PATH_RE.exec(value))) {
-        if (m.index > last) kids.push({ type: 'text', value: value.slice(last, m.index) });
-        kids.push({ type: 'link', url: m[0], children: [{ type: 'text', value: m[0] }] });
-        last = m.index + m[0].length;
-      }
-      if (last < value.length) kids.push({ type: 'text', value: value.slice(last) });
-      parent.children.splice(index, 1, ...kids);
-      return index + kids.length;
-    }) as any);
-  };
-}
+// Linkify absolute file/dir paths in plain text: `remarkLinkifyPaths` lives in filePaths.ts
+// (so node:test can run it against real Markdown); it reads each text node's source to keep
+// the backslashes of Windows paths that CommonMark would otherwise eat as escapes.
 // remarkTableSource：每张表的 Markdown 原文记到 <table data-md-source> 上，「复制为 Markdown」复制的就是它
 const MD_REMARK = [remarkGfm, remarkLinkifyPaths, remarkTableSource];
 

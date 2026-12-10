@@ -490,6 +490,7 @@ declare global {
       workspaceWatchFiles?: (sessionId: string | null | undefined, paths: string[]) => Promise<{ ok: boolean; watching: number; dirs: number }>;
       onWorkspaceFileChanged?: (callback: (data: { path: string; exists: boolean; mtimeMs: number }) => void) => () => void;
       pathExists: (filePath: string, sessionId?: string) => Promise<boolean>;
+      pathInfo?: (filePath: string, sessionId?: string) => Promise<{ exists: boolean; isDir?: boolean; remoteHost?: string }>;
       /** Session-independent image read for attachment thumbnails; null when the
        *  path is missing, unreadable, oversized, or not an image. */
       readImageDataUrl?: (filePath: string) => Promise<{ path: string; dataUrl: string } | null>;

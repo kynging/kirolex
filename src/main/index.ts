@@ -18704,6 +18704,23 @@ ${hint}` : ''}` };
     }
   });
 
+  /*
+    聊天里的路径点了做什么（渲染层 FileRef，判据是 filePaths.ts 的 pathRefMode）：本机有 → 是不是目录（目录交给
+    资源管理器 / Finder，文件进预览）；本机没有、像远端那台机器上的路径 → 那台机器叫什么（「这是 <机器> 上的路径」）；
+    都不是 → 不存在（「这台电脑上没有 …」）。解析和 app:path-exists 完全同一套（resolveUserPath → remoteFileFor）。
+  */
+  ipcMain.handle('app:path-info', (_event, filePath: string, sessionId?: string) => {
+    try {
+      if (!filePath) return { exists: false };
+      const st = fs.statSync(resolveUserPath(filePath, sessionId), { throwIfNoEntry: false });
+      if (st) return { exists: true, isDir: st.isDirectory() };
+      const remote = remoteFileFor(sessionId, filePath);
+      return remote ? { exists: false, remoteHost: remoteHostLabel(remote.target) } : { exists: false };
+    } catch {
+      return { exists: false };
+    }
+  });
+
   /** Where to start browsing, and what relative paths are relative TO.
    *
    *  A session is an optional HINT here, never a requirement. The whole workspace

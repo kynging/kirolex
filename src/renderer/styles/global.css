@@ -2022,6 +2022,13 @@ button, input, select, textarea {
 .md-file-link:hover {
   text-decoration: underline;
 }
+/* 不在这台电脑上的绝对路径：不是链接蓝（它打不开），虚线下划线示意"点了会告诉你在哪 / 为什么打不开" */
+.md-file-missing {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
 .turn-segment.variant-subagent {
   border-left: 2px solid color-mix(in srgb, #c58af9 55%, transparent);
   padding-left: 12px;

@@ -691,6 +691,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
     ipcRenderer.invoke('app:image-data-url', filePath),
   pathExists: (filePath: string, sessionId?: string) =>
     ipcRenderer.invoke('app:path-exists', filePath, sessionId),
+  /** 聊天里的路径：本机有没有、是不是目录、不在本机时是哪台远端机器上的 */
+  pathInfo: (filePath: string, sessionId?: string) =>
+    ipcRenderer.invoke('app:path-info', filePath, sessionId),
   /** 在资源管理器 / Finder 里打开文件所在文件夹并选中该文件 */
   showItemInFolder: (filePath: string, sessionId?: string) =>
     ipcRenderer.invoke('app:show-in-folder', filePath, sessionId),

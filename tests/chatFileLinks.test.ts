@@ -21,7 +21,13 @@ describe('会话里的文件链接按这条会话自己的目录解析', () => {
     assert.match(C, /const PathSessionContext = React\.createContext<string>\(''\);/);
     assert.match(C, /<PathSessionContext\.Provider value=\{currentSessionId \|\| ''\}>/);
     assert.match(C, /window\.kiroApi\.pathExists\?\.\(path, sessionId \|\| undefined\)/);
-    assert.ok((C.match(/openPathInApp\(path, sessionId\)/g) || []).length >= 3);
+    /* FileRef 的 <code> / <a> 两份点击合成了一个 activate：逐处点名，而不是数个数 */
+    const fileRef = C.slice(C.indexOf('const FileRef = '), C.indexOf('function withPathLinks('));
+    assert.match(fileRef, /openPathInApp\(path, sessionId\)/);
+    assert.match(fileRef, /window\.kiroApi\.openExternal\?\.\(path, sessionId \|\| undefined\)/);
+    assert.match(C, /window\.kiroApi\.pathInfo\?\.\(path, sessionId \|\| undefined\)/);
+    const changePath = C.slice(C.indexOf('const FileChangePath: React.FC'));
+    assert.match(changePath.slice(0, 1500), /openPathInApp\(path, sessionId\)/);
     assert.match(A, /void openFileInApp\(path, typeof sid === 'string' && sid \? sid : undefined\);/);
     assert.match(A, /await window\.kiroApi\.workspaceRead\(sessionForPath, p\);/);
   });

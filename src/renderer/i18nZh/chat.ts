@@ -203,6 +203,10 @@ export const ZH_CHAT: Record<string, string> = {
   '⚠️ The model switch did not take effect (still using {model}). Retry or pick another model.': '⚠️ 换模型没生效（仍在用 {model}），请重试或换一个模型。',
   '⚠️ Rebuilding history failed: {reason}': '⚠️ 重建历史失败：{reason}',
   // ── components/ChatArea.tsx ──
+  'This computer has no {path}': '这台电脑上没有 {path}',
+  'This is a path on {host}, not on this computer: {path}': '这是 {host} 上的路径，不在这台电脑上：{path}',
+  'Open this folder in the file manager': '在资源管理器 / Finder 里打开这个文件夹',
+  'Could not open the folder {path}: {reason}': '打不开文件夹 {path}：{reason}',
   '{name} — click to view full size': '{name} — 点击查看原图',
   'Paste #{n}': '粘贴 #{n}',
   '{lines} lines · {chars} chars': '{lines} 行 · {chars} 字符',
