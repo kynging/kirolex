@@ -30,6 +30,7 @@
  * （按 `cliSessionId` 存，在跑过它的那台机器上）—— 合并 transcript 不会合并那个，
  * 合进来的那半段只能靠随消息带的快照进到模型眼里。调用方要把这件事说给用户。
  */
+import { mergeLastActivity } from './sessionActivity.ts';
 
 /** 一行原始事件 —— 只解析出排序和去重需要的那两个字段。 */
 interface RawEvent {
@@ -133,6 +134,10 @@ export function mergeRecords(local: any, remote: any): any {
   const createdA = Number(local.createdAt) || 0;
   const createdB = Number(remote.createdAt) || 0;
   if (createdA && createdB) out.createdAt = Math.min(createdA, createdB);
+
+  /* 最近活跃（侧栏排序用）：两边谁新用谁 —— 不跟整份 updatedAt，那边只是改了个名也会让它赢 */
+  const activity = mergeLastActivity(local.lastActivityAt, remote.lastActivityAt);
+  if (activity !== undefined) out.lastActivityAt = activity;
 
   /* `filesDirs`：两台机器各自用过的路径都要留着（见 SessionRecord.filesDirs） */
   for (const key of ['tags', 'filesDirs']) {

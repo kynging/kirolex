@@ -12,6 +12,7 @@ import { carryReplyMarks, completedReplyInText, messageIdStatusInText, type Mess
 import { carryBackendAnchors, remapAnchorsToFork } from './editFork.ts';
 import { planTranscriptRewrite } from './transcriptRewrite.ts';
 import { localizeRecordLocalDir } from './sessionLocalDir.ts';
+import { backfillLastActivity, lastActivityOfTranscriptText, nextLastActivity } from './sessionActivity.ts';
 import type { QuestionCard } from './elicitation.ts';
 import type { SessionCost } from './sessionCost.ts';
 import type { TurnUsage } from './turnUsage.ts';
@@ -155,6 +156,11 @@ export interface SessionRecord {
   startedMessageIds?: string[];
   createdAt: number;
   updatedAt: number;
+  /**
+   * 最近活跃 = 最后一条对话消息的 ts（`sessionActivity.ts` 的口径）—— 侧栏按它倒序排。只在写消息时（`appendMessage`）
+   * 和同步合并进新消息时动；改名 / 置顶 / 移项目 / 连接这些写记录的动作不碰它（不像 `updatedAt`）。老记录没有 → 加载时补。
+   */
+  lastActivityAt?: number;
   title: string;
   /**
    * 用户**手动**改名的时刻（`acp:rename-session`；自动起的标题不写）—— 跨电脑合并时标题按它谁新用谁，不跟整份 updatedAt（transcriptMerge.ts）。
@@ -593,6 +599,7 @@ export function createSession(id: string, profile: AgentProfile, title = 'New Ch
     id,
     createdAt: now,
     updatedAt: now,
+    lastActivityAt: now,   // 没有消息的会话 = 建出来的时刻
     title,
     profile,
     executorState: 'detached',
@@ -798,7 +805,76 @@ export function appendMessage(id: string, msg: StoredMessage): void {
   ensureDir(id);
   fs.appendFileSync(transcriptPath(id), JSON.stringify(msg) + '\n');
   const rec = readRecord(id);
-  if (rec) writeRecord(rec); // bump updatedAt
+  if (!rec) return;
+  /* 最近活跃跟着消息走（KiroLex 自己的提示 / 补记花费不算，见 sessionActivity.ts） */
+  const at = nextLastActivity(rec.lastActivityAt, msg);
+  const moved = at !== undefined && at !== rec.lastActivityAt;
+  if (moved) rec.lastActivityAt = at;
+  writeRecord(rec); // bump updatedAt
+  if (moved) notifyActivity(id, at!);
+}
+
+/** 最近活跃变了 —— index.ts 注入，推给渲染层（`session:activity`）；侧栏只跟着这个推送排，不自己算 */
+let activityListener: ((id: string, at: number) => void) | null = null;
+export function setActivityListener(fn: ((id: string, at: number) => void) | null): void {
+  activityListener = fn;
+}
+function notifyActivity(id: string, at: number): void {
+  try { activityListener?.(id, at); } catch { /* 推送失败不影响落盘 */ }
+}
+
+/** 补老会话的 lastActivityAt 时最多读 transcript 末尾这么多（找不到算活跃的消息再整份读） */
+const ACTIVITY_TAIL_BYTES = 256 * 1024;
+function transcriptTail(id: string): { text: string; whole: boolean } {
+  const file = transcriptPath(id);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, ACTIVITY_TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    return { text: buf.toString('utf-8'), whole: len === size };
+  } catch {
+    return { text: '', whole: true };
+  } finally {
+    if (fd !== null) try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * **老会话第一次加载时补上 lastActivityAt**（transcript 最后一条算活跃的消息的 ts；没有消息用 createdAt），写回记录
+ * （不动 updatedAt —— 这不是一次改动）。已经有了就原样返回。`rec` 会被就地改上这个字段。
+ */
+export function ensureLastActivity(rec: SessionRecord): number {
+  if (typeof rec.lastActivityAt === 'number' && Number.isFinite(rec.lastActivityAt) && rec.lastActivityAt > 0) return rec.lastActivityAt;
+  const tail = transcriptTail(rec.id);
+  let text = tail.text;
+  if (!tail.whole && lastActivityOfTranscriptText(text) === null) {
+    try { text = fs.readFileSync(transcriptPath(rec.id), 'utf-8'); } catch { /* 读不到就按 createdAt */ }
+  }
+  const at = backfillLastActivity(rec, text) ?? rec.lastActivityAt ?? 0;
+  rec.lastActivityAt = at;
+  try { writeRecordKeepUpdatedAt({ ...rec }); } catch (e: any) { logger.warn('session', `${rec.id}: lastActivityAt 补写失败：${e?.message || e}`); }
+  return at;
+}
+
+/**
+ * **同步合并进别处的消息之后**：按合并后的 transcript 把 lastActivityAt 往后推（按消息自己的 ts，不按合并的时刻），
+ * 不动 updatedAt。只往后走。返回新值（没变 = null）。
+ */
+export function noteActivityFromTranscript(id: string): number | null {
+  const rec = readRecord(id);
+  if (!rec) return null;
+  let text = '';
+  try { text = fs.readFileSync(transcriptPath(id), 'utf-8'); } catch { return null; }
+  const fromText = lastActivityOfTranscriptText(text);
+  if (fromText === null) return null;
+  const cur = Number(rec.lastActivityAt);
+  if (Number.isFinite(cur) && cur >= fromText) return null;
+  if (!writeRecordKeepUpdatedAt({ ...rec, id, lastActivityAt: fromText })) return null;
+  notifyActivity(id, fromText);
+  return fromText;
 }
 
 /**

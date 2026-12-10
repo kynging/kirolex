@@ -2287,6 +2287,17 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     return () => { try { off?.(); } catch { /* 卸载时 preload 可能已经没了 */ } };
   }, []);
 
+  /* 最近活跃变了（主进程写进一条消息 / 同步合并进新消息）—— 侧栏按它排（排序的节流和"操作时不跳"在 Sidebar 里） */
+  useEffect(() => {
+    const off = window.kiroApi?.onSessionActivity?.((d) => {
+      if (!d?.sessionId || typeof d.lastActivityAt !== 'number') return;
+      setSessions((prev) => (prev.some((s) => s.id === d.sessionId && s.lastActivityAt !== d.lastActivityAt)
+        ? prev.map((s) => (s.id === d.sessionId ? { ...s, lastActivityAt: d.lastActivityAt } : s))
+        : prev));
+    });
+    return () => { try { off?.(); } catch { /* 卸载时 preload 可能已经没了 */ } };
+  }, []);
+
   /* 「在其他电脑上同步」开关变了（右键 / 设置里关掉 / 同步时跟随了别的电脑）—— 侧栏的小标识跟着改 */
   useEffect(() => {
     const off = (window as any).kiroApi?.onSessionCrossDeviceChanged?.((d: { sessionId: string; crossDevice: boolean }) => {
@@ -2691,6 +2702,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
                 ...existing,
                 title: existing.title || rec.title || 'New Chat',
                 timestamp: existing.timestamp || rec.updatedAt,
+                /* 最近活跃归记录所有（主进程写消息时更新）：侧栏排序只认它 */
+                lastActivityAt: typeof rec.lastActivityAt === 'number' ? rec.lastActivityAt : existing.lastActivityAt,
                 /*
                   **磁盘说了算** ——「为什么还是移动不了」的最后一环：这里原来是
                   `existing.projectId ?? rec.projectId`，也就是渲染层里的旧值优先。于是换项目之后
@@ -2769,6 +2782,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
                 remoteMissing: rec.remoteMissing,
                 migratedFrom: rec.migratedFrom,
                 timestamp: rec.updatedAt,
+                lastActivityAt: typeof rec.lastActivityAt === 'number' ? rec.lastActivityAt : undefined,
               });
             }
           }

@@ -5780,6 +5780,10 @@ const deletedSessionIds = new Set<string>();
   到的时候它已经删了 —— 直接丢掉、断开。存储层也守一道：目录不在、id 又删过的，不许写 record.json。
 */
 store.setDeletedSessionCheck((id) => deletedSessionIds.has(id) || loadSessionTombstones().includes(id));
+/* 最近活跃变了（写进一条消息 / 同步合并进新消息）—— 侧栏按它排，渲染层只跟着这个推送，不自己算（sessionActivity.ts） */
+store.setActivityListener((sessionId, lastActivityAt) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('session:activity', { sessionId, lastActivityAt });
+});
 /** 删掉了（这次运行里删的，或者墓碑里有）—— 不看目录在不在：删除进行中、目录还没挪走的也算 */
 function sessionDeleted(id: string): boolean {
   return deletedSessionIds.has(id) || loadSessionTombstones().includes(id);
@@ -8281,6 +8285,7 @@ function notifyRecordMerged(sessionId: string, changes: string[], opts?: { withM
     mainWindow.webContents.send('session:placement-changed', { sessionId, projectId: projectOf(rec) || null, archived: !!rec.archived });
   }
   if (changes.includes('crossDevice')) mainWindow.webContents.send('session:cross-device-changed', { sessionId, crossDevice: isShared(rec) });
+  if (changes.includes('lastActivityAt') && typeof rec.lastActivityAt === 'number') mainWindow.webContents.send('session:activity', { sessionId, lastActivityAt: rec.lastActivityAt });
   if (!opts?.withMessages && changes.some((c) => c.startsWith('profile.'))) pushProfileSync([sessionId], 's3-merge-record');   // 完整合并那条路已经推过
 }
 
@@ -8374,6 +8379,8 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
         store.writeRecordKeepUpdatedAt({ ...merged, id: sessionId });   // 走写盘那道关（不进 advanced 专属项目），updatedAt 按上面算的
       }
       try { refreshHistoryFile(sessionId); } catch { /* 下次打开时会重建 */ }
+      /* 拉下来的新消息按它们自己的 ts 推最近活跃（侧栏排序），不按合并的时刻 */
+      if (added > 0) { try { store.noteActivityFromTranscript(sessionId); } catch { /* 不影响合并 */ } }
       return added;
     },
     /* 对话和文件都没新的：记录在「会同步的字段」上有没有差别（别的电脑只改了名 / 位置 / 标签…；每台电脑自己的设置不算） */
@@ -12590,6 +12597,8 @@ ${hint}` : ''}` };
       }
       /* 合并之后重建 history.md —— 它是渲染产物，不是数据 */
       if (merged) refreshHistoryFile(sessionId);
+      /* 合并进来的消息按它们自己的 ts 推最近活跃（只往后走） */
+      if (merged?.added) { try { store.noteActivityFromTranscript(sessionId); } catch { /* 不影响恢复 */ } }
       /* 桶里那份 record.json（合并之前的）：「放回原项目」按它 / catalog 认原项目，不按合并结果（vetted 里有缓存） */
       let backupRec: any;
       {
@@ -21770,6 +21779,8 @@ ${hint}` : ''}` };
       model: rec.profile?.model,
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
+      /* 最近活跃（侧栏排序）：老记录没有就在这里从 transcript 补一次并写回（store.ensureLastActivity） */
+      lastActivityAt: store.ensureLastActivity(rec),
       archived: !!rec.archived,
       pinned: !!rec.pinned,
       /* 「在其他电脑上同步」（s3Pull.ts）：侧栏标题旁的 🔗、右键菜单的开 / 关 */

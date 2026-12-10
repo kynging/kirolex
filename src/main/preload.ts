@@ -537,6 +537,12 @@ contextBridge.exposeInMainWorld('kiroApi', {
     ipcRenderer.on('session:title-changed', h);
     return () => ipcRenderer.removeListener('session:title-changed', h);
   },
+  /* 会话的最近活跃变了（主进程写消息 / 同步合并进新消息时）：侧栏按它排序 */
+  onSessionActivity: (cb: (d: { sessionId: string; lastActivityAt: number }) => void) => {
+    const h = (_e: any, d: any) => cb(d);
+    ipcRenderer.on('session:activity', h);
+    return () => ipcRenderer.removeListener('session:activity', h);
+  },
   markSessionPurpose: (sessionId: string, purpose: string, flow?: string) =>
     ipcRenderer.invoke('acp:mark-session-purpose', sessionId, purpose, flow),
   /** 把一个 flow 从这个 project 移出（配置动作，历史不动） */

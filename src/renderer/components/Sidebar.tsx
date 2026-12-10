@@ -41,6 +41,7 @@ import { accentEngine } from '../engineTheme.ts';
 import { offloadTooltip } from '../offloadView.ts';
 import { sessionDotStatus, type SessionStatus as DotStatus } from '../sessionDot.ts';
 import { logCtxMenu } from '../rendererLag.ts';
+import { activitySnapshot, planActivityApply, reorderDeferred, snapshotStale, sortSessionsForDisplay } from '../sessionOrder.ts';
 
 type SessionStatus = DotStatus;
 
@@ -659,6 +660,28 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (r && !r.ok) showToast(t('Could not set it: {reason}', { reason: r.error || t('unknown reason') }));
   };
   const [activeId, setActiveId] = useState<string | null>(null);
+  /* 鼠标在侧栏上：先不重排（见下面的 `shownActivity`） */
+  const [hovering, setHovering] = useState(false);
+  const reorderHeld = reorderDeferred({
+    menuOpen: !!contextMenu || !!projectMenu,
+    dragging: activeId !== null,
+    renaming: !!renamePopup || !!projectRenamePopup,
+    hovering,
+  });
+  const [shownActivity, setShownActivity] = useState(() => activitySnapshot(sessions));
+  const sessionsForOrder = useRef(sessions);
+  sessionsForOrder.current = sessions;
+  const lastReorderAt = useRef(0);
+  const activityStale = snapshotStale(shownActivity, sessions);
+  useEffect(() => {
+    const plan = planActivityApply({ stale: activityStale, deferred: reorderHeld, now: Date.now(), lastAppliedAt: lastReorderAt.current });
+    if (!plan) return;
+    const timer = setTimeout(() => {
+      lastReorderAt.current = Date.now();
+      setShownActivity(activitySnapshot(sessionsForOrder.current));
+    }, plan.delayMs);
+    return () => clearTimeout(timer);
+  }, [activityStale, reorderHeld]);
   const t = useT();
   const lang = useLang();
   /** 连接状态：`status` 本身是内部取值（CSS 类名也用它），这里只翻译显示出来的那几个字。 */
@@ -975,8 +998,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         **同一组里拖 = 调顺序** ——「现在拖拽会话不能调整其前后顺序，这个不对」。
         这里原来直接 `return`（"没换项目 = 没变化"），于是组内拖动放下就弹回原位。
         只在落到**另一条会话**上时才动：落在组头上没有"放在谁前面"可言。
+        **只有置顶区里的才调**（2026-12-10）：没置顶的按最近活跃自动排（sessionOrder.ts），手动顺序不再有意义；
+        置顶的拖到置顶的上面才算调顺序。
       */
       if (overId === sessionId || overId.startsWith('project:')) return;
+      if (!dragged.pinned || !sessions.find((x) => x.id === overId)?.pinned) return;
       const from = sessions.findIndex((x) => x.id === sessionId);
       const to = sessions.findIndex((x) => x.id === overId);
       if (from < 0 || to < 0) return;
@@ -1011,9 +1037,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     onMoveSession(sessionId, targetProject);
   };
 
-  // Pinned sessions float to the top of their group.
-  const sortForDisplay = (arr: Session[]) =>
-    [...arr].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+  /*
+    **组内顺序**：置顶的在前（手动顺序），其余按最近活跃倒序（`sortSessionsForDisplay`）——「侧栏的会话不会按最近活跃自动排序」。
+    排序用的是一份活跃时间快照 `shownActivity`：你在侧栏上操作着（右键菜单 / 拖动 / 改名弹窗 / 鼠标停在侧栏上）时不换，
+    免得你正要点的那一行被挪走；都结束、鼠标离开后一次性换成最新的，平时最多每秒换一次。
+  */
+  const sortForDisplay = (arr: Session[]) => sortSessionsForDisplay(arr, shownActivity);
 
   // Archived sessions are pulled out of the normal groups into their own
   // collapsible section; everything else groups as usual.
@@ -1096,7 +1125,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   return (
-    <div className="sidebar">
+    <div className="sidebar" onMouseEnter={() => setHovering(true)} onMouseLeave={() => setHovering(false)}>
       <div className="sidebar-top-btns">
         <button className="new-session-btn no-drag" onClick={onNewSession}>
           ＋ {t('New Session')}

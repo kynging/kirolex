@@ -223,6 +223,7 @@ declare global {
       renameSessionOnDisk?: (sessionId: string, title: string) => Promise<{ ok: boolean; deferred?: boolean; error?: string }>;
       markSessionTitleChanged?: (sessionId: string) => Promise<{ ok: boolean; deferred?: boolean }>;
       onSessionTitleChanged?: (cb: (d: { sessionId: string; title: string }) => void) => () => void;
+      onSessionActivity?: (cb: (d: { sessionId: string; lastActivityAt: number }) => void) => () => void;
       openRunWindow?: (project: string, id: string) => Promise<{ ok: boolean; focused?: boolean }>;
       onRunChanged?: (handler: (payload: { project: string; id: string }) => void) => (() => void);
       focusSession?: (sessionId: string) => Promise<{ ok: boolean; error?: string }>;
@@ -747,6 +748,8 @@ export interface Session {
   folderId?: string | null; // legacy — retained for back-compat, no longer surfaced
   lastMessage?: string;
   timestamp: number;
+  /** 最近活跃（最后一条对话消息的 ts）—— 主进程拥有（记录的 `lastActivityAt`，经水化和 `session:activity` 推送来），侧栏按它排序（sessionOrder.ts） */
+  lastActivityAt?: number;
 }
 
 export interface SessionFolder {
