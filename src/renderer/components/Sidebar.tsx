@@ -40,6 +40,7 @@ import { engineCliName, engineLabel } from '../engineLabel';
 import { accentEngine } from '../engineTheme.ts';
 import { offloadTooltip } from '../offloadView.ts';
 import { sessionDotStatus, type SessionStatus as DotStatus } from '../sessionDot.ts';
+import { logCtxMenu } from '../rendererLag.ts';
 
 type SessionStatus = DotStatus;
 
@@ -101,23 +102,41 @@ const Submenu: React.FC<{ label: string; children: React.ReactNode }> = ({ label
   );
 };
 
-const Menu: React.FC<{ x: number; y: number; children: React.ReactNode }> = ({ x, y, children }) => {
+/**
+ * `logId`：给了就写诊断日志（rendererLag.ts → 主日志 `[ctxmenu]`）——「右键菜单弹出来了、点里面的项没反应」时，
+ * 看得出菜单开在哪儿（open 那一行带位置）、按下 / 点击到没到 React（每一项的 pointerdown / click 各一行，`delay` = 事件发生到这里处理隔了多久）。
+ * 记录挂在菜单上（捕获阶段、按 `.context-menu-item` 找是哪一项），各项自己的 onClick 不用动。
+ */
+const Menu: React.FC<{ x: number; y: number; logId?: string; children: React.ReactNode }> = ({ x, y, logId, children }) => {
   const box = useRef<HTMLDivElement | null>(null);
   const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
   useEffect(() => {
     const el = box.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    setPlace(placeMenu({
+    const p = placeMenu({
       x, y, width: r.width, height: r.height,
       viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
-    }));
+    });
+    setPlace(p);
+    if (logId) logCtxMenu('open', { id: logId, extra: { at: `${Math.round(x)},${Math.round(y)}`, left: p.left, top: p.top, w: r.width, h: r.height, vh: window.innerHeight } });
   }, [x, y]);
+  const logItem = (event: 'pointerdown' | 'click', e: React.SyntheticEvent) => {
+    if (!logId) return;
+    const it = (e.target as Element | null)?.closest?.('.context-menu-item');
+    if (!it) return;
+    /* 子菜单的入口里包着整个面板：只取入口自己的那段文字 */
+    const label = it.querySelector(':scope > .context-submenu-label')?.textContent ?? it.textContent;
+    const disabled = it.classList.contains('disabled') || it.getAttribute('aria-disabled') === 'true';
+    logCtxMenu(event, { id: logId, item: label || '', extra: { delay: performance.now() - e.nativeEvent.timeStamp, disabled: disabled || undefined } });
+  };
   return (
     <div
       ref={box}
       className="context-menu"
       style={place ? { left: place.left, top: place.top } : { left: x, top: y, visibility: 'hidden' }}
+      onPointerDownCapture={logId ? (e) => logItem('pointerdown', e) : undefined}
+      onClickCapture={logId ? (e) => logItem('click', e) : undefined}
     >
       {children}
     </div>
@@ -805,7 +824,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   );
 
   useEffect(() => {
-    const handler = () => setContextMenu(null);
+    const handler = (e: MouseEvent) => {
+      /* 菜单里的项自己会关菜单（那一下的 click 已经记过）；点在菜单外面才算「外部点击关掉」 */
+      if (contextMenu && !(e.target as Element | null)?.closest?.('.context-menu')) logCtxMenu('closed', { id: contextMenu.targetId, reason: 'outside-click' });
+      setContextMenu(null);
+    };
     if (contextMenu) {
       document.addEventListener('click', handler);
       return () => document.removeEventListener('click', handler);
@@ -1056,6 +1079,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const ctxSession = contextMenu ? sessions.find((s) => s.id === contextMenu.targetId) : undefined;
   /* ☁ 占位的右键（它不在 sessions 里，菜单也是另一份） */
   const ctxOffloaded = contextMenu && !ctxSession ? offRows.find((s) => s.id === contextMenu.targetId) : undefined;
+  /*
+    菜单对着的那条会话从列表里没了（删了 / 水化时被拿掉 / pending 换成真 id）：菜单已经画不出来了 —— 记一行、把状态也清掉。
+    不清的话那条又出现时菜单会重新冒出来（整个菜单换了一份新节点：按下和松开落在两份节点上，click 不触发）。
+  */
+  const ctxGone = !!contextMenu && !ctxSession && !ctxOffloaded;
+  useEffect(() => {
+    if (!ctxGone || !contextMenu) return;
+    logCtxMenu('closed', { id: contextMenu.targetId, reason: 'session-gone' });
+    setContextMenu(null);
+  }, [ctxGone]);
 
   const handleProjectMenu = (e: React.MouseEvent, project: string) => {
     e.preventDefault();
@@ -1233,7 +1266,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Session context menu: Rename / Pin-Unpin / Delete （归档的多一条「恢复」，且在最上面） */}
       {/* ☁ 占位的右键：只有下载回本机这两条（它在本机没有记录，别的操作都无从谈起） */}
       {contextMenu && ctxOffloaded && (
-        <Menu x={contextMenu.x} y={contextMenu.y}>
+        <Menu x={contextMenu.x} y={contextMenu.y} logId={ctxOffloaded.id}>
           <div
             className="context-menu-item"
             onClick={() => { onOffloadRestore?.(ctxOffloaded.id, false); setContextMenu(null); }}
@@ -1250,7 +1283,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </Menu>
       )}
       {contextMenu && ctxSession && (
-        <Menu x={contextMenu.x} y={contextMenu.y}>
+        <Menu x={contextMenu.x} y={contextMenu.y} logId={ctxSession.id}>
           {/*
             RESTORE, AT THE TOP, and only for an archived chat.
             归档的会话**不能拖** —— 一次误拖就悄悄解档，所以出口只能是一个明确的动作。它放最上面是因为对一个

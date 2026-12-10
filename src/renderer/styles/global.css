@@ -1227,7 +1227,14 @@ button, input, select, textarea {
 }
 
 /* Context menu */
+/*
+  **菜单必须是 no-drag** ——「新会话还在启动时右键菜单弹出来了，点里面的项没反应」（Mac）。
+  `-webkit-app-region` 不看 z-index：菜单放不下时往上翻、被夹到离顶 6px，最上面那几项（「✏️ 重命名」）就落进左上角
+  `.mac-titlebar` 那块拖动区（Windows 上是顶上的 `.win-titlebar`）—— 系统把那里的鼠标按下拿去拖窗口，网页一个事件都收不到。
+  菜单自己标成 no-drag，盖在拖动区上的那部分就还给网页（子菜单面板伸到菜单外面，也要单独标）。
+*/
 .context-menu {
+  -webkit-app-region: no-drag;
   position: fixed;
   background: var(--bg-secondary);
   border: 1px solid var(--border);
@@ -9060,6 +9067,7 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 .context-submenu-caret { flex-shrink: 0; opacity: 0.5; font-size: 14px; line-height: 1; }
 .context-submenu.open .context-submenu-caret { opacity: 1; }
 .context-submenu-panel {
+  -webkit-app-region: no-drag;
   position: absolute;
   left: 100%;
   top: -5px;

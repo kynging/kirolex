@@ -1,8 +1,9 @@
-import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef, type SetStateAction } from 'react';
 import { consumeHandoff } from '../handoffDraft';
 import { type SubagentRow, type TurnSubagent, asTurnSubagents, appendSubagentOutput, foldTurnRoster, noteSubagent } from '../../main/subagents.ts';
 import { withTurnSubagents } from '../subagentGroups.ts';
 import { traceSend } from '../sendTrace.ts';
+import { noteSetSessions, setRendererPhaseSource, startRendererLagMonitor } from '../rendererLag.ts';
 import { isNotConnectedError, queuedSendRefusal } from '../connectingSend.ts';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
 import { TASK_LISTS_KEY, normalizeTaskList, parseTaskLists, serializeTaskLists, updateTaskLists, type TaskLists } from '../taskList';
@@ -497,7 +498,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
    *  backend connect, when there is not even a session yet). Anything that happens
    *  while a chat is focused is attributed to THAT chat instead, so it stays put. */
   const [errorBySession, setErrorBySession] = useState<Record<string, string>>({});
-  const [sessions, setSessions] = useState<Session[]>(() => {
+  const [sessions, setSessionsState] = useState<Session[]>(() => {
     // Load persisted sessions
     try {
       const saved = uiGet('kirolex-sessions');
@@ -506,6 +507,14 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     } catch {}
     return [];
   });
+  /**
+   * 改会话列表都走这里：顺手记下来源（rendererLag.ts —— 渲染层卡住时那一行 `[rendererlag]` 带上「最近一次是谁改的列表」）。
+   * 来源是可选的第二个参数，只在新建 / 水化 / 连上这几处大改动上给；其余记成 `other`。
+   */
+  const setSessions = useCallback((next: SetStateAction<Session[]>, src: string = 'other') => {
+    noteSetSessions(src);
+    setSessionsState(next);
+  }, []);
   const [folders, setFolders] = useState<SessionFolder[]>(() => {
     try {
       const saved = uiGet('kirolex-folders');
@@ -2350,7 +2359,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         const r = alignSessions(prev, entries);
         if (r.changed) console.info(`[profile-sync] ${d?.why || ''}: ${r.fixes.map((x) => `${x.sessionId}.${x.field} ${x.ui || '(none)'} -> ${x.record || '(none)'}`).join(', ')}`);
         return r.sessions;
-      });
+      }, 'event:profile-sync');
     });
     return () => { try { off?.(); } catch { /* 卸载时 preload 可能已经没了 */ } };
   }, []);
@@ -2777,8 +2786,13 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           // then the removal or the index write did not land) was resurrected on
           // every start. Keep only what disk knows about, plus not-yet-persisted
           // pending/new chats.
+          /*
+            **正在新建的也留着**（`creatingRef`）——「新会话还在启动时右键菜单点不动」：新建对话框建的会话有真 id，
+            它在 acp:new-session 的路上时，这份盘上列表可能是它写盘之前取的（`listDurableSessionsOnce` 和刚刚那次共用一份），
+            按「盘上没有」把它从侧栏拿掉 —— 那一行消失、对着它打开的右键菜单也跟着没了，建好以后也回不来。
+          */
           const kept = Array.from(byId.values())
-            .filter((s) => diskIds.has(s.id) || String(s.id).startsWith('pending_'));
+            .filter((s) => diskIds.has(s.id) || String(s.id).startsWith('pending_') || creatingRef.current.has(s.id));
           /*
             **保留你拖出来的顺序** ——「拖拽会话不能调整其前后顺序」。这里原来对整份列表按时间排序，
             于是拖好的顺序一重启就没了。现在：已经在列表里的保持原来的先后（那就是你排的），
@@ -2789,7 +2803,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
             ...kept.filter((s) => !known.has(s.id)).sort((a, b) => b.timestamp - a.timestamp),
             ...kept.filter((s) => known.has(s.id)),
           ];
-        });
+        }, 'hydrate');
         // Rebuild the projects list from disk projectIds so restored projects
         // (e.g. test/test2) reappear as groups instead of collapsing to Unassigned.
         const diskProjects = Array.from(
@@ -2823,6 +2837,17 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     let cancelled = false;
     void hydrateFromDisk(() => cancelled);
     return () => { cancelled = true; };
+  }, []);
+
+  /* 渲染层卡顿监控（rendererLag.ts）：长任务 ≥ 200ms 写一行 [rendererlag]，带上这时的阶段（只在真要记的时候才取） */
+  useEffect(() => {
+    setRendererPhaseSource(() => ({
+      current: currentSessionRef.current,
+      creating: Array.from(creatingRef.current.keys()),
+      attaching: Array.from(connectingRef.current),
+    }));
+    const stop = startRendererLagMonitor();
+    return () => { stop(); setRendererPhaseSource(null); };
   }, []);
 
   useEffect(() => {
@@ -3729,7 +3754,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       /* 形如会话 id 的不是项目（「侧栏冒出一个叫 s_… 的项目」，见 projectSanity.ts）—— 主进程已经不发了，这里再挡一道 */
       if (data.projectId && !looksLikeSessionId(data.projectId)) {
         setSessions((prev) =>
-          prev.map((s) => (s.id === sid && !s.projectId ? { ...s, projectId: data.projectId } : s))
+          prev.map((s) => (s.id === sid && !s.projectId ? { ...s, projectId: data.projectId } : s)),
+          'event:session-ready',
         );
       }
     });
@@ -4752,13 +4778,13 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
             moveLocalOnly(prevId, sid);
             setSessions((prev) => prev.map((s) => (
               s.id === prevId ? { ...s, id: sid! } : s
-            )));
+            )), 'create:real-id');
             duplicateProjectRef.current.delete(prevId);
           } else {
             setSessions((prev) => [
               { id: sid!, title: 'New Chat', model: activeModel, timestamp: Date.now() },
               ...prev,
-            ]);
+            ], 'create:real-id');
           }
         } catch (err: any) {
           noteError(sid, err?.message || t('Failed to create session'));

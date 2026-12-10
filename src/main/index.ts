@@ -208,6 +208,7 @@ import { ConvertOnce, LO_PROFILE_DIR, userInstallationArg } from './convertOnce.
 import { logger } from './logger';
 import { createLagMonitor, createSerialLane, lagPhases, yieldToLoop } from './mainLag';
 import { formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
+import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
 import { applyDockIcon, dockIconPath } from './dockIcon';
@@ -270,6 +271,8 @@ function startupMark(phase: string, extra?: string): void {
   主进程被同步调用卡住时整个窗口不响应输入，而原来没有任何日志能说明是哪一段。卡 ≥ 300ms 记一行
   `[mainlag] blocked=<ms> phase=<当时在做的阶段>`（阶段由 attach / preflight / sweep / ensureSsmKey / transcript 读取 / history 重建处的
   `lagPhases` 标记给出）。默认开着：每 50ms 比一次时间，定时器 unref。
+  **所有平台都记，macOS 也一样**：macOS 上主进程卡住时窗口收不到鼠标事件（点了没反应），渲染层自己卡住记的是另一个 scope
+  `[rendererlag]`（rendererDiag.ts）—— 两行分开看就知道是哪一边卡的。
 */
 createLagMonitor({ log: (line) => logger.warn('mainlag', line) }).start();
 /** MB 级的读 transcript / 重建 history.md 排成一条队：多条会话同时 attach 时一个接一个（每个自己分片让出），不一次叠满 */
@@ -17263,6 +17266,13 @@ ${hint}` : ''}` };
   ipcMain.on('app:log-send', (_event, d: unknown) => {
     const e = sanitizeSendTrace(d);
     if (e) logger.info('send', formatSendTrace(e));
+  });
+
+  /** 渲染层的诊断（rendererDiag.ts）：`[rendererlag] blocked=…`（渲染层长任务 ≥ 200ms，带阶段）、`[ctxmenu] open|pointerdown|click|closed …`（侧栏右键菜单） */
+  ipcMain.on('app:renderer-diag', (_event, d: unknown) => {
+    const e = sanitizeRendererDiag(d);
+    if (!e) return;
+    if (e.scope === 'rendererlag') logger.warn('rendererlag', e.line); else logger.info(e.scope, e.line);
   });
 
   /** 上下文占用提醒 / 压缩（输入框上方那条提示、设置里的自动压缩），渲染端报一行：`[context] remind|compact sessionId=… pct=…`（`contextReminder.contextLogLine`）。 */
