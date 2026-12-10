@@ -77,7 +77,7 @@ describe('a refresh keeps what the user chose', () => {
 
   test('the rendered/source choice survives', () => {
     // `...result` would otherwise reset `raw` to undefined on every save.
-    assert.match(body, /\{ \.\.\.t, \.\.\.result, raw: t\.raw, stale: false, gone: false \}/);
+    assert.match(body, /\{ \.\.\.t, \.\.\.result, raw: t\.raw, stale: false, gone: false, unread: false \}/);
   });
 
   test('a failed re-read does not wipe the content', () => {
@@ -90,8 +90,8 @@ describe('a refresh keeps what the user chose', () => {
   test('only the visible tab is re-read; the others are marked', () => {
     assert.match(app, /if \(hit\.id === activeFileTabIdRef\.current\) void refreshFileTab\(hit\.id, hit\.path\);/);
     assert.match(app, /else setFileTabs\(\(prev\) => prev\.map\(\(t\) => \(t\.id === hit\.id \? \{ \.\.\.t, stale: true \} : t\)\)\);/);
-    // ...and picked up the moment it becomes visible.
-    assert.match(app, /if \(tab\?\.stale\) void refreshFileTab\(tab\.id, tab\.path\);/);
+    // ...and picked up the moment it becomes visible (as is a tab restored at startup but not read yet).
+    assert.match(app, /if \(tab\?\.stale \|\| tab\?\.unread\) void refreshFileTab\(tab\.id, tab\.path\);/);
   });
 
   test('a manual refresh exists too', () => {

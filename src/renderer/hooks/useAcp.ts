@@ -6567,6 +6567,8 @@ ${text}`,
     pendingSwitches,
     pendingSwitchSince,
     cancelPendingSwitch,
+    /** 复制 / 分叉出来的 `pending_` 会话建出的真 id（还没建 = undefined）—— App 据此把预览标签跟过去，不当成删除 */
+    realIdForPending,
     /** Dismiss ONE chat's banner. Takes the id because the banner is per chat now. */
     clearSessionError: (sid?: string | null) => noteError(sid ?? null, null),
     sessions,

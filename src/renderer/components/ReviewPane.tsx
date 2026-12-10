@@ -9,6 +9,7 @@ import { noteChanged } from '../../main/deckPreview.ts';
 import { getAiMarks, updateAiMarks, subscribeAiMarks, aiRoundOf, beginAiRound, recordAiWrite } from '../aiMarkStore';
 import { MarkdownView } from './ChatArea';
 import { restoreGetJson, restoreSet } from '../uiRestore';
+import { marksKeyOf, takeSavedMarks, putSavedMarks, moveSavedMarks, ownReviewJobs, SlotMap, otherPanesOfPath, remapOtherPane } from '../reviewMarksKey';
 import { reviewSelectAll, lastInteraction, coversWhole } from '../selectAllScope';
 import { putReviewItem, patchReviewItem, removeReviewItem, remapReviewLines, liveReviewItems, useReviewQueueForPath, reviewItemLine, reviewItemLost, liveMarkKey, type ReviewQueueItem } from '../reviewQueue';
 import { forgetRetryTicket, rememberRetryTicket, remapResumable, resumableFrom, resumableTicket, reusableAfterReload, type Resumable } from '../reviewResume';
@@ -28,7 +29,7 @@ export function isDeckPath(p: string): boolean {
 
 /**
  * **没提交的标记活过重启** ——「右侧 comment 中有哪些内容，这个 kirolex 一重启就重置了，应该记录下来自动恢复」。
- * 按文件路径存一份（`restoreSet`：设置里「重启后恢复界面状态」开着才落盘，关着只活过 reload）。
+ * 按（会话, 文件）存一份（`reviewMarksKey.ts`：A、B 各开一个同一文件的标签时草稿各是各的；`restoreSet`：设置里「重启后恢复界面状态」开着才落盘，关着只活过 reload）。
  *
  * 文本那侧的标记挂在行号上，而重启之间文件可能被改过 —— 所以连同那一行的**原文**一起存，读回来时按原文
  * 重新找它现在在第几行（几处一样就取离原来最近的）；找不到的那条丢掉，不把意见挂到别的段上。
@@ -92,7 +93,8 @@ const cancelledTickets = new Set<string>();
  * （那一问没拿到完整回复：网络断了、超时、被停掉 / 截断）时记下；意见一字没改再点 ✓ 就用回这张 ticket
  * （同一个 messageId，会话里不再多一条、答过的那一问也不再问一遍）。模块级：pane 卸掉还在；跟着标记落盘（`retryTickets`）。
  */
-const retryTicketsByPath = new Map<string, Resumable>();
+/* **按（会话, 文件）分格**（`SlotMap`）：主进程按 ticket 去重、不看会话 —— A 的 ticket 不能被 B 对同一处的同一句意见拿去用 */
+const retryTicketsByPath = new SlotMap<Resumable>();
 /** 这几张 ticket 的某一问没拿到完整回复（主进程回 `retrySame`）—— 失败放回标记时据此记进 `retryTicketsByPath`。 */
 const retrySameTickets = new Set<string>();
 /** 所有 `reviseInSession` 都走这里：记下主进程说"可以按同一次再来"的那些 ticket。 */
@@ -112,9 +114,9 @@ function trackRetry(ticket: string | undefined, res: any): any {
 /** 这几张 ticket 的结局是"模型答了却没做成"—— 跑完时从 `retryTicketsByPath` 里摘掉，再提交就是新的一次。 */
 const finalTickets = new Set<string>();
 /** 失败、意见放回标记 `key` 时调：这张 ticket 能按同一次再来就记下（`rememberRetryTicket`）。 */
-function rememberRetry(path: string, key: string, text: string, ticket: string): void {
+function rememberRetry(sessionId: string | undefined, path: string, key: string, text: string, ticket: string): void {
   if (!retrySameTickets.delete(ticket)) return;
-  retryTicketsByPath.set(path, rememberRetryTicket(retryTicketsByPath.get(path) || {}, key, text, ticket));
+  retryTicketsByPath.set(sessionId, path, rememberRetryTicket(retryTicketsByPath.get(sessionId, path) || {}, key, text, ticket));
 }
 /** deck 那侧「整批交给会话」的那道门 —— 按文件、不按 pane：等备份期间换了 pane 再点提交，也不会把同一批再发一遍。 */
 const handoffGates = new Map<string, ReturnType<typeof createSubmitGate>>();
@@ -152,8 +154,10 @@ type SavedMarks = {
 };
 const EMPTY_MARKS = { drafts: {} as Record<string, string>, dropped: {} as Record<number, true>, whole: '', order: {} as Record<string, number>, interrupted: [] as string[], interruptedTickets: {} as Record<string, string>, retryTickets: {} as Resumable };
 
-export function loadMarks(path: string, text: string | null): typeof EMPTY_MARKS {
-  const saved = restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY)?.[path];
+export function loadMarks(path: string, text: string | null, sessionId?: string): typeof EMPTY_MARKS {
+  /* 这条会话自己那份；旧存档只按路径存的，第一次读时认领过来（只认领一次） */
+  const { saved, next } = takeSavedMarks(restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY), sessionId, path);
+  if (next) restoreSet(MARKS_KEY, Object.keys(next).length ? JSON.stringify(next) : null);
   if (!saved || typeof saved !== 'object') return { ...EMPTY_MARKS };
   /* 旧行号 → 新行号。deck 那侧是页号，原样用 */
   const move = (line: number): number | null => {
@@ -199,10 +203,16 @@ export function loadMarks(path: string, text: string | null): typeof EMPTY_MARKS
   return { drafts, dropped, whole: String(saved.whole || ''), order, interrupted, interruptedTickets, retryTickets };
 }
 
-function saveMarks(path: string, marks: SavedMarks | null): void {
-  const all = restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY) || {};
-  if (marks) all[path] = marks; else delete all[path];
+function saveMarks(path: string, marks: SavedMarks | null, sessionId?: string): void {
+  const all = putSavedMarks(restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY), sessionId, path, marks);
   restoreSet(MARKS_KEY, Object.keys(all).length ? JSON.stringify(all) : null);
+}
+
+/** 会话换了 id（复制 / 分叉的会话发第一条消息、建出真 id）：它名下没提交的草稿跟过去（App 里会话列表那段调） */
+export function moveReviewMarks(from: string, to: string): void {
+  retryTicketsByPath.moveSession(from, to);
+  const next = moveSavedMarks(restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY), from, to);
+  if (next) restoreSet(MARKS_KEY, Object.keys(next).length ? JSON.stringify(next) : null);
 }
 
 /**
@@ -313,13 +323,14 @@ export const ReviewPane: React.FC<{
    */
   /** 上次没提交的标记 —— 「重启后恢复界面状态」（见 `loadMarks`）。只在挂载时读一次。 */
   const [initialMarks] = useState(() => {
-    const m = loadMarks(path, isDeck ? null : text);
+    const m = loadMarks(path, isDeck ? null : text, sessionId);
     /*
       "上次没做完"的那些里，**还在后台排 / 在跑的**不是没做完 —— 它们只是换了个 pane 在显示。不把它们当标记放回去，
       否则你下一次提交会把同一条再排一遍（实测：点了个删除，queue 里多出一条重复的改写）。
     */
     /* 按此刻的行号认（`liveMarkKey`）—— 存的时候也是按它存的，前面的改动挪过行号也对得上 */
-    const live = new Set(liveReviewItems(path).filter((i) => i.persist?.key).map((i) => liveMarkKey(i)));
+    /* 只看**这条会话自己**提交的 —— 别的会话对同一文件的改写不是这里的草稿 */
+    const live = new Set(ownReviewJobs(liveReviewItems(path), sessionId).filter((i) => i.persist?.key).map((i) => liveMarkKey(i)));
     if (!live.size) return m;
     for (const k of live) {
       if (k.startsWith('drop:')) delete m.dropped[Number(k.slice(5))];
@@ -336,12 +347,12 @@ export const ReviewPane: React.FC<{
     下面问过主进程再把**已经写完**的、**模型答了却没做成**的摘掉（`reusableAfterReload`）。沿用是安全的：
     主进程按 messageId 去重 —— 盘上有的不再追加，答完的那一问用盘上的回复，不会再发一遍。
   */
-  if (!retryTicketsByPath.has(path)) {
+  if (!retryTicketsByPath.has(sessionId, path)) {
     const carried = resumableFrom(initialMarks.interruptedTickets, new Set(Object.values(initialMarks.interruptedTickets)), (k) => (
       k.startsWith('drop:') ? '' : k === 'whole' ? initialMarks.whole : initialMarks.drafts[k]
     ));
     const all = { ...initialMarks.retryTickets, ...carried };
-    if (Object.keys(all).length) retryTicketsByPath.set(path, all);
+    if (Object.keys(all).length) retryTicketsByPath.set(sessionId, path, all);
   }
   const [draftLive, setDraftLive] = useState<Record<string, string>>(initialMarks.drafts);
   /*
@@ -354,7 +365,7 @@ export const ReviewPane: React.FC<{
    */
   const takeResumable = (key: string, text: string): string | undefined => {
     /* 只看不摘：这次重试要是又没做成（远端还连不上之类），下次还得是这张 —— 做成了 / 答了却没做成才摘（见 enqueue） */
-    return resumableTicket(retryTicketsByPath.get(path) || {}, key, text);
+    return resumableTicket(retryTicketsByPath.get(sessionId, path) || {}, key, text);
   };
   useEffect(() => {
     const byTicket = initialMarks.interruptedTickets;
@@ -364,9 +375,9 @@ export const ReviewPane: React.FC<{
     void window.kiroApi.reviewTicketsStatus?.(tickets).then((status) => {
       const drop = Object.entries(byTicket).filter(([, t]) => !reusableAfterReload(status?.[t])).map(([k]) => k);
       if (!drop.length) return;
-      const cur = { ...(retryTicketsByPath.get(path) || {}) };
+      const cur = { ...(retryTicketsByPath.get(sessionId, path) || {}) };
       for (const k of drop) if (cur[k]?.ticket === byTicket[k]) delete cur[k];
-      retryTicketsByPath.set(path, cur);
+      retryTicketsByPath.set(sessionId, path, cur);
     }).catch(() => {});
     void window.kiroApi.reviewTicketsDone?.(tickets).then((done) => {
       const finished = new Set(done || []);
@@ -792,11 +803,13 @@ export const ReviewPane: React.FC<{
     放回标记、挂原因要落到你看得见的那一个上。一个都没挂着时落回自己（那时也没人看）。
   */
   const own: PaneApi = { setDraftLive, setApplyNote, setDropped, setWholeDraft, setMarkOrder, setNotes, typeDraft, clearDraft, setWriteWarn };
+  /* 按（会话, 文件）登记：A 提交的那条跑完放回草稿，落到 A 的 pane 上，不落到 B 开着的同一文件上 */
+  const markKey = marksKeyOf(sessionId, path);
   useLayoutEffect(() => {
-    paneApis.set(path, own);
-    return () => { if (paneApis.get(path) === own) paneApis.delete(path); };
+    paneApis.set(markKey, own);
+    return () => { if (paneApis.get(markKey) === own) paneApis.delete(markKey); };
   });
-  const livePane = (): PaneApi => paneApis.get(path) ?? own;
+  const livePane = (): PaneApi => paneApis.get(markKey) ?? own;
 
   /** 写回 + 报一句 + 交回上层 —— 每一处收尾都一样。 */
   /**
@@ -845,9 +858,16 @@ export const ReviewPane: React.FC<{
       for (const k of Object.keys(cur)) { const to = patch.keep[Number(k)]; if (to) out[to] = true; }
       return out;
     });
+    /*
+      **别的会话**此刻挂着的同一文件的 pane 也跟着挪 —— 草稿按（会话, 文件）分开以后，提交方的 `livePane()` 只是它自己那一格；
+      行号是这份文件的，A 在前面插了几行，B 正写着的草稿不挪的话，B 提交时就改到了别的段。没挂着的那些落盘时带着原文，
+      下次打开按原文重新对位（`loadMarks`）。
+    */
+    for (const pane of otherPanesOfPath(paneApis, markKey, path)) remapOtherPane(pane, patch.keep);
     remapReviewLines(path, patch.keep);
     /* 可沿用的那些（没做成、放回去的意见对应的原 ticket）也跟着它那一行走 —— 不然挪了行再提交就换了编号（`remapResumable`） */
-    { const r = retryTicketsByPath.get(path); if (r) retryTicketsByPath.set(path, remapResumable(r, patch.keep)); }
+    /* 行号是这份文件的：哪条会话的那一格都跟着挪 */
+    retryTicketsByPath.updatePath(path, (r) => remapResumable(r, patch.keep));
     const changes = opts.ai ? (trustedChanges(opts.ai.changes, base, fullText) ?? diffChanges(base, fullText)) : [];
     const perChange = lostFieldsByChange(changes, opts.ai?.lost ?? []);
     const fresh: AiMark[] = changes
@@ -900,7 +920,7 @@ export const ReviewPane: React.FC<{
     /* 提交了还没写完的那些也照标记的样子存 —— 窗口在这期间 reload 了，它们回来时还是标记 */
     const interrupted: string[] = [];
     const interruptedTickets: Record<string, string> = {};
-    for (const j of jobs) {
+    for (const j of ownReviewJobs(jobs, sessionId)) {
       if (!j.persist?.key) continue;
       /* 按此刻的行号存 —— 前面的改动挪了行号，放回来的意见还挂在它那一行上 */
       const k = liveMarkKey(j);
@@ -910,7 +930,7 @@ export const ReviewPane: React.FC<{
       else if (k === 'whole') whole = whole.trim() ? whole : j.persist!.text;
       else if (!String(drafts[k] || '').trim()) drafts[k] = j.persist!.text;
     }
-    if (!Object.keys(drafts).length && !drops.length && !whole.trim()) { saveMarks(path, null); return; }
+    if (!Object.keys(drafts).length && !drops.length && !whole.trim()) { saveMarks(path, null, sessionId); return; }
     const anchors: Record<string, string> = {};
     if (!isDeck) {
       const lines = [...drops, ...Object.keys(drafts).map((k) => /^[+=]?(\d+)$/.exec(k)?.[1]).filter(Boolean).map(Number)];
@@ -919,15 +939,15 @@ export const ReviewPane: React.FC<{
     saveMarks(path, {
       drafts, dropped: drops, whole, order: markOrder,
       ...(interrupted.length ? { interrupted, interruptedTickets } : {}),
-      ...(Object.keys(retryTicketsByPath.get(path) || {}).length ? { retryTickets: retryTicketsByPath.get(path) } : {}),
+      ...(Object.keys(retryTicketsByPath.get(sessionId, path) || {}).length ? { retryTickets: retryTicketsByPath.get(sessionId, path) } : {}),
       ...(isDeck ? {} : { anchors }),
-    });
+    }, sessionId);
     };
     pendingSave.current = run;
     const timer = window.setTimeout(run, 400);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftLive, dropped, wholeDraft, markOrder, path, jobs]);
+  }, [draftLive, dropped, wholeDraft, markOrder, path, jobs, sessionId]);
 
   /**
    * **撤销 AI 改的那一处** —— 只把这一段换回原文，别的行逐字照抄；写盘走 `writeBack`（写前备份、内容不变不写）。
@@ -1004,8 +1024,8 @@ export const ReviewPane: React.FC<{
         const ok = await run(ticket);
         /* 做成了、或者模型答了却没做成：这张 ticket 不再沿用；别的失败（没拿到完整回复、没问到模型）留着，下次还是同一次 */
         if (ok || finalTickets.delete(ticket)) {
-          const cur = retryTicketsByPath.get(path);
-          if (cur) retryTicketsByPath.set(path, forgetRetryTicket(cur, ticket));
+          const cur = retryTicketsByPath.get(sessionId, path);
+          if (cur) retryTicketsByPath.set(sessionId, path, forgetRetryTicket(cur, ticket));
         }
         /* 跑完才发现被取消了（主进程回了 cancelled，或者取消落在两次往返之间）—— 标记放回去 */
         if (!ok && cancelledTickets.has(ticket)) restore();
@@ -1054,7 +1074,7 @@ export const ReviewPane: React.FC<{
       const near = reviewItemLine(ticket) ?? anchor;
       let failKey = keyAt(near);
       const fail = (why: string) => {
-        rememberRetry(path, failKey, instruction, ticket);
+        rememberRetry(sessionId, path, failKey, instruction, ticket);
         livePane().typeDraft(failKey, instruction);
         livePane().setApplyNote((cur) => ({ ...cur, [failKey]: why }));
         return false;
@@ -1203,7 +1223,7 @@ export const ReviewPane: React.FC<{
       const out = patchReplyOutcome(res, lang);
       if (out.kind === 'cancelled') return false;
       if (out.kind === 'fail') {
-        rememberRetry(path, 'whole', note, ticket);
+        rememberRetry(sessionId, path, 'whole', note, ticket);
         livePane().setWholeDraft((cur) => cur || note);
         livePane().setApplyNote((cur) => ({ ...cur, whole: out.why }));
         return false;
@@ -1230,7 +1250,7 @@ export const ReviewPane: React.FC<{
           return sent;
         }
         /* 没拿到完整回复（网络断了之类）：这张 ticket 留着，意见不改再点 ✓ 还是同一次提交（`rememberRetry`） */
-        rememberRetry(path, String(page), instruction, ticket);
+        rememberRetry(sessionId, path, String(page), instruction, ticket);
         livePane().typeDraft(String(page), instruction);
         livePane().setApplyNote((cur) => ({ ...cur, [String(page)]: t('Rewrite failed: {err}', { err: res?.error || t('no response') }) }));
         return false;
@@ -1254,7 +1274,7 @@ export const ReviewPane: React.FC<{
     /* 讲稿读到过才拿它核对（`deck:write-note` 的 `expect`）—— 没读到时 `before` 只是个空串，拿它比会把每次都判成冲突 */
     const expectNote = Array.isArray(notes) ? before : undefined;
     enqueue('note', page, async (ticket) => {
-      const fail = (why: string) => { rememberRetry(path, key, instruction, ticket); livePane().typeDraft(key, instruction); livePane().setApplyNote((cur) => ({ ...cur, [key]: why })); return false; };
+      const fail = (why: string) => { rememberRetry(sessionId, path, key, instruction, ticket); livePane().typeDraft(key, instruction); livePane().setApplyNote((cur) => ({ ...cur, [key]: why })); return false; };
       const res: any = await reviseVia({
         sessionId: sessionId!,
         where: before || '（这一页原来没写备注）',

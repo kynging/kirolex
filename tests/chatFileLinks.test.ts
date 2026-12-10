@@ -64,7 +64,10 @@ describe('杂项', () => {
   });
   test('同一个文件只开一个标签：按当初点的路径也比，读 ref 里最新的标签表', () => {
     const A = fs.readFileSync(path.join(process.cwd(), 'src/renderer/App.tsx'), 'utf8');
-    assert.match(A, /const existing = fileTabsRef\.current\.find\(\(t\) => t\.path === p \|\| t\.requestedPath === p\);/);
+    /* 判重改到同一会话里做（sessionFileTabs.findSessionTab 按 path 和 requestedPath 比），仍读 ref 里最新的标签表 */
+    assert.match(A, /const existing = findSessionTab\(fileTabsRef\.current, sessionForPath, p\);/);
+    const F = fs.readFileSync(path.join(process.cwd(), 'src/renderer/sessionFileTabs.ts'), 'utf8');
+    assert.ok(F.includes('return tabsForSession(tabs, sessionId).find((t) => t.path === p || t.requestedPath === p);'));
     assert.match(A, /\{ id, path: p, requestedPath: p, content: '', ownerSessionId: sessionForPath \|\| undefined \}/);
   });
 });

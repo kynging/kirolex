@@ -34,10 +34,11 @@ import { compactMemoryPrompt, memoryWarnings, type MemoryScope } from '../main/m
 import { MODEL_LIST_WARMUP_DELAY_MS, AGENTS_CACHE_KEY, shouldReplaceModelCache } from './modelList';
 import { SkillDialog } from './components/SkillDialog';
 import { WorkspacePanel } from './components/WorkspacePanel';
-import { ReviewPane, isDeckPath } from './components/ReviewPane';
+import { ReviewPane, isDeckPath, moveReviewMarks } from './components/ReviewPane';
 import { PreviewFind } from './components/PreviewFind';
 import { findOwner, isInPreview, previewSearchable } from './previewFind';
-import { savedScrollOf, scrollHostOf, restoreScroll } from './tabScroll';
+import { scrollHostOf, restoreScroll } from './tabScroll';
+import { tabKeyOf, tabsForSession, findSessionTab, activeTabOf, withActive, addSessionTab, closeSessionTab, dropSessionsTabs, goneSessionIds, splitGoneSessions, moveSessionTabs, opensInView, serializeSessionTabs, parseSavedSessionTabs, restoreSessionTabs } from './sessionFileTabs';
 import { IconClose, IconLogs, EngineIcon } from './components/Icons';
 import { Toasts, showToast } from './components/Toasts';
 import { useAcp, isBackendOccupied, APP_ERROR_KEY, PENDING_STEERS_KEY } from './hooks/useAcp';
@@ -876,9 +877,11 @@ export interface FileTab {
    * （正文就是 `content`）；deck 的 PDF 和讲稿是 `ReviewPane` 自己取的，不推这一下屏幕上还是旧那十四页。
    */
   changedAt?: number;
+  /** 重启后开回来、还没读过盘的标签（内容空着）—— 切到它时才读（见 `restoreSessionTabs`） */
+  unread?: boolean;
 }
 /** Cap: an image tab holds a base64 data URL (up to 25 MB each), so unbounded tabs
- *  would balloon renderer memory. Oldest non-active tab is evicted first. */
+ *  would balloon renderer memory. Oldest non-active tab is evicted first. **每条会话各算各的**（见 `addSessionTab`）。 */
 const MAX_FILE_TABS = 12;
 const OPEN_TABS_KEY = 'kirolex-open-file-tabs';
 /** 右侧文件 / comment 栏最窄多宽。 */
@@ -1117,6 +1120,7 @@ const App: React.FC = () => {
     noteSessionError,
     errorBySession,
     clearSessionError,
+    realIdForPending,
     sessions,
     currentSessionId,
     messages,
@@ -1611,8 +1615,26 @@ const App: React.FC = () => {
   // File viewer TABS. Was a single object, so every click replaced the open file —
   // losing scroll position, the rendered/raw choice, and any way back without
   // re-finding the link in chat. Each tab now owns its own content and view state.
-  const [fileTabs, setFileTabs] = useState<FileTab[]>([]);
-  const [activeFileTabId, setActiveFileTabId] = useState<string | null>(null);
+  /*
+    **按会话分开**（sessionFileTabs.ts）—— 所有会话的标签都在 `allFileTabs` 这一张表里（按 id 改内容、盘上变化都照旧），
+    每个只归打开它的那条会话（`ownerSessionId`）；预览栏只显示**当前会话**（分屏时 = 获得焦点那一格）名下的那几个，
+    各会话各记自己的当前标签。所以标签的主人就是你正看着的会话 —— 原来切到 B 还挂着 A 开的文件，
+    在 B 里提交批注，改写却在 A 里跑，B 里什么都没发生。
+  */
+  const [allFileTabs, setFileTabs] = useState<FileTab[]>([]);
+  const [activeTabBySession, setActiveTabBySession] = useState<Record<string, string>>({});
+  const fileTabs = useMemo(() => tabsForSession(allFileTabs, currentSessionId), [allFileTabs, currentSessionId]);
+  const activeFileTabId = activeTabOf(allFileTabs, activeTabBySession, currentSessionId);
+  const setActiveTabFor = useCallback((key: string, id: string | null) => {
+    setActiveTabBySession((prev) => withActive(prev, key, id));
+  }, []);
+  /** 切当前会话的标签（点标签、⌘1..9） */
+  const setActiveFileTabId = useCallback((id: string | null) => setActiveTabFor(tabKeyOf(currentSessionId), id), [currentSessionId, setActiveTabFor]);
+  /** 预览栏此刻跟着哪条会话 —— `openFileInApp` 判断要不要把藏着的栏放出来（后台会话开文件不弹） */
+  const fileViewSessionRef = useRef<string | null>(currentSessionId);
+  fileViewSessionRef.current = currentSessionId;
+  const activeTabBySessionRef = useRef<Record<string, string>>({});
+  activeTabBySessionRef.current = activeTabBySession;
   const fileScrollRef = useRef<Record<string, number>>({});   // tabId -> scrollTop
   /** 正在把某个标签滚回原处（见 `restoreScroll`）—— 那期间程序自己滚出来的位置不算数，别记进 `fileScrollRef`。 */
   const scrollRestoreStopRef = useRef<(() => void) | null>(null);
@@ -1622,8 +1644,9 @@ const App: React.FC = () => {
   const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Mirrors of the tab state, so the disk-change listener does not have to be torn
    *  down and re-registered on every tab edit (which would drop events mid-save). */
+  /** 所有会话的标签（不只是当前会话的） */
   const fileTabsRef = useRef<FileTab[]>([]);
-  fileTabsRef.current = fileTabs;
+  fileTabsRef.current = allFileTabs;
   const activeFileTabIdRef = useRef<string | null>(null);
   activeFileTabIdRef.current = activeFileTabId;
   const fileBodyRef = useRef<HTMLDivElement | null>(null);
@@ -1638,7 +1661,17 @@ const App: React.FC = () => {
     setFileBodyNode(node);
   }, []);
   const fileViewer = fileTabs.find((t) => t.id === activeFileTabId) || null;
-  const [fileViewerLoading, setFileViewerLoading] = useState(false);
+  /* 正在读的文件按会话数（后台会话读文件不让你这边的预览栏显示「读取中」）；开回来还没读的当前标签也算 */
+  const [loadingBySession, setLoadingBySession] = useState<Record<string, number>>({});
+  const bumpFileLoading = useCallback((key: string, by: number) => {
+    setLoadingBySession((prev) => {
+      const n = Math.max(0, (prev[key] || 0) + by);
+      const next = { ...prev };
+      if (n) next[key] = n; else delete next[key];
+      return next;
+    });
+  }, []);
+  const fileViewerLoading = !!loadingBySession[tabKeyOf(currentSessionId)] || !!fileViewer?.unread;
   /**
    * 文本文件在不在 comment 模式 —— 默认**关**。关着的时候一个按钮都不渲染，纯粹读文档；开着才出现每行
    * 右边那个 💬 / ✕ 和最下面那块。默认关是因为大多数时候你只是想看一眼。
@@ -2584,17 +2617,27 @@ const App: React.FC = () => {
    *  declared later would hit TDZ and crash the whole tree). */
   const closeFileTab = useCallback((tabId: string) => {
     setFileTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      if (idx < 0) return prev;
-      const next = prev.filter((t) => t.id !== tabId);
-      setActiveFileTabId((current) => {
-        if (current !== tabId) return current;
-        const neighbour = next[idx] || next[idx - 1] || null;
-        return neighbour ? neighbour.id : null;
-      });
-      return next;
+      /* 邻居只在这个标签所属的那条会话里找（sessionFileTabs.closeSessionTab） */
+      const r = closeSessionTab(prev, tabId);
+      if (!r) return prev;
+      setActiveTabBySession((cur) => (cur[r.key] !== tabId ? cur : withActive(cur, r.key, r.neighbour)));
+      return r.tabs;
     });
     delete fileScrollRef.current[tabId];
+  }, []);
+  /** 去掉这些会话名下的全部标签（「✕ 关闭面板」只关当前会话的；会话删除 / 归档时清掉它那份） */
+  const dropTabsOf = useCallback((sessionIds: (string | null | undefined)[]) => {
+    const r = dropSessionsTabs(fileTabsRef.current, activeTabBySessionRef.current, sessionIds);
+    for (const id of r.dropped) delete fileScrollRef.current[id];
+    setFileTabs((prev) => dropSessionsTabs(prev, {}, sessionIds).tabs);
+    setActiveTabBySession((prev) => dropSessionsTabs([], prev, sessionIds).active);
+    setLoadingBySession((prev) => {
+      const keys = sessionIds.map(tabKeyOf).filter((k) => k in prev);
+      if (!keys.length) return prev;
+      const next = { ...prev };
+      for (const k of keys) delete next[k];
+      return next;
+    });
   }, []);
 
   // Open a file inside KiroLex's own viewer (internal "browser") rather than the
@@ -2604,17 +2647,21 @@ const App: React.FC = () => {
   const openFileInApp = useCallback(async (rawPath: string, forSessionId?: string) => {
     const sessionForPath = forSessionId || currentSessionId;
     const p = rawPath.replace(/^file:\/\//, '');
-    /* 你点开了一个文件 = 要看它：藏着的预览栏放出来（启动时把上次的标签开回来那一遍不算） */
-    if (!tabsRestoringRef.current) setFileViewerHidden(false);
+    /*
+      你点开了一个文件 = 要看它：藏着的预览栏放出来。**只在你正看着的会话里开时**才放 —— flow 在后台开的会话
+      （worker、门审阅、重跑）开文件只记在它自己名下，不弹出来（opensInView）。
+    */
+    if (opensInView(sessionForPath, fileViewSessionRef.current, panesRef.current)) setFileViewerHidden(false);
     // Already open -> just focus that tab. Re-reading would throw away the scroll
     // position and the rendered/raw choice the user had set.
     /*
       **同一个文件只开一个标签** —— 实测点同一个 `files/blog-draft-v1.md` 两次开出两个标签：读完之后
       标签的 `path` 被结果里解析好的绝对路径覆盖（`{ ...t, ...result }`），再点那个相对路径就对不上了。
       所以也按"当初点的是什么"（requestedPath）比，并且读 ref 里最新的标签表（两次点击之间可能还没重渲染）。
+      **只在这条会话名下找** —— A 也开着同一个文件，B 里照样另开一个、归 B（改写由 B 来做）。
     */
-    const existing = fileTabsRef.current.find((t) => t.path === p || t.requestedPath === p);
-    if (existing) { setActiveFileTabId(existing.id); return; }
+    const existing = findSessionTab(fileTabsRef.current, sessionForPath, p);
+    if (existing) { setActiveTabFor(tabKeyOf(sessionForPath), existing.id); return; }
 
     // Known non-previewable type: go straight to the system app, no tab flash.
     /*
@@ -2633,11 +2680,12 @@ const App: React.FC = () => {
     setFileTabs((prev) => {
       /* `ownerSessionId`：这份文件从哪条会话打开 —— 审阅的「✓ 确认」就由它改（见 `FileTab.ownerSessionId`） */
       const next = [...prev, { id, path: p, requestedPath: p, content: '', ownerSessionId: sessionForPath || undefined }];
-      // Evict the oldest tab that is not the one we just opened.
-      return next.length > MAX_FILE_TABS ? next.slice(next.length - MAX_FILE_TABS) : next;
+      // Evict the oldest tab that is not the one we just opened -- 只挤同一会话里的（addSessionTab）。
+      return addSessionTab(prev, next[next.length - 1], MAX_FILE_TABS);
     });
-    setActiveFileTabId(id);
-    setFileViewerLoading(true);
+    /* 记成**那条会话**的当前标签 —— 后台会话开文件不动你正看着的这条 */
+    setActiveTabFor(tabKeyOf(sessionForPath), id);
+    bumpFileLoading(tabKeyOf(sessionForPath), 1);
     try {
       // No connected chat required: the file viewer reads local disk, and gating it
       // on a session made the viewer (and the Workspace panel that feeds it) fail
@@ -2656,9 +2704,9 @@ const App: React.FC = () => {
       const message = `⚠️ ${err?.message || t('Could not read the file.')}`;
       setFileTabs((prev) => prev.map((t) => (t.id === id ? { ...t, content: message } : t)));
     } finally {
-      setFileViewerLoading(false);
+      bumpFileLoading(tabKeyOf(sessionForPath), -1);
     }
-  }, [currentSessionId, fileTabs, closeFileTab]);
+  }, [currentSessionId, closeFileTab, setActiveTabFor, bumpFileLoading]);
 
   const setActiveTabRaw = useCallback((raw: boolean) => {
     setFileTabs((prev) => prev.map((t) => (t.id === activeFileTabId ? { ...t, raw } : t)));
@@ -2677,45 +2725,54 @@ const App: React.FC = () => {
       const owner = fileTabsRef.current.find((t) => t.id === tabId)?.ownerSessionId;
       const result = await window.kiroApi.workspaceRead(owner || currentSessionId, filePath);
       setFileTabs((prev) => prev.map((t) => (t.id === tabId
-        ? { ...t, ...result, raw: t.raw, stale: false, gone: false }
+        ? { ...t, ...result, raw: t.raw, stale: false, gone: false, unread: false }
         : t)));
       /* 再推一下 `changedAt`：deck 的预览靠它重取 PDF 和讲稿（文本那侧用的是 content，这一项对它无害） */
       setFileTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, changedAt: Date.now() } : t)));
     } catch (err: any) {
       // Do NOT wipe the content: an unreadable file (mid-write, permissions) is a
       // reason to flag the tab, not to lose what the user was reading.
-      setFileTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, stale: false, gone: true } : t)));
+      /* 开回来还没读过的那种没有"上次读到的内容"可留，说一句为什么是空的 */
+      setFileTabs((prev) => prev.map((x) => (x.id === tabId
+        ? { ...x, stale: false, gone: true, unread: false, ...(x.unread ? { content: `⚠️ ${err?.message || t('Could not read the file.')}` } : {}) }
+        : x)));
     }
   }, [currentSessionId]);
 
   // Tell main which files to watch. Runs whenever the open set changes, and clears the
   // watchers when the panel is closed (an empty list stops everything).
+  /* 所有会话的标签都盯（当前会话的排前面，主进程只盯前 32 个）：别的会话里的文件变了也标上，切回去时再读 */
+  const watchedPaths = [...new Set([...fileTabs, ...allFileTabs].map((t) => t.path))].join('\n');
   useEffect(() => {
-    const paths = fileTabs.map((t) => t.path);
+    const paths = watchedPaths ? watchedPaths.split('\n') : [];
     void window.kiroApi.workspaceWatchFiles?.(currentSessionId, paths).catch(() => {});
-  }, [fileTabs.map((t) => t.path).join('\n'), currentSessionId]);
+  }, [watchedPaths, currentSessionId]);
 
   // Apply a disk change: refresh the visible tab immediately, mark the others stale.
   useEffect(() => {
     const off = window.kiroApi.onWorkspaceFileChanged?.(({ path: changed, exists }) => {
-      const tabs = fileTabsRef.current;
-      const hit = tabs.find((t) => t.path === changed);
-      if (!hit) return;
+      /* 同一个文件可能在好几条会话里各开着一个标签：都要标 */
+      const hits = fileTabsRef.current.filter((t) => t.path === changed);
+      if (!hits.length) return;
+      const ids = new Set(hits.map((t) => t.id));
       if (!exists) {
-        setFileTabs((prev) => prev.map((t) => (t.id === hit.id ? { ...t, gone: true } : t)));
+        setFileTabs((prev) => prev.map((t) => (ids.has(t.id) ? { ...t, gone: true } : t)));
         return;
       }
-      if (hit.id === activeFileTabIdRef.current) void refreshFileTab(hit.id, hit.path);
-      else setFileTabs((prev) => prev.map((t) => (t.id === hit.id ? { ...t, stale: true } : t)));
+      for (const hit of hits) {
+        if (hit.id === activeFileTabIdRef.current) void refreshFileTab(hit.id, hit.path);
+        else setFileTabs((prev) => prev.map((t) => (t.id === hit.id ? { ...t, stale: true } : t)));
+      }
     });
     return () => { off?.(); };
   }, [refreshFileTab]);
 
   // A tab that changed while hidden is re-read the moment it becomes visible.
+  /* 重启后开回来、还没读过的（`unread`）也是这时才读 —— 切会话时当前标签变了也走这里 */
   useEffect(() => {
     if (!activeFileTabId) return;
     const tab = fileTabsRef.current.find((t) => t.id === activeFileTabId);
-    if (tab?.stale) void refreshFileTab(tab.id, tab.path);
+    if (tab?.stale || tab?.unread) void refreshFileTab(tab.id, tab.path);
   }, [activeFileTabId, refreshFileTab]);
 
   // Restore this tab's scroll position after it becomes active (and after its
@@ -2739,34 +2796,17 @@ const App: React.FC = () => {
 
   // Persist WHICH files are open (paths only, plus the raw/rendered choice) so the
   // set survives a restart; content is re-read lazily on first activation.
-  /** 正在把上次的标签一个个开回来 —— 那期间别存：存进去的是开了一半的那几个，reload 一次就少几个标签。 */
-  const tabsRestoringRef = useRef(false);
-  /** 把此刻开着的标签（连同各自的滚动位置）写进 `OPEN_TABS_KEY`。读的是 ref，所以滚动的防抖和关窗前都能直接调。 */
+  /**
+   * 把此刻开着的标签（连同各自的滚动位置）写进 `OPEN_TABS_KEY`。读的是 ref，所以滚动的防抖和关窗前都能直接调。
+   * **按会话分开存**（`serializeSessionTabs`）：每条会话各自的标签、当前标签、原文/渲染、滚动位置（按路径 —— 开回来标签 id 就变了）。
+   */
   const persistOpenTabs = useCallback(() => {
-    if (!tabsRestoredRef.current || tabsRestoringRef.current) return;
+    if (!tabsRestoredRef.current) return;
     try {
-      const tabs = fileTabsRef.current;
       // Shared store, not origin-scoped localStorage -- same reason as the drafts and
       // split sizes: the set of open files was reset on every dev/prod origin switch.
-      if (tabs.length === 0) { uiRemove(OPEN_TABS_KEY); return; }
-      const active = tabs.find((t) => t.id === activeFileTabIdRef.current);
-      uiSet(OPEN_TABS_KEY, JSON.stringify({
-        /*
-          **连同主人会话一起存** ——「你重新加载了之后我之前打开的 comment 侧栏还是会丢」。原来只存路径，
-          开回来时主人就成了"此刻选中的那条"（启动那一刻往往还没有）—— 没有主人，comment 那一侧就只能看，
-          💬 / ✕ 和那些标记全都不见了。
-          **滚动位置也存**（按路径 —— 开回来标签 id 就变了），开回来停在上次看到的那一段。
-        */
-        tabs: tabs.map((t) => {
-          const scroll = Math.round(fileScrollRef.current[t.id] || 0);
-          return {
-            path: t.path, raw: !!t.raw,
-            ...(t.ownerSessionId ? { owner: t.ownerSessionId } : {}),
-            ...(scroll > 0 ? { scroll } : {}),
-          };
-        }),
-        activePath: active?.path || null,
-      }));
+      const raw = serializeSessionTabs(fileTabsRef.current, activeTabBySessionRef.current, (id) => fileScrollRef.current[id] || 0);
+      if (raw === null) uiRemove(OPEN_TABS_KEY); else uiSet(OPEN_TABS_KEY, raw);
     } catch {}
   }, []);
   /* 关窗口 / 刷新前补写一次 —— 滚动的防抖那一下可能还没到点 */
@@ -2783,55 +2823,56 @@ const App: React.FC = () => {
       **开回来之前一律不存** ——「我明明跟你说刷新之后仍然要记录已经打开的 review 侧栏并重新打开，为什么这个功能没实现」。
       这个 effect 声明在"开回来"那个前面，同一次挂载里**先跑**：那一刻一个标签都还没开（`fileTabs` 是空的），
       于是走到下面 `uiRemove` —— 把存着的那份标签单子删了，紧接着"开回来"去读，读到的是空。每次刷新都是这样。
-      所以等"开回来"那一遍跑过（`tabsRestoredRef`）、并且开完（`tabsRestoringRef`）再存。
+      所以等"开回来"那一遍跑过（`tabsRestoredRef`）再存。
     */
     persistOpenTabs();
-  }, [fileTabs, fileViewer?.path, persistOpenTabs]);
+  }, [allFileTabs, activeTabBySession, persistOpenTabs]);
 
   // Re-open last session's tabs on mount. This used to wait for `currentSessionId`
   // because workspaceRead demanded a connected chat; it no longer does, so the tabs
   // come back immediately instead of only after a backend happens to attach.
+  /*
+    **每条会话各自开回来**（`parseSavedSessionTabs` / `restoreSessionTabs`）。旧格式（只有一份）按各自的主人分到对应会话下，
+    没有主人的归**启动时的当前会话**（`currentSessionId` 一开始就是上次那条，见 useAcp 的 `kirolex-last-session`）。
+    开回来的标签先不读文件，切到它时才读（`unread`）—— 不再一个个 `openFileInApp`，也就不会把藏着的预览栏弹出来。
+  */
   const tabsRestoredRef = useRef(false);
   useEffect(() => {
     if (tabsRestoredRef.current) return;
     tabsRestoredRef.current = true;
-    let saved: { tabs?: { path: string; raw?: boolean; owner?: string; scroll?: number }[]; activePath?: string | null } | null = null;
-    try { saved = JSON.parse(uiGet(OPEN_TABS_KEY) || 'null'); } catch {}
-    const list = (saved?.tabs || []).filter((t) => t && t.path);
-    if (!list.length) return;
-    tabsRestoringRef.current = true;
-    (async () => {
-      try {
-        for (const t of list.slice(0, MAX_FILE_TABS)) await openFileInApp(t.path, t.owner || ownerFromPath(t.path));
-      } finally {
-        tabsRestoringRef.current = false;
-      }
-      /*
-        存下的滚动位置挂回**新的**标签 id 上（旧存档没有这一项 = 顶部）。当前标签靠下面那一推马上滚，
-        其余的切过去时由"切标签滚回原处"那个 effect 滚。用 `setFileTabs` 拿最新的标签表 —— ref 要等重渲染才更新。
-      */
-      setFileTabs((prev) => {
-        for (const tab of prev) {
-          const savedTab = list.find((x) => x.path === tab.path || x.path === tab.requestedPath);
-          const scroll = savedScrollOf(savedTab);
-          if (scroll > 0 && !fileScrollRef.current[tab.id]) fileScrollRef.current[tab.id] = scroll;
-        }
-        return prev;
-      });
-      setScrollRestoreTick((n) => n + 1);
-      const active = saved?.activePath;
-      if (active) {
-        setFileTabs((prev) => {
-          const hit = prev.find((t) => t.path === active);
-          if (hit) setActiveFileTabId(hit.id);
-          return prev.map((t) => {
-            const savedTab = (saved?.tabs || []).find((x) => x.path === t.path);
-            return savedTab?.raw ? { ...t, raw: true } : t;
-          });
-        });
-      }
-    })();
-  }, [currentSessionId, openFileInApp]);
+    const saved = parseSavedSessionTabs(uiGet(OPEN_TABS_KEY), currentSessionId);
+    const restored = restoreSessionTabs(saved, () => `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, MAX_FILE_TABS);
+    if (!restored.tabs.length) return;
+    /* 存下的滚动位置挂回**新的**标签 id 上（旧存档没有这一项 = 顶部）；当前标签靠下面那一推滚，其余的切过去时滚 */
+    for (const [id, top] of Object.entries(restored.scroll)) if (!fileScrollRef.current[id]) fileScrollRef.current[id] = top;
+    setFileTabs((prev) => [...restored.tabs, ...prev]);
+    setActiveTabBySession((prev) => ({ ...restored.active, ...prev }));
+    setScrollRestoreTick((n) => n + 1);
+  }, [currentSessionId]);
+
+  /*
+    **会话被删除或归档 → 清掉它那份标签**（连同存档里的，下面的存盘 effect 跟着写）。比的是会话列表前后两次：
+    刚才还在、现在不见了或者刚被归档的那几条（`goneSessionIds`）。
+  */
+  /*
+    **换了 id 的不算删除** —— 复制 / 分叉出来的 `pending_` 会话发第一条消息时建出真 id，列表里那一行的 id 被换掉
+    （`realIdForPending`）：它的标签、当前标签（滚动位置按标签 id 记，跟着走）和没提交的批注草稿都挪到真 id 名下。
+  */
+  const realIdForPendingRef = useRef(realIdForPending);
+  realIdForPendingRef.current = realIdForPending;
+  const seenSessionsRef = useRef(sessions);
+  useEffect(() => {
+    const gone = goneSessionIds(seenSessionsRef.current, sessions);
+    seenSessionsRef.current = sessions;
+    if (!gone.length) return;
+    const { renamed, removed } = splitGoneSessions(gone, (id) => realIdForPendingRef.current(id), sessions);
+    for (const [from, to] of renamed) {
+      moveReviewMarks(from, to);
+      setFileTabs((prev) => moveSessionTabs(prev, {}, from, to).tabs);
+      setActiveTabBySession((prev) => moveSessionTabs([], prev, from, to).active);
+    }
+    if (removed.length) dropTabsOf(removed);
+  }, [sessions, dropTabsOf]);
 
   // ⌘/Ctrl+W closes the active file tab, ⌘/Ctrl+1..9 jumps to the Nth. Only while
   // the panel is open, so these never steal the shortcut from the rest of the app.
@@ -5670,7 +5711,8 @@ const App: React.FC = () => {
                     📂 {t('Open location')}
                   </button>
                 )}
-                <button className="settings-close" onClick={() => { setFileTabs([]); setActiveFileTabId(null); setFileViewerLoading(false); }} title={t('Close panel')}>
+                {/* 只关**当前会话**的标签 —— 别的会话开着的各自留着 */}
+                <button className="settings-close" onClick={() => dropTabsOf([currentSessionId])} title={t('Close panel')}>
                   <IconClose size={16} />
                 </button>
               </div>
@@ -5771,12 +5813,12 @@ const App: React.FC = () => {
                     binary（它就是个 zip），落到下面就是一句「无法预览」。转换、缓存、讲稿都在主进程
                     （preview:deck）；没有 LibreOffice 时 ReviewPane 自己把缺什么、怎么装摆出来。
 
-                    「✓ 确认」和提交都走 ownerSessionId —— **打开这份文件的那条会话**，不是此刻选中的那条。
-                    key 带路径：换标签页时意见和草稿都是那一份文件自己的，不串。
+                    「✓ 确认」和提交都走 ownerSessionId —— **打开这份文件的那条会话**（预览栏按会话分开，它就是此刻选中的那条）。
+                    key 用标签 id（= 这条会话 + 这份文件）：换标签页、换会话时意见和草稿都是那个标签自己的，不串。
                   */}
                   {isDeckPath(fileViewer.path) ? (
                     <ReviewPane
-                      key={fileViewer.path}
+                      key={fileViewer.id}
                       path={fileViewer.path}
                       sessionId={fileViewer.ownerSessionId}
                       /* 文件在盘上变了（会话改完 pptx、或者你点了 ⟳ 刷新）就重取预览 */
@@ -5804,8 +5846,8 @@ const App: React.FC = () => {
                       */}
                       {isReviewableText(fileViewer.path) && !fileViewerRaw && !fileViewer.truncated && commenting ? (
                         <ReviewPane
-                          /* key 带路径：换标签页时意见、草稿都是那一份文件自己的，不串 */
-                          key={fileViewer.path}
+                          /* key 用标签 id（= 这条会话 + 这份文件）：换标签页、换会话时意见、草稿都是那个标签自己的，不串 */
+                          key={fileViewer.id}
                           path={fileViewer.path}
                           text={fileViewer.content}
                           markdown={isMarkdownPath(fileViewer.path)}

@@ -61,7 +61,7 @@ describe('模拟 reload：原来那一次还在跑，再提交同一条 → 只�
 describe('接线', () => {
   test('ReviewPane：打开时先把"上次没做完"的全都记成可沿用（跟着标记落盘），再问主进程把写完 / 答了却没做成的摘掉；enqueue 先看能不能用回原来的 ticket', () => {
     assert.match(PANE, /const carried = resumableFrom\(initialMarks\.interruptedTickets, new Set\(Object\.values\(initialMarks\.interruptedTickets\)\)/);
-    assert.match(PANE, /const all = \{ \.\.\.initialMarks\.retryTickets, \.\.\.carried \};\s*\n\s*if \(Object\.keys\(all\)\.length\) retryTicketsByPath\.set\(path, all\);/);
+    assert.match(PANE, /const all = \{ \.\.\.initialMarks\.retryTickets, \.\.\.carried \};\s*\n\s*if \(Object\.keys\(all\)\.length\) retryTicketsByPath\.set\(sessionId, path, all\);/);
     assert.match(PANE, /window\.kiroApi\.reviewTicketsStatus\?\.\(tickets\)\.then\(\(status\) => \{\s*\n\s*const drop = Object\.entries\(byTicket\)\.filter\(\(\[, t\]\) => !reusableAfterReload\(status\?\.\[t\]\)\)/);
     const at = PANE.indexOf('const enqueue = (kind:');
     const body = PANE.slice(at, at + 1200);
@@ -147,18 +147,18 @@ describe('接线：失败路径记下 ticket，enqueue 用得上，跟着标记�
     assert.match(PANE, /return trackRetry\(input\.ticket, await window\.kiroApi\.reviseInSession\?\.\(input\)\);/);
     assert.match(PANE, /return trackRetry\(input\.ticket, await window\.kiroApi\.deckReviseSlideText\?\.\(input\)\);/);
     assert.match(PANE, /if \(res\?\.retrySame && ticket\) retrySameTickets\.add\(ticket\);/);
-    assert.match(PANE, /const fail = \(why: string\) => \{\s*\n\s*rememberRetry\(path, failKey, instruction, ticket\);/);
-    assert.match(PANE, /rememberRetry\(path, 'whole', note, ticket\);/);
-    assert.match(PANE, /const fail = \(why: string\) => \{ rememberRetry\(path, key, instruction, ticket\);/);
+    assert.match(PANE, /const fail = \(why: string\) => \{\s*\n\s*rememberRetry\(sessionId, path, failKey, instruction, ticket\);/);
+    assert.match(PANE, /rememberRetry\(sessionId, path, 'whole', note, ticket\);/);
+    assert.match(PANE, /const fail = \(why: string\) => \{ rememberRetry\(sessionId, path, key, instruction, ticket\);/);
   });
   test('takeResumable 只看不摘；做成了 / 答了却没做成才摘（enqueue 跑完时）；落盘 / 读回都带 retryTickets', () => {
     const at = PANE.indexOf('const takeResumable = (key: string, text: string)');
     const body = PANE.slice(at, at + 400);
-    assert.match(body, /return resumableTicket\(retryTicketsByPath\.get\(path\) \|\| \{\}, key, text\);/);
+    assert.match(body, /return resumableTicket\(retryTicketsByPath\.get\(sessionId, path\) \|\| \{\}, key, text\);/);
     assert.doesNotMatch(body, /delete /, '取走时不能摘：这次重试又没做成时下次还得是这张');
-    assert.match(PANE, /if \(ok \|\| finalTickets\.delete\(ticket\)\) \{\s*\n\s*const cur = retryTicketsByPath\.get\(path\);\s*\n\s*if \(cur\) retryTicketsByPath\.set\(path, forgetRetryTicket\(cur, ticket\)\);/);
+    assert.match(PANE, /if \(ok \|\| finalTickets\.delete\(ticket\)\) \{\s*\n\s*const cur = retryTicketsByPath\.get\(sessionId, path\);\s*\n\s*if \(cur\) retryTicketsByPath\.set\(sessionId, path, forgetRetryTicket\(cur, ticket\)\);/);
     assert.match(PANE, /else if \(ticket && res && !res\.ok && !res\.cancelled && res\.error\) finalTickets\.add\(ticket\);/);
-    assert.match(PANE, /\{ retryTickets: retryTicketsByPath\.get\(path\) \}/);
+    assert.match(PANE, /\{ retryTickets: retryTicketsByPath\.get\(sessionId, path\) \}/);
     assert.match(PANE, /return \{ drafts, dropped, whole: String\(saved\.whole \|\| ''\), order, interrupted, interruptedTickets, retryTickets \};/);
   });
 });
@@ -304,7 +304,7 @@ describe('没做成的意见挪了行号之后再提交：还是原来那张 tic
 
   test('接线：writeBack 挪标记时也挪 retryTicketsByPath；loadMarks 读回来时按原文重新对行号', () => {
     const at = PANE.indexOf('remapReviewLines(path, patch.keep);');
-    assert.match(PANE.slice(at, at + 400), /const r = retryTicketsByPath\.get\(path\); if \(r\) retryTicketsByPath\.set\(path, remapResumable\(r, patch\.keep\)\);/);
+    assert.match(PANE.slice(at, at + 400), /retryTicketsByPath\.updatePath\(path, \(r\) => remapResumable\(r, patch\.keep\)\);/);
     const lm = PANE.slice(PANE.indexOf('export function loadMarks('), PANE.indexOf('export function loadMarks(') + 3500);
     assert.match(lm, /for \(const \[k, v\] of Object\.entries\(saved\.retryTickets \|\| \{\}\)\) \{\s*\n\s*const nk = rekey\(k\);/);
   });
@@ -362,7 +362,7 @@ describe('deck 一页版面文字的改写（deck:revise-slide-text）：失败�
     const at = PANE.indexOf('const queueSlide = ');
     const body = PANE.slice(at, at + 2200);
     assert.match(body, /await slideVia\(\{ sessionId: sessionId!, filePath: path, page, note: instruction, ticket \}\);/);
-    assert.match(body, /rememberRetry\(path, String\(page\), instruction, ticket\);/);
+    assert.match(body, /rememberRetry\(sessionId, path, String\(page\), instruction, ticket\);/);
     assert.match(body, /\{ key: String\(page\), text: instruction \}\);/);
     assert.equal((PANE.match(/window\.kiroApi\.deckReviseSlideText\?\.\(/g) || []).length, 1, '只剩 slideVia 里那一处');
   });

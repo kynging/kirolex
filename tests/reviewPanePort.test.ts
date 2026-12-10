@@ -229,7 +229,8 @@ test('重启后恢复：comment 标记按文件存、按原文重新对位；侧
   const SD = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/SettingsDialog.tsx'), 'utf8');
   assert.ok(R.includes("return !raw || JSON.parse(raw)?.[RESTORE_SETTING_KEY] !== false;"), '默认开');
   assert.ok(R.includes('if (on && value !== null) uiSet(key, value); else uiRemove(key);'), '关着只活过 reload');
-  assert.ok(RV.includes('const m = loadMarks(path, isDeck ? null : text);'));
+  /* 按（会话, 文件）存（reviewMarksKey.ts）：同一文件在两条会话里各开一个标签，草稿各是各的 */
+  assert.ok(RV.includes('const m = loadMarks(path, isDeck ? null : text, sessionId);'));
   assert.ok(RV.includes('if (b.kind !== \'line\' || b.text !== want) continue;'), '按原文找它现在在哪一行');
   assert.ok(SB.includes('restoreSet(COLLAPSED_KEY, JSON.stringify([...collapsed]));'));
   assert.ok(APP.includes("useState(() => restoreGet('kirolex-sidebar-hidden') === '1')"));
@@ -266,11 +267,14 @@ test('两侧的折叠按钮一样大、一直看得见；右侧是贴边的按�
 });
 
 test('reload 之后 comment 侧栏还在：标签连同主人会话一起存、一起开回来；开回来的过程中不存半截', () => {
-  assert.ok(APP.includes('...(t.ownerSessionId ? { owner: t.ownerSessionId } : {}),'));
-  /* 滚动位置按路径一起存（开回来停在原处，见 tabScroll.ts） */
-  assert.ok(APP.includes('...(scroll > 0 ? { scroll } : {}),'));
-  assert.ok(APP.includes('await openFileInApp(t.path, t.owner || ownerFromPath(t.path));'));
-  assert.ok(APP.includes('if (!tabsRestoredRef.current || tabsRestoringRef.current) return;'));
+  /* 按会话分开存（sessionFileTabs.ts）：主人就是存档里的会话键；滚动位置按路径一起存（开回来停在原处，见 tabScroll.ts） */
+  const F = fs.readFileSync(path.join(process.cwd(), 'src/renderer/sessionFileTabs.ts'), 'utf8');
+  assert.ok(F.includes('const key = tabKeyOf(t.ownerSessionId);'));
+  assert.ok(F.includes('...(scroll > 0 ? { scroll } : {}),'));
+  /* 开回来时主人：存档的会话键；旧格式按 owner，没有 owner 的归启动时的当前会话 */
+  assert.ok(F.includes("...(key ? { ownerSessionId: key } : {}),"));
+  assert.ok(APP.includes('const saved = parseSavedSessionTabs(uiGet(OPEN_TABS_KEY), currentSessionId);'));
+  assert.ok(APP.includes('if (!tabsRestoredRef.current) return;'));
   const m = /export function ownerFromPath[\s\S]*?const m = (\/.*\/)\.exec/.exec(APP);
   assert.ok(m, 'ownerFromPath 在');
   const re = eval(m![1]);
@@ -293,7 +297,8 @@ test('写完的标记有 ✎ 修改按钮；预览栏能藏起来（标签留着
   assert.ok(RV.includes("title={t('Edit this mark')} onClick={reopen}>✎</button>"));
   assert.ok(APP.includes('if (previewHidden) { setFileViewerHidden(false); setPanelPins((p) => ({ ...p, previewAt: winWidth })); }'));
   assert.ok(APP.includes('else setFileViewerHidden(true);'));
-  assert.ok(APP.includes('if (!tabsRestoringRef.current) setFileViewerHidden(false);'));
+  /* 点开文件放出来 —— 只在你正看着的会话（分屏时屏上那几格）里开时；开回上次的标签不走这里 */
+  assert.ok(APP.includes('if (opensInView(sessionForPath, fileViewSessionRef.current, panesRef.current)) setFileViewerHidden(false);'));
   assert.ok(APP.includes("restoreSet('kirolex-fileviewer-hidden', fileViewerHidden ? '1' : null);"));
 });
 
@@ -312,7 +317,9 @@ test('排着的改写在会话的队列旁边看得见、能取消；取消按 t
 
 test('提交了还没写完的照标记存着：窗口 reload / 重启回来时放回去，说一句"上次没做完"', () => {
   assert.ok(RV.includes('interrupted.push(k);'));
-  assert.ok(RV.includes("}, [draftLive, dropped, wholeDraft, markOrder, path, jobs]);"));
+  assert.ok(RV.includes("}, [draftLive, dropped, wholeDraft, markOrder, path, jobs, sessionId]);"));
+  /* 只把这条会话自己提交的当成"没做完"存进它的草稿 */
+  assert.ok(RV.includes('for (const j of ownReviewJobs(jobs, sessionId)) {'));
   assert.ok(RV.includes("initialMarks.interrupted.map((k) => [k, t('The last submission didn\\'t finish (interrupted by a window reload or restart). The marks are back; submit again.')]),"));
   /* 每一类都带着自己的标记形状 */
   for (const s of ["{ key, text: instruction }", "{ key: `drop:${anchor}`, text: '' }", "{ key: 'whole', text: note }", "{ key: String(page), text: instruction }"]) {
@@ -370,11 +377,16 @@ test('队列状态和串行链、正文都按文件记（不按 pane）：pane �
   assert.ok(RV.includes('const base = currentText();'));
   assert.ok(!RV.includes('const base = textRef.current;'));
   /* 还活着的那些不算 interrupted，也不放回标记 */
-  assert.ok(RV.includes('const live = new Set(liveReviewItems(path).filter((i) => i.persist?.key).map((i) => liveMarkKey(i)));'));
+  assert.ok(RV.includes('const live = new Set(ownReviewJobs(liveReviewItems(path), sessionId).filter((i) => i.persist?.key).map((i) => liveMarkKey(i)));'));
   /* 后台那条的 setter 落到此刻挂着的 pane 上 */
-  assert.ok(RV.includes('const livePane = (): PaneApi => paneApis.get(path) ?? own;'));
+  /* 按（会话, 文件）找 pane —— A 提交的那条跑完不会把草稿放回到 B 开着的同一文件上 */
+  assert.ok(RV.includes('const markKey = marksKeyOf(sessionId, path);'));
+  assert.ok(RV.includes('const livePane = (): PaneApi => paneApis.get(markKey) ?? own;'));
 });
 
 test('刷新之后标签（review 侧栏）开回来：开回来之前不存（原来先跑的那次存把单子删了）', () => {
-  assert.ok(APP.includes('if (!tabsRestoredRef.current || tabsRestoringRef.current) return;'));
+  assert.ok(APP.includes('if (!tabsRestoredRef.current) return;'));
+  /* 存盘 effect 声明在"开回来"那个前面 */
+  const persistAt = APP.indexOf('  }, [allFileTabs, activeTabBySession, persistOpenTabs]);');
+  assert.ok(persistAt > 0 && persistAt < APP.indexOf('const tabsRestoredRef = useRef(false);'));
 });
