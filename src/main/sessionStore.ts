@@ -7,7 +7,7 @@ import { isAdvancedOnly, isAdvancedOnlyProject } from './advancedOnly.ts';
 import { projectDirName } from './projectStore.ts';
 import { logger } from './logger.ts';
 import { lagPhases, yieldToLoop } from './mainLag.ts';
-import { parseTranscriptText, parseTranscriptTextChunked } from './transcriptParse.ts';
+import { parseTranscriptText, parseTranscriptTextChunked, userLineAlreadyInTranscript } from './transcriptParse.ts';
 import { carryReplyMarks, completedReplyInText, messageIdStatusInText, type MessageIdStatus } from './promptDedupe.ts';
 import { carryBackendAnchors, remapAnchorsToFork } from './editFork.ts';
 import { planTranscriptRewrite } from './transcriptRewrite.ts';
@@ -803,6 +803,11 @@ export function appendMessage(id: string, msg: StoredMessage): void {
   if (isAdvancedOnlySession(id)) return;   // advanced 的 transcript 不追加
   if (refuseResurrect(id, 'appendMessage')) return;   // 删掉的会话：不追加（目录不在的话追加会把它建回来）
   ensureDir(id);
+  /* 同 id 的用户消息已经在盘上了（重发 / 重试复用了原 id）：不再追加第二行 —— 读出来两条同 id 会让界面 key 冲突、残留到别的会话（transcriptParse.ts） */
+  if (userMessageOnDisk(id, msg)) {
+    logger.warn('transcript', `append skipped sessionId=${id} messageId=${msg.id}: 同 id 的用户消息已经在 transcript 里，不再追加第二行`);
+    return;
+  }
   fs.appendFileSync(transcriptPath(id), JSON.stringify(msg) + '\n');
   const rec = readRecord(id);
   if (!rec) return;
@@ -812,6 +817,14 @@ export function appendMessage(id: string, msg: StoredMessage): void {
   if (moved) rec.lastActivityAt = at;
   writeRecord(rec); // bump updatedAt
   if (moved) notifyActivity(id, at!);
+}
+
+/** 这一行是用户消息、而同 id 的用户消息已经在 transcript 里（`userLineAlreadyInTranscript`）。读不到文件就当不在。 */
+function userMessageOnDisk(id: string, msg: StoredMessage): boolean {
+  if (msg?.role !== 'user' || msg.mergeIntoMessageId || msg.usageForMessageId) return false;
+  let raw = '';
+  try { raw = fs.readFileSync(transcriptPath(id), 'utf-8'); } catch { return false; }
+  return userLineAlreadyInTranscript(raw, msg);
 }
 
 /** 最近活跃变了 —— index.ts 注入，推给渲染层（`session:activity`）；侧栏只跟着这个推送排，不自己算 */

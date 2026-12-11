@@ -1583,6 +1583,11 @@ button, input, select, textarea {
   display: contents;
 }
 
+/* 一条会话的整份消息列表：key 跟着会话 id，切会话整体重挂；同样不参与布局。 */
+.chat-session-list {
+  display: contents;
+}
+
 .message {
   margin-bottom: 20px;
   width: var(--chat-col-width);

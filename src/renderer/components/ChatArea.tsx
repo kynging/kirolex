@@ -61,6 +61,7 @@ import { useSessionNotice, noteSessionLocally } from '../hooks/useSessionNotice'
 import 'highlight.js/styles/github-dark.css';
 import type { Message, AttachedFile, QueuedMessage, ToolCall, PlanEntry, FileDiff, McpUnavailableView } from '../App';
 import { userTurnBubbles } from '../steerSplit';
+import { uniqueKeys } from '../uniqueKeys';
 import { isControlMessageId } from '../../main/controlSessions';
 import { sessionSegments, type ReplyWaitBadge } from '../../main/sessionCalls';
 import { foreignDraftText, queueCardView } from '../foreignMessages';
@@ -6094,6 +6095,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     ? renderGroups.slice(renderGroups.length - windowSize)
     : renderGroups;
   const hiddenGroupCount = renderGroups.length - visibleGroups.length;
+  /* 每一组的 key（会话 id + 这一组的 id），重复的加序号 —— 兄弟 key 重复时 React 会漏删节点、残留到别的会话（uniqueKeys.ts） */
+  const visibleKeys = uniqueKeys(visibleGroups.map((group) => `${currentSessionId ?? 'none'}:${group.kind === 'assistant' ? group.segments[group.segments.length - 1].id : groupAnchorId(group)}`));
 
   /*
     把上次离开时的锚点滚回原偏移（待恢复状态由切会话那个 effect 立起来）。
@@ -6699,12 +6702,17 @@ ${t('Click to see what it is doing')}`}
           </button>
         )}
 
-        {visibleGroups.map((group) => (
+        {/*
+          消息列表**按会话整体重挂**：容器的 key 跟着会话 id 变，切会话时整个容器（连同里面万一漏删的节点）一起卸掉 ——
+          「切会话后别的会话的消息残留在聊天区」。display: contents，不占版面；滚动容器照旧是外面的 .chat-messages。
+        */}
+        <div className="chat-session-list" key={`list:${currentSessionId ?? 'none'}`}>
+        {visibleGroups.map((group, gi) => (
           /* 外面这层 display: contents，不占版面；只给「切会话回到原位置」标出这一组是哪条消息（groupAnchorId）。 */
           <div
             className="chat-anchor"
             data-anchor-id={groupAnchorId(group)}
-            key={`${currentSessionId ?? 'none'}:${group.kind === 'assistant' ? group.segments[group.segments.length - 1].id : groupAnchorId(group)}`}
+            key={visibleKeys[gi]}
           >
           {/*
             清空那条**画成分界线**，不画成用户气泡：一个写着 `/clear` 的气泡说不出
@@ -6777,6 +6785,7 @@ ${t('Click to see what it is doing')}`}
           ))}
           </div>
         ))}
+        </div>
 
         {/* 等待提示卡：那条提示还没进列表（这一轮正在流式输出时提示先攒着，插在中间会把回复拆成两段）—— 跟在回复后面画 */}
         {pendingCard && !livePendingId && <PendingSwitchCard {...pendingCard} />}
