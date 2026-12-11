@@ -262,7 +262,7 @@ describe('在界面上加/改/删一台远端', () => {
     }
     assert.match(P, /remoteSave:/);
     assert.match(P, /remoteTest:/);
-    assert.match(SD, /<RemoteSettings startNew=\{newMachinePending\} \/>/);
+    assert.match(SD, /<RemoteSettings startNew=\{newMachinePending\} startLocal=\{localMachinePending\} \/>/);
   });
 
   test('「测试连接」用的是**同一个**预检判据，不是另写一套', () => {
@@ -811,8 +811,35 @@ describe('私钥/端口不能在来回传的路上丢掉', () => {
     assert.equal(defaultPick([{ id: 'a' }, { id: 'b' }]), 'a', '老配置没有 editedAt：新列表第一台');
     /* 设置页真的用它，而不是原来那句「第一台，没有就新建」 */
     const RS = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/RemoteSettings.tsx'), 'utf8');
-    assert.match(RS, /: defaultPick\(list\);/);
+    assert.match(RS, /: openingPick\(list, keep\);/);
     assert.doesNotMatch(RS, /list\[0\]\?\.id \|\| NEW/);
+  });
+
+  /* 「打开 设置 → 机器 → 本机」原来只打开机器页，有远端时落在最近编辑的那台远端上 —— 按钮上写的和打开的不一致 */
+  test('从「打开 设置 → 机器 → 本机」进去：有远端也选中本机；别的入口仍是原来的默认选择', async () => {
+    const { openingPick, LOCAL } = await import('../src/renderer/remotePick.ts');
+    const remotes = [{ id: 'a', editedAt: 5 }, { id: 'b', editedAt: 9 }];
+    assert.equal(openingPick(remotes, LOCAL), LOCAL, '点名要本机：有远端也是本机');
+    assert.equal(openingPick(remotes), 'b', '不点名：还是最近编辑的那台');
+    assert.equal(openingPick(remotes, 'a'), 'a', '重新加载时留在原来那台');
+    assert.equal(openingPick(remotes, 'gone'), 'b', '原来那台被删了：回到默认');
+    assert.equal(openingPick([], LOCAL), LOCAL);
+    /* 接线：按钮 → App → SettingsDialog → RemoteSettings 首次加载 reload(LOCAL) */
+    const A = fs.readFileSync(path.join(process.cwd(), 'src/renderer/App.tsx'), 'utf8');
+    const open = A.slice(A.indexOf('const openLocalMachineSettings = useCallback('), A.indexOf('}, []);', A.indexOf('const openLocalMachineSettings = useCallback(')));
+    assert.match(open, /setSettingsTab\('machines'\);/);
+    assert.match(open, /setSettingsLocalMachine\(true\);/);
+    assert.match(A, /onClick=\{openLocalMachineSettings\}>\{t\('Open Settings → Machines → This machine'\)\}/);
+    assert.match(A, /startLocalMachine=\{settingsLocalMachine\}/);
+    assert.match(A, /useEffect\(\(\) => \{ if \(!showSettings\) setSettingsLocalMachine\(false\); \}, \[showSettings\]\);/, '关掉设置就清掉，齿轮 / 添加机器入口不受影响');
+    assert.equal((A.match(/setSettingsLocalMachine\(true\)/g) || []).length, 1, '只有这一个入口点名要本机');
+    const D = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/SettingsDialog.tsx'), 'utf8');
+    assert.match(D, /startLocalMachine\?: boolean;/);
+    assert.match(D, /useState\(!!startLocalMachine\)/);
+    assert.match(D, /startLocal=\{localMachinePending\}/);
+    const RS = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/RemoteSettings.tsx'), 'utf8');
+    assert.match(RS, /void reload\(startNew \? NEW : startLocal \? LOCAL : undefined\)/);
+    assert.match(RS, /if \(next === LOCAL\) \{ setDraft\(null\);/);
   });
 
   test('存一条会盖上 editedAt，读回来还在', async () => {
@@ -1159,9 +1186,9 @@ describe('切换一条已有会话的机器', () => {
     const D = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/SettingsDialog.tsx'), 'utf8');
     assert.match(D, /startNewMachine\?: boolean;/);
     assert.match(D, /useState\(!!startNewMachine\)/);
-    assert.match(D, /<RemoteSettings startNew=\{newMachinePending\} \/>/);
+    assert.match(D, /<RemoteSettings startNew=\{newMachinePending\} startLocal=\{localMachinePending\} \/>/);
     const RS = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/RemoteSettings.tsx'), 'utf8');
-    assert.match(RS, /useEffect\(\(\) => \{ void reload\(startNew \? NEW : undefined\); \}, \[\]\);/);
+    assert.match(RS, /useEffect\(\(\) => \{ void reload\(startNew \? NEW : startLocal \? LOCAL : undefined\); \}, \[\]\);/);
     assert.match(RS, /if \(next === NEW\) \{ setDraft\(\{ \.\.\.EMPTY \}\); savedSig\.current = sig\(\{ \.\.\.EMPTY \}\); return; \}/);
   });
 

@@ -261,7 +261,7 @@ describe('设置分页 + 文案', () => {
        「+ 添加机器」要直接落到机器页。 */
     assert.match(D, /useState<SettingsTab>\(initialTab \|\| 'appearance'\)/);
     assert.match(D, /initialTab\?: SettingsTab;/);
-    assert.match(D, /\{tab === 'machines' && <RemoteSettings startNew=\{newMachinePending\} \/>\}/);
+    assert.match(D, /\{tab === 'machines' && <RemoteSettings startNew=\{newMachinePending\} startLocal=\{localMachinePending\} \/>\}/);
     for (const id of ids.slice(1)) {
       assert.ok(
         D.includes(`{tab === '${id}' && (`) || D.includes(`{tab === '${id}' && <`),

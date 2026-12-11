@@ -23,6 +23,8 @@ interface SettingsDialogProps {
   initialTab?: SettingsTab;
   /** 机器页一打开就停在「+ 添加一台机器…」（侧栏右键「运行位置 → ＋ 添加机器…」）。不传 = 和以前一样。 */
   startNewMachine?: boolean;
+  /** 机器页一打开就选中「本机」（「打开 设置 → 机器 → 本机」）。不传 = 和以前一样（有远端时是最近编辑的那台）。 */
+  startLocalMachine?: boolean;
   settings: Settings;
   onChange: (settings: Settings) => void;
   onClose: () => void;
@@ -152,6 +154,7 @@ const TABS: Array<{ id: SettingsTab; label: string }> = [
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   initialTab,
   startNewMachine,
+  startLocalMachine,
   settings,
   onChange,
   onClose,
@@ -171,7 +174,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [tab, setTab] = useState<SettingsTab>(initialTab || 'appearance');
   /* 「直接进入添加新机器」只管这一次打开：切到别的页再回来就是平常的机器页（不再给一张空表） */
   const [newMachinePending, setNewMachinePending] = useState(!!startNewMachine);
-  useEffect(() => { if (tab !== 'machines') setNewMachinePending(false); }, [tab]);
+  const [localMachinePending, setLocalMachinePending] = useState(!!startLocalMachine);
+  useEffect(() => { if (tab !== 'machines') { setNewMachinePending(false); setLocalMachinePending(false); } }, [tab]);
   const [capInfo, setCapInfo] = useState<{ cap: number; auto: number; overridden: boolean } | null>(null);
   const [capInput, setCapInput] = useState('');
   // Wedge-interrupt threshold in seconds. '' while loading, '0' = never interrupt.
@@ -376,7 +380,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             （「我还是没有找到配置远程服务器的地方」）—— 那是在跟布局较劲。
             分页之后它自己一页，顺序不再是稀缺资源。
           */}
-          {tab === 'machines' && <RemoteSettings startNew={newMachinePending} />}
+          {tab === 'machines' && <RemoteSettings startNew={newMachinePending} startLocal={localMachinePending} />}
           {tab === 'machines' && <ForwardMcpSettings />}
           {tab === 'machines' && <AgentProfileSettings />}
 

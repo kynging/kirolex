@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { DEFAULT_SSM_USER, DEFAULT_WORKDIR, LOCAL, connectionKey, defaultPick, joinSshHost, machineOptionText, splitSshHost, switchVia } from '../remotePick.ts';
+import { DEFAULT_SSM_USER, DEFAULT_WORKDIR, LOCAL, connectionKey, joinSshHost, machineOptionText, openingPick, splitSshHost, switchVia } from '../remotePick.ts';
 import { notifyRemoteTargetsChanged } from '../hooks/useRemoteTargets.ts';
 import { useT } from '../hooks/useLang';
 import { EngineStatusPanel } from './EngineStatusPanel';
@@ -479,8 +479,11 @@ export const ConnectionFields: React.FC<{
   );
 };
 
-/** `startNew`：打开时直接停在「+ 添加一台机器…」、给一张空表（侧栏右键「运行位置 → ＋ 添加机器…」）。 */
-export const RemoteSettings: React.FC<{ startNew?: boolean }> = ({ startNew }) => {
+/**
+ * `startNew`：打开时直接停在「+ 添加一台机器…」、给一张空表（侧栏右键「运行位置 → ＋ 添加机器…」）。
+ * `startLocal`：打开时选中「本机」，有远端也一样（「打开 设置 → 机器 → 本机」）。都不传 = 默认选择。
+ */
+export const RemoteSettings: React.FC<{ startNew?: boolean; startLocal?: boolean }> = ({ startNew, startLocal }) => {
   const t = useT();
   const [rows, setRows] = useState<RemoteRow[]>([]);
   /** 本机那三个启动命令（和远端同样的字段，只是没有 SSH 那几项）。 */
@@ -536,8 +539,8 @@ export const RemoteSettings: React.FC<{ startNew?: boolean }> = ({ startNew }) =
     const wd = String(r?.localWorkdir || DEFAULT_WORKDIR);
     setLocalWorkdir(wd);
     savedLocalWorkdir.current = wd;
-    /* 默认：最近编辑的那台；一台都没有就是本机（见 defaultPick）。`NEW` = 直接进入添加新机器 */
-    const next = keep === NEW || (keep && list.some((x) => x.id === keep)) ? keep : defaultPick(list);
+    /* 默认：最近编辑的那台；一台都没有就是本机（见 defaultPick）。`NEW` = 直接进入添加新机器；`LOCAL` = 点名要本机 */
+    const next = keep === NEW ? keep : openingPick(list, keep);
     setPicked(next);
     if (next === LOCAL) { setDraft(null); savedSig.current = ''; return; }
     if (next === NEW) { setDraft({ ...EMPTY }); savedSig.current = sig({ ...EMPTY }); return; }
@@ -547,7 +550,7 @@ export const RemoteSettings: React.FC<{ startNew?: boolean }> = ({ startNew }) =
     savedSig.current = sig(d);   // 打开设置不该写盘
   };
 
-  useEffect(() => { void reload(startNew ? NEW : undefined); }, []);
+  useEffect(() => { void reload(startNew ? NEW : startLocal ? LOCAL : undefined); }, []);
 
   useEffect(() => {
     const off = (window as any).kiroApi?.onRemoteBootstrapOutput?.((d: { chunk: string }) => {

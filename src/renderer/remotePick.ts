@@ -22,6 +22,15 @@ export function defaultPick(list: { id: string; editedAt?: number; legacy?: bool
 }
 
 /**
+ * 打开 / 重新加载时选中哪台：点名要本机（「打开 设置 → 机器 → 本机」）或列表里还在的那台就用它，
+ * 否则按 defaultPick（有远端时是最近编辑的那台）。
+ */
+export function openingPick(list: { id: string; editedAt?: number; legacy?: boolean }[], keep?: string): string {
+  if (keep === LOCAL || (keep && list.some((x) => x.id === keep))) return keep;
+  return defaultPick(list);
+}
+
+/**
  * 「用户名」和「IP 地址」在界面上是两栏 ——「为什么远程机器没有用户名这个选项」——
  * 但存下去仍然是一个 `sshHost`（`用户名@IP`），因为 ssh、远端检测、默认工作目录
  * （`/home/<用户名>/kirolex`）都按这个形状读它。拆和拼都只在界面这一层。

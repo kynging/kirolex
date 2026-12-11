@@ -1334,6 +1334,9 @@ const App: React.FC = () => {
   const [settingsTab, setSettingsTab] = useState<'machines' | undefined>(undefined);
   /** 打开设置时机器页直接进入「添加一台机器」（侧栏右键「运行位置 → ＋ 添加机器…」）。 */
   const [settingsNewMachine, setSettingsNewMachine] = useState(false);
+  /* 机器页打开时选中「本机」：只有「打开 设置 → 机器 → 本机」那个入口会置上，关掉设置就清掉 —— 别的入口还是原来的默认选择 */
+  const [settingsLocalMachine, setSettingsLocalMachine] = useState(false);
+  useEffect(() => { if (!showSettings) setSettingsLocalMachine(false); }, [showSettings]);
   /**
    * 上一次备份的结果 —— 侧栏那个 ☁️ 用它上色和写 title。
    *
@@ -2460,11 +2463,12 @@ const App: React.FC = () => {
   const noLocalEngine = !newChatTargetId && newChatEngineShown === null;
   /* 本机还没有一次成功的检测结果：检测中 / 检测失败（这两种也不建会话，见 pickNewChatEngine） */
   const localDetect: 'done' | 'checking' | 'failed' = localEngines?.statuses ? 'done' : (localEngines?.error !== undefined && !localEngines.loading) ? 'failed' : 'checking';
-  /** 引导去 设置 → 机器（没配远端时落在「本机」那一页：检测 / 安装 / 填启动命令）。 */
+  /** 引导去 设置 → 机器 → 本机（有远端也选中「本机」：检测 / 安装 / 填启动命令）。 */
   const openLocalMachineSettings = useCallback(() => {
     setShowNewChat(false);
     setSettingsTab('machines');
     setSettingsNewMachine(false);
+    setSettingsLocalMachine(true);
     setShowSettings(true);
   }, []);
   const [newChatProject, setNewChatProject] = useState<string>(''); // '' = none, '__new__' = create
@@ -6004,6 +6008,7 @@ const App: React.FC = () => {
         <SettingsDialog
           initialTab={settingsTab}
           startNewMachine={settingsNewMachine}
+          startLocalMachine={settingsLocalMachine}
           settings={settings}
           onChange={handleSettingsChange}
           onClose={() => { setThemePreview(null); setShowSettings(false); }}

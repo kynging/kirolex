@@ -3,6 +3,7 @@ import { describe, test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
 import {
   TOOLS, detectScript, parseDetect, whichAll,
   localProbePath, parseLoginShellPath, LOGIN_PATH_SCRIPT, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried,
@@ -72,6 +73,30 @@ describe('检测失败时说得出试了什么', () => {
     const s = describeLocalRun('/usr/bin:/bin', 'echo hi');
     assert.match(s, /^PATH='\/usr\/bin:\/bin' bash -lc /);
     assert.match(s, /echo hi/);
+  });
+
+  test("单引号按 POSIX 写成 '\\''（不是 '''）", () => {
+    assert.equal(describeLocalRun("/home/o'neil/bin", "echo 'hi'"), "PATH='/home/o'\\''neil/bin' bash -lc 'echo '\\''hi'\\'''");
+  });
+
+  /* 界面上展示的命令复制到终端里要能原样重跑：路径和脚本里都带单引号，用 `bash -c` 跑展示出来的那一行，结果要和直接 execFile 一样 */
+  test('含单引号的 PATH / 脚本：bash -c 跑展示的命令 = 直接 execFile 跑', async () => {
+    const bash = process.platform === 'win32' ? whichAll('bash')[0] : '/bin/bash';
+    assert.ok(bash, '这台机器上要有 bash');
+    const home = path.join(SANDBOX, "home'q");
+    fs.mkdirSync(home, { recursive: true });
+    const pathStr = "/usr/bin:/bin:/tmp/it's here";
+    const script = `printf '%s\\n' "it's" 'a"b'; case ":$PATH:" in *":/tmp/it's here:"*) echo 'path ok';; esac`;
+    const direct = await runLocalDetect(script, { HOME: posix(home), PATH: pathStr }, 900_000, bash);
+    const shown = describeLocalRun(pathStr, script);
+    const viaShell = await new Promise<{ stdout: string; stderr: string; err: unknown }>((resolve) => {
+      execFile(bash, ['-c', shown], { timeout: 900_000, encoding: 'utf8', env: { HOME: posix(home), PATH: '/usr/bin:/bin' } },
+        (err, stdout, stderr) => resolve({ stdout: String(stdout), stderr: String(stderr), err }));
+    });
+    assert.equal(direct.code, 0, `直接跑失败：${direct.stderr}`);
+    assert.equal(viaShell.err, null, `bash -c 跑展示的命令失败：${viaShell.stderr}\n命令：${shown}`);
+    assert.match(direct.stdout, /it's\na"b\npath ok/);
+    assert.equal(viaShell.stdout, direct.stdout);
   });
 
   test('每个工具试过的名字和位置都列出来', () => {

@@ -351,7 +351,7 @@ export function runLocalDetect(script: string, env: NodeJS.ProcessEnv, timeoutMs
 
 /** 「实际执行的命令」：PATH + `bash -lc '<脚本>'`，复制到终端里就能原样重跑。 */
 export function describeLocalRun(pathStr: string, script: string): string {
-  const q = (s: string) => `'${String(s).replace(/'/g, `'\''`)}'`;
+  const q = (s: string) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   return `PATH=${q(pathStr)} bash -lc ${q(script)}`;
 }
 
