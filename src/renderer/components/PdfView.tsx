@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
+import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -21,8 +22,8 @@ const PdfPage: React.FC<{
 }> = ({ doc, index, width }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
-  /** 这一页按多宽画过（宽度变了要重画；0 = 还没画） */
-  const drawnAt = useRef<number>(0);
+  /** 这一页按哪个 doc、多宽画过（换了 doc 或宽度变了要重画；null = 还没画）。判据见 `pdfPageNeedsDraw` */
+  const drawnAt = useRef<PdfPageDrawn | null>(null);
   const [near, setNear] = useState(false);
   /**
    * 占位用的长宽比 —— **必须先有它**。
@@ -67,8 +68,8 @@ const PdfPage: React.FC<{
   }, []);
 
   useEffect(() => {
-    if (!near || !width) return;
-    if (drawnAt.current === width) return;
+    if (!near) return;
+    if (!pdfPageNeedsDraw(drawnAt.current, doc, width)) return;
     const canvas = ref.current;
     if (!canvas) return;
     let cancelled = false;
@@ -82,13 +83,22 @@ const PdfPage: React.FC<{
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const base = page.getViewport({ scale: 1 });
         const viewport = page.getViewport({ scale: (width / base.width) * dpr });
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        task = page.render({ canvasContext: ctx, viewport });
+        /*
+          先画到离屏 canvas，画完才一次换上去：给页面 canvas 设 width/height 会当场清空它，
+          重画（换了 doc / 宽度）的那段时间就是一块白。这样旧画面一直留着，直到新的画好。
+        */
+        const off = document.createElement('canvas');
+        off.width = Math.floor(viewport.width);
+        off.height = Math.floor(viewport.height);
+        const offCtx = off.getContext('2d');
+        if (!offCtx) return;
+        task = page.render({ canvasContext: offCtx, viewport });
         await task.promise;
-        if (!cancelled) drawnAt.current = width;
+        if (cancelled) return;
+        canvas.width = off.width;
+        canvas.height = off.height;
+        canvas.getContext('2d')?.drawImage(off, 0, 0);
+        drawnAt.current = { doc, width };
       } catch (err: any) {
         /* 单页失败不该带崩整份文档 —— 那一页说明原因，其余照常 */
         const msg = String(err?.message || err);
