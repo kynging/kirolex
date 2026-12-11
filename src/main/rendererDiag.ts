@@ -4,14 +4,16 @@
  * 原来渲染层既没有卡顿监控、菜单点击也不写日志，证明不了点击有没有到达 React。现在两类，经 IPC（`app:renderer-diag`，只发不等）各写一行主日志：
  *   - `[rendererlag] blocked=<ms> current=<当前会话> creating=<正在新建的> attaching=<正在连接的> setSessions=<最近一次改会话列表的来源>@-<多久以前>ms`
  *     —— 渲染层一个长任务（PerformanceObserver 'longtask'）≥ 200ms；
- *   - `[ctxmenu] open id=… | pointerdown item="…" id=… | click item="…" id=… | closed reason=… id=…` —— 侧栏右键菜单。
+ *   - `[ctxmenu] open id=… | pointerdown item="…" id=… | click item="…" id=… | closed reason=… id=…` —— 侧栏右键菜单；
+ *   - `[ime] compositionstart|compositionend|… sessionId=… t=…` —— 输入框的输入法组字，只在组字期间 / 出异常时写（renderer/imeGuard.ts）。
  * 和 `[mainlag]`（主进程事件循环卡住，mainLag.ts）是两个 scope：macOS 上主进程卡住时窗口收不到鼠标事件，
  * 渲染层自己卡住时事件排着 —— 看是哪一行就分得开。pointerdown / click 那一行的 `delay=` 是事件从系统发生到 React 处理隔了多久。
  *
  * 纯模块，不 import electron —— 渲染层 import 同一份格式。
  */
 
-export const RENDERER_DIAG_SCOPES = ['rendererlag', 'ctxmenu'] as const;
+/** `ime`：输入框的输入法组字（renderer/imeGuard.ts，2026-12-11「Mac 中文输入法打长英文单词组字被打断」） */
+export const RENDERER_DIAG_SCOPES = ['rendererlag', 'ctxmenu', 'ime'] as const;
 export type RendererDiagScope = typeof RENDERER_DIAG_SCOPES[number];
 
 const MAX_LINE = 400;

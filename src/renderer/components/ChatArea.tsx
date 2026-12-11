@@ -41,6 +41,7 @@ import { isConnectFailureNotice } from '../connectFailure.ts';
 import { draftAfterSessionSwap, newComposerMessageId } from '../connectingSend.ts';
 import { traceSend, noteSteerSubmit } from '../sendTrace.ts';
 import { handOffWithPastes, type PasteHandoffHost } from '../pasteHandoff.ts';
+import { rebaseInsert, rebaseReplace, useImeGuard, type ImeProgramKind } from '../imeGuard.ts';
 import { adapterInstallOffer, engineLoginOffer } from '../adapterInstallOffer.ts';
 import { kiroLoginOffer } from '../kiroLoginView.ts';
 import { KiroLoginCard } from './KiroLoginCard';
@@ -3047,7 +3048,7 @@ function PendingSwitchCard({ since, target, queued, onStopNow, onCancel, compact
   );
 }
 
-const ChatInputBox = memo<{
+export const ChatInputBox = memo<{
   sessionId: string | null;
   isStreaming: boolean;
   isLooping: boolean;
@@ -3121,6 +3122,11 @@ const ChatInputBox = memo<{
   const [cmdEscaped, setCmdEscaped] = useState(false);
   const [queueModifierHeld, setQueueModifierHeld] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /*
+    **输入法组字保护**（imeGuard.ts，2026-12-11 Mac「打长英文单词组字被打断」）：组字中程序不改 value / 选区 / 焦点（推迟到 compositionend 之后），
+    草稿保存也推迟；组字期间的卸载 / 重新挂载 / focus / blur / 程序改动 / 长任务写主日志 `[ime]`。
+  */
+  const ime = useImeGuard(sessionId, textareaRef);
   /** 这几条会话的粘贴块正在从盘上读回原文、还没交出去（见 handleSend）：这期间在那条会话再按 Enter 不重复提交 */
   const pasteHandoffRef = useRef(new Set<string | null>());
   // Paste blocks are keyed BY SESSION in `draftPastes` (disk-backed), not held
@@ -3132,6 +3138,19 @@ const ChatInputBox = memo<{
   const draftSessionRef = useRef<string | null>(sessionId);
   const inputRef = useRef(input);
   useEffect(() => { inputRef.current = input; }, [input]);
+  /**
+   * 程序要动输入框：组字中推迟到组字结束（label 是日志里的来源标签）。
+   * **到点时输入框已经换了会话**（组字中切了会话）就不对着新会话做 —— 记一行，交给 `moved`（拿到原来那条会话的 id）去处理原会话的那份；
+   * 不给 `moved` 就是放弃（焦点 / 光标这种只对原会话有意义的）。身份不变，不用进依赖。
+   */
+  const imeProgram = useCallback((label: string, kind: ImeProgramKind, fn: () => void, moved?: (sid: string | null) => void, opts?: { each?: boolean }) => {
+    const sid = draftSessionRef.current;
+    return ime.guard.program(label, kind, () => {
+      if (draftSessionRef.current === sid) { fn(); return; }
+      ime.guard.report('program-skipped', `src=${label} from=${sid || '-'} reason=session-changed`);
+      moved?.(sid);
+    }, opts);
+  }, [ime.guard]);
   // Layout effect so the swap (and its setInput) settles before the passive
   // persist effect below runs -- otherwise it would write the OLD text under the
   // NEW session id.
@@ -3139,6 +3158,8 @@ const ChatInputBox = memo<{
     const previous = draftSessionRef.current;
     if (previous === sessionId) return;
     stashComposerDraft(previous, inputRef.current);
+    /* 输入框换了归属（切会话 / 新会话拿到 id）：组字中发生的话记一笔 —— 这里不推迟，旧会话的字不能留在新会话的框里 */
+    ime.guard.note('session-swap', `from=${previous || '-'}`);
     draftSessionRef.current = sessionId;
     /* 从「还没有 id」换到一个 id（新会话建好 / 连上）：已经打的字带过去，不清空（connectingSend.ts） */
     const restored = draftAfterSessionSwap(previous, sessionId, inputRef.current, sessionId ? composerDrafts[sessionId] : undefined);
@@ -3147,16 +3168,47 @@ const ChatInputBox = memo<{
   }, [sessionId]);
   useEffect(() => {
     if (draftSessionRef.current !== sessionId) return;
-    const timer = setTimeout(() => stashComposerDraft(sessionId, input), 300);
+    /* 组字中不存：推迟到 compositionend 之后，存那时框里的字（还是这条会话的话） */
+    const timer = setTimeout(() => {
+      if (!ime.guard.isComposing()) { stashComposerDraft(sessionId, input); return; }
+      ime.guard.afterComposition('draft-save', () => {
+        if (draftSessionRef.current === sessionId) stashComposerDraft(sessionId, textareaRef.current?.value ?? inputRef.current);
+      });
+    }, 300);
     return () => clearTimeout(timer);
   }, [input, sessionId]);
   // Flush the draft on unmount/reload (e.g. window close) so nothing is lost.
   useEffect(() => () => stashComposerDraft(draftSessionRef.current, inputRef.current), []);
+  /**
+   * 推迟的改动依次落地时读「最新」的框里文字：setInput 要等渲染才进 DOM，同一轮里后一件事得看到前一件写的。
+   * 这一轮（同步执行的这一串）结束就清掉，之后照旧读 DOM。
+   */
+  const latestInputRef = useRef<string | null>(null);
+  const readLatestInput = () => latestInputRef.current ?? textareaRef.current?.value ?? inputRef.current;
+  const writeLatestInput = (text: string) => {
+    if (latestInputRef.current === null) queueMicrotask(() => { latestInputRef.current = null; });
+    latestInputRef.current = text;
+    setInput(text);
+  };
   /** 带粘贴块提交时读回原文那段的交接（pasteHandoff.ts）：输入框此刻属于哪条会话、它的文字、各会话存着的草稿和粘贴块 */
   const pasteHost = (): PasteHandoffHost<PastedBlock> => ({
     composerSession: () => draftSessionRef.current,
     readInput: () => inputRef.current,
-    writeInput: (text) => { inputRef.current = text; setInput(text); },
+    /* 组字中不改框里的字：推迟到组字结束；那时框里是「交接时的字 + 刚打的」就只换掉前一段，对不上就不动（宁可留着已提交的字，不吞你刚打的） */
+    writeInput: (text) => {
+      const before = inputRef.current;
+      /* 落在「最新」的文字上（同一次组字结束时依次做的几件事一个接一个叠上去） */
+      imeProgram('paste-handoff', 'value', () => {
+        const next = rebaseReplace(before, text, readLatestInput());
+        if (next === null) return;
+        inputRef.current = next;
+        writeLatestInput(next);
+      }, (sid) => {
+        /* 组字中切走了：框里的字已经存进原会话的草稿，在那份草稿上清 */
+        const next = rebaseReplace(before, text, (sid && composerDrafts[sid]) || '');
+        if (next !== null) stashComposerDraft(sid, next);
+      }, { each: true });
+    },
     readDraft: (sid) => (sid && composerDrafts[sid]) || '',
     writeDraft: (sid, text) => stashComposerDraft(sid, text),
     readPastes: (sid) => (sid ? (draftPastes[sid] || []) : []),
@@ -3169,10 +3221,12 @@ const ChatInputBox = memo<{
     ? commands.filter((command) => command.name.toLowerCase().startsWith(`/${slashMatch[1].toLowerCase()}`))
     : [];
   const acceptCommand = useCallback((command: SlashCommand) => {
-    setInput(`${command.name} `);
-    setCmdEscaped(false);
-    setCmdIndex(0);
-    textareaRef.current?.focus();
+    imeProgram('slash-accept', 'value', () => {
+      setInput(`${command.name} `);
+      setCmdEscaped(false);
+      setCmdIndex(0);
+      textareaRef.current?.focus();
+    });
   }, []);
 
   /** Which chips are picked, DERIVED from the composer text rather than kept in its
@@ -3184,7 +3238,7 @@ const ChatInputBox = memo<{
     [input],
   );
 
-  const toggleSuggestion = useCallback((suggestion: string) => {
+  const toggleSuggestion = useCallback((suggestion: string) => imeProgram('suggestion-chip', 'value', () => {
     const pick = suggestion.trim();
     setInput((prev) => {
       const lines = prev.split('\n');
@@ -3201,7 +3255,7 @@ const ChatInputBox = memo<{
       return base ? `${base}\n${pick}` : pick;
     });
     textareaRef.current?.focus();
-  }, []);
+  }), []);
 
   /**
    * 交接过来的文本**取走一次就完** —— 「反复把之前的提示词填入输入框」。
@@ -3218,17 +3272,23 @@ const ChatInputBox = memo<{
     if (!shouldApplyHandoff(restoredDraft, sessionId)) return;
     /* 别的会话发来的内容不进输入框：交接作废（清掉，免得每次挂载重放） */
     if (foreignDraftText(restoredDraft!.text)) { onConsumeRestoredDraft?.(restoredDraft!.id); return; }
-    setInput(restoredDraft!.text);
-    onConsumeRestoredDraft?.(restoredDraft!.id);
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    /* 组字中推迟；到点时输入框已经换了会话就不填、也不 consume：交接还留在原会话上，切回去时这个 effect 重跑照常填 */
+    imeProgram('handoff-queue-draft', 'value', () => {
+      setInput(restoredDraft!.text);
+      onConsumeRestoredDraft?.(restoredDraft!.id);
+      requestAnimationFrame(() => imeProgram('handoff-focus', 'focus', () => textareaRef.current?.focus()));
+    });
   }, [restoredDraft, sessionId, onConsumeRestoredDraft]);
 
   useEffect(() => {
     if (!shouldApplyHandoff(restoredInputDraft, sessionId)) return;
     if (foreignDraftText(restoredInputDraft!.text)) { onConsumeRestoredInputDraft?.(restoredInputDraft!.id); return; }
-    setInput(restoredInputDraft!.text);
-    onConsumeRestoredInputDraft?.(restoredInputDraft!.id);
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    /* 组字中推迟；到点时输入框已经换了会话就不填、也不 consume：交接还留在原会话上，切回去时这个 effect 重跑照常填 */
+    imeProgram('handoff-input-draft', 'value', () => {
+      setInput(restoredInputDraft!.text);
+      onConsumeRestoredInputDraft?.(restoredInputDraft!.id);
+      requestAnimationFrame(() => imeProgram('handoff-focus', 'focus', () => textareaRef.current?.focus()));
+    });
   }, [restoredInputDraft, sessionId, onConsumeRestoredInputDraft]);
 
   // Attachments alone are a valid message: images/files carry the intent, so an
@@ -3352,6 +3412,8 @@ const ChatInputBox = memo<{
     }
   }, [isComposing, cmdMatches, cmdIndex, acceptCommand, handleQueue, handleSend]);
 
+  /** 上一次粘贴插入是对着什么插的、插完是什么样（连着粘几段时后一段接在前一段后面） */
+  const lastPasteInsertRef = useRef<{ before: string; selStart: number; text: string; caret: number } | null>(null);
   const handlePaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = Array.from(e.clipboardData?.items || []);
     const hasImage = items.some((i) => i.kind === 'file' && i.type.startsWith('image/'));
@@ -3453,12 +3515,23 @@ const ChatInputBox = memo<{
         stashComposerDraft(pasteSid, stored === input ? input.slice(0, selStart) + piece + input.slice(selEnd) : stored + piece);
         return;
       }
-      const next = input.slice(0, selStart) + piece + input.slice(selEnd);
-      setInput(next);
-      requestAnimationFrame(() => {
-        const node = textareaRef.current;
-        try { node?.setSelectionRange(selStart + piece.length, selStart + piece.length); } catch {}
-      });
+      /* 真插的时候（组字中就推迟到组字结束）对着框里「现在」的字插：等的这段时间又打的字不丢；那时已经换了会话就插进原会话的草稿 */
+      const before = input;
+      /* 每一段都留（each）、按先后插；插在「最新」的文字上（已经带着前一段） */
+      imeProgram('paste-insert', 'value', () => {
+        const cur = readLatestInput();
+        /* 同一处（同样的文字、同一个光标）连着粘了几段：后一段接在前一段后面，不插到它前面 */
+        const last = lastPasteInsertRef.current;
+        const r = last && last.before === before && last.selStart === selStart
+          ? rebaseInsert(last.text, last.caret, last.caret, cur, piece)
+          : rebaseInsert(before, selStart, selEnd, cur, piece);
+        lastPasteInsertRef.current = { before, selStart, text: r.text, caret: r.caret };
+        writeLatestInput(r.text);
+        requestAnimationFrame(() => imeProgram('paste-caret', 'selection', () => {
+          const node = textareaRef.current;
+          try { node?.setSelectionRange(r.caret, r.caret); } catch {}
+        }));
+      }, (sid) => stashComposerDraft(sid, rebaseInsert(before, selStart, selEnd, (sid && composerDrafts[sid]) || '', piece).text), { each: true });
     };
     try {
       const saved = await window.kiroApi.savePasteText?.(text);
@@ -3471,6 +3544,9 @@ const ChatInputBox = memo<{
       insert(text);
     }
   }, [attachedFiles, onDropFiles, input, sessionId]);
+
+  /* 组字中这次渲染要把 value 写成和框里不一样的 / 输入框被禁用了：记一笔（imeGuard.ts，只在组字中写） */
+  ime.guard.checkRender({ value: input, domValue: textareaRef.current?.value ?? null, disabled: isLooping });
 
   const handleFilePick = useCallback(async () => {
     try {
@@ -3575,7 +3651,7 @@ const ChatInputBox = memo<{
       )}
 
       <textarea
-        ref={textareaRef}
+        ref={ime.ref}
         className="composer-input"
         placeholder={
           isLooping
@@ -3599,8 +3675,11 @@ const ChatInputBox = memo<{
         }}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
-        onCompositionStart={() => setIsComposing(true)}
-        onCompositionEnd={() => setIsComposing(false)}
+        onCompositionStart={(e) => { setIsComposing(true); ime.handlers.onCompositionStart(e); }}
+        onCompositionUpdate={ime.handlers.onCompositionUpdate}
+        onCompositionEnd={(e) => { setIsComposing(false); ime.handlers.onCompositionEnd(e); }}
+        onFocus={ime.handlers.onFocus}
+        onBlur={ime.handlers.onBlur}
         rows={2}
       />
 

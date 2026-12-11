@@ -17325,7 +17325,7 @@ ${hint}` : ''}` };
     if (e) logger.info('send', formatSendTrace(e));
   });
 
-  /** 渲染层的诊断（rendererDiag.ts）：`[rendererlag] blocked=…`（渲染层长任务 ≥ 200ms，带阶段）、`[ctxmenu] open|pointerdown|click|closed …`（侧栏右键菜单） */
+  /** 渲染层的诊断（rendererDiag.ts）：`[rendererlag] blocked=…`（渲染层长任务 ≥ 200ms，带阶段）、`[ctxmenu] open|pointerdown|click|closed …`（侧栏右键菜单）、`[ime] …`（输入框的输入法组字） */
   ipcMain.on('app:renderer-diag', (_event, d: unknown) => {
     const e = sanitizeRendererDiag(d);
     if (!e) return;
