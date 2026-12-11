@@ -44,6 +44,7 @@ import { isSafeguardReport } from '../../main/safeguardError.ts';
 import { isUnsentReport } from '../../main/netOffline.ts';
 import { cancelMarksInterrupted } from '../unsentBar';
 import { kiroLoginOffer } from '../kiroLoginView';
+import { needsKiroLoginNotice, withConnectFailureNotice } from '../kiroLoginNotice';
 import { withLiveNote, notesAfterReload } from '../noticeMerge.ts';
 import { cleanIpcError } from '../sessionRequestStatus.ts';
 import { firstUserText } from '../titleSource.ts';
@@ -1413,6 +1414,31 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     if (kiroLoginOffer(msg)) mutateSessionMessages(sid, (prev) => replaceConnectFailureNotices(prev, connectFailureNotice(msg, undefined, uiLangNow())));
     else noteError(sid, msg);
   };
+  /**
+   * **在这条会话里放（替换）一条连接失败提示、标红** —— ChatArea 在它上面挂「安装」/「登录」入口（kiro-cli 没登录时是 KiroLoginCard）。
+   * 后台会话（没打开、没缓存）先把历史读进来再写：只塞一条提示的话缓存就「非空」了，点开时会跳过读盘、历史看不见（同 reconnectAfterRetarget）。
+   */
+  const noteConnectFailure = async (sid: string, err: unknown): Promise<void> => {
+    const why = cleanIpcError(err);
+    markFailed(sid);
+    if (currentSessionRef.current !== sid) {
+      const seeded = await historyBeforeNotice(messagesCacheRef.current.get(sid), () => window.kiroApi.readTranscript(sid));
+      if (seeded && !(messagesCacheRef.current.get(sid) || []).length) {
+        messagesCacheRef.current.set(sid, seeded);
+        rebuildFileChanges(sid, seeded, false);
+      }
+    }
+    mutateSessionMessages(sid, (cur) => withConnectFailureNotice(cur, why, Date.now(), uiLangNow()));
+  };
+  /**
+   * **attach / 重连失败，原因是 kiro-cli 没登录**（主进程 kiroAuthGate 的统一说法 / 远端预检那句，kiroLoginOffer 认得）→ 放那条提示，会话里马上有「登录 kiro」卡片。
+   * 主进程的闸（localKiroAuthGate）挡着时 attach 立刻报同一句，所以点开红点会话也是马上看到卡片。别的原因照旧（只标红 / 不动）。
+   */
+  const noteIfKiroLogin = (sid: string, err: unknown): boolean => {
+    if (!needsKiroLoginNotice(cleanIpcError(err))) return false;
+    void noteConnectFailure(sid, err);
+    return true;
+  };
   const clearRerunOffer = (sid: string) => {
     setUnsentSessionIds((prev) => (prev.includes(sid) ? prev.filter((id) => id !== sid) : prev));
     rerunOfferRef.current.delete(sid);
@@ -2593,7 +2619,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
             });
             addAttached(s.id);
             clearFailed(s.id);
-          } catch {
+          } catch (err) {
             /*
               **失败要看得出来** ——「如果连不上不应该是红色吗」。原来这里什么都不做，
               会话留在灰色（和"还没打开"一模一样），于是那台机器连不上时你只能翻日志才知道。
@@ -2602,6 +2628,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
               这一次连的期间别的路已经确认连上了（重试要等好几秒）：那次成功更新，不标红。
             */
             if (!attachedIdsRef.current.has(s.id)) markFailed(s.id);
+            /* kiro-cli 没登录：标红之外在会话里放提示（后台会话先读历史），挂「登录 kiro」卡片 */
+            if (!attachedIdsRef.current.has(s.id)) noteIfKiroLogin(s.id, err);
           } finally {
             clearConnecting(s.id);
           }
@@ -4476,8 +4504,10 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         // being used" gates in main: acp:ensure-context (opened) and acp:prompt
         // (sent), which verify the same evidence (backend id + pid).
         void res;
-      } catch {
+      } catch (err) {
         // Session might not be loadable
+        /* kiro-cli 没登录（含主进程的闸挡着时那一下立刻的失败）：会话里放提示，马上看到「登录 kiro」卡片，不只是红点 */
+        noteIfKiroLogin(sessionId, err);
       } finally {
         clearConnecting(sessionId);
         // Do not clobber a rebuild status: ensureContext (below) can mark this chat
@@ -4521,8 +4551,9 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       try {
         await window.kiroApi.loadSession(sessionId, attachCwdFor(sessionId), modelForSession(sessionId));
         addAttached(sessionId);
-      } catch {
-        /* 连不上就让它保持冷的：点开它会再试一次 */
+      } catch (err) {
+        /* 连不上就让它保持冷的：点开它会再试一次。kiro-cli 没登录的例外：放提示、挂登录卡片 */
+        noteIfKiroLogin(sessionId, err);
       } finally {
         clearConnecting(sessionId);
       }
@@ -5032,9 +5063,10 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           }
           /* 连不上是因为缺 Claude Code / Codex 的适配器：给「没连上」那条（带「安装」按钮），不给一个答不了的助手气泡 */
           /* 「没登录」同理（本机会话那条上有「登录」按钮） */
-          if (adapterInstallOffer(cleanIpcError(retryErr)) || engineLoginOffer(cleanIpcError(retryErr))) {
-            markFailed(sid!);
-            mutateSessionMessages(sid!, (prev) => replaceConnectFailureNotices(prev, connectFailureNotice(String(retryErr?.message || retryErr), undefined, uiLangNow())));
+          /* kiro-cli 没登录（kiroLoginOffer）同理：那条上挂「登录 kiro」卡片 */
+          const why = cleanIpcError(retryErr);
+          if (adapterInstallOffer(why) || engineLoginOffer(why) || kiroLoginOffer(why)) {
+            void noteConnectFailure(sid!, retryErr);
             return;
           }
           /* 重连本身就没成（限流、网络超时 …）：这条会话没连上 —— 保持 / 恢复红点（按了停止的那次没去连，不算） */
