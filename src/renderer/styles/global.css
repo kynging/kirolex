@@ -9179,6 +9179,17 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 /* 跑不起来的那些**留在列表里**但压暗：藏起来的话"它昨天还好好的"就没法看出来 */
 .bin-candidate.bad { opacity: 0.55; text-decoration: line-through; }
 .bin-ver { color: var(--text-muted); font-size: 9px; }
+/* 检测的结果说清楚：跑不起来的原因、没检测到时试过哪些、实际执行的命令 */
+.bin-errors { margin-top: 4px; font-size: 10px; color: var(--error); line-height: 1.5; word-break: break-all; }
+.bin-errors code { font-family: var(--font-mono, monospace); }
+.bin-use-one { margin-top: 4px; }
+.bin-ran { margin: 4px 0 6px; font-size: 10px; color: var(--text-secondary); }
+.bin-ran summary { cursor: pointer; }
+.bin-ran pre {
+  margin: 4px 0 0; padding: 6px 8px; max-height: 180px; overflow: auto;
+  background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 6px;
+  font-family: var(--font-mono, monospace); font-size: 10px; white-space: pre-wrap; word-break: break-all;
+}
 
 /* 设置的分页 ——「配置里东西太多了，你可以分几个不同的 tab」。
    标签栏放在标题那一行里（不是单独一行）：设置面板的高度是稀缺的，而四个标签

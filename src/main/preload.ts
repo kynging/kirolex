@@ -850,6 +850,11 @@ contextBridge.exposeInMainWorld('kiroApi', {
     ok: boolean;
     error?: string;
     tools?: Record<'kiro' | 'claude' | 'codex', Array<{ command: string; version?: string; ok: boolean; error?: string; known?: boolean }>>;
+    /** 每个工具试过的名字（PATH 上）和位置（兜底）—— 没检测到时照着说。 */
+    tried?: Record<'kiro' | 'claude' | 'codex', { names: string[]; paths: string[] }>;
+    /** 本机（macOS / Linux）：实际执行的命令（带 PATH）和 stderr。 */
+    ran?: string;
+    stderr?: string;
   }> => ipcRenderer.invoke('bins:detect', machine),
   /** 测一条命令能不能起来。 */
   binsTest: (machine: string, command: string): Promise<{ ok: boolean; version?: string; error?: string }> =>

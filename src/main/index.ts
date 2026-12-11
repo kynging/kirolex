@@ -149,7 +149,7 @@ import { remoteContextBlock } from './remoteContext.ts';
 import { localMachineInfo, machineInfoBlock, readGitCommit, type LocalMachineInfo } from './localMachine.ts';
 import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayWriteNotice, saveRemoteCopy, captureBufferFor } from './remoteWriteGuard.ts';
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
-import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, type ToolId } from './binDetect.ts';
+import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
 import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
@@ -4297,14 +4297,14 @@ function probeOneLocal(cmd: string, arg: string): Promise<{ ok: boolean; first: 
 function runProbe(machine: string, script: string): Promise<string> {
   const timeout = 120_000;
   if (!machine || machine === 'local') {
-    return new Promise((resolve, reject) => {
-      execFile('bash', ['-lc', script], { timeout, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+    return localProbeEnv().then((env) => new Promise<string>((resolve, reject) => {
+      execFile('bash', ['-lc', script], { timeout, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, env },
         (err, stdout, stderr) => {
           /* 探测脚本自己**不会**非零退出（`set +e` + 每个分支都 echo），所以非零 = 真的跑不了 */
           if (err && !String(stdout || '').includes('KX_BIN')) reject(new Error(String(stderr || err.message).split('\n')[0]));
           else resolve(String(stdout || ''));
         });
-    });
+    }));
   }
   const target = findRemoteTarget(KIROLEX_CONFIG_PATH, machine);
   if (!target?.sshHost) return Promise.reject(new Error(tr('Can\'t find this machine ({machine}). Was it removed in Settings?', { machine })));
@@ -4321,6 +4321,53 @@ function runProbe(machine: string, script: string): Promise<string> {
         } else resolve(String(stdout || ''));
       });
   }));
+}
+
+/**
+ * **本机（macOS / Linux）探测用的环境** —— PATH 换成 `localProbePath`：登录 shell 的 PATH + 进程自己的 + 常见安装位置。
+ * 为什么：从 Finder / Dock / agent-board 起的 KiroLex 只有 `/usr/bin:/bin:…`，而 macOS 默认登录 shell 是 zsh，
+ * `bash -l` 不读 `~/.zprofile` / `~/.zshrc` —— Homebrew 和 `~/.local/bin` 都在那里面（见 binDetect.ts）。
+ * 登录 shell 只问一次（异步，最多 5 秒；问不到就只用兜底那几个位置）。Windows 不走这里，原样返回。
+ */
+let loginShellPathJob: Promise<string> | undefined;
+function loginShellPath(): Promise<string> {
+  if (!loginShellPathJob) {
+    loginShellPathJob = new Promise<string>((resolve) => {
+      const sh = process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash');
+      execFile(sh, ['-ilc', LOGIN_PATH_SCRIPT], { timeout: 5_000, encoding: 'utf8', env: { ...process.env, DISABLE_AUTO_UPDATE: 'true' } }, (err: any, stdout) => {
+        const p = parseLoginShellPath(String(stdout || ''));
+        if (!p) logger.warn('bins', `没问到登录 shell（${sh}）的 PATH：${err?.message || '没有输出'}；只用兜底的几个位置`);
+        resolve(p);
+      });
+    }).then((p) => { if (!p) loginShellPathJob = undefined; return p; });   // 没问到下次再问
+  }
+  return loginShellPathJob;
+}
+async function localProbeEnv(): Promise<NodeJS.ProcessEnv> {
+  if (process.platform === 'win32') return process.env;
+  return { ...process.env, PATH: localProbePath(os.homedir(), process.env.PATH || '', await loginShellPath()) };
+}
+const isExecFile = (p: string): boolean => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } };
+
+/**
+ * 本机（macOS / Linux）的「自动检测」：跑同一段 `detectScript()`，但带上补全过的 PATH，
+ * 并把**实际执行的命令**和 stderr 一起带回来 —— 检测失败 / 什么都没找到时界面原样给人看，不再一声不吭地 missing。
+ * 脚本没跑到 `KX_BIN_DONE`（profile 里 exit 了、超时了……）= 失败，不当成"什么都没装"。
+ */
+async function detectLocalPosix(): Promise<{ found: DetectResult; ran: string; stderr: string }> {
+  const env = await localProbeEnv();
+  const script = detectScript();
+  const ran = describeLocalRun(String(env.PATH || ''), script);
+  const run = await runLocalDetect(script, env);
+  const stderr = run.stderr.trim().split('\n').slice(-20).join('\n');
+  if (!run.stdout.includes('KX_BIN_DONE')) {
+    const why = run.error || stderr.split('\n').pop() || tr('No probe result (could not connect, or the shell on that machine did not answer)');
+    logger.warn('bins', `本机检测没跑完：${why}（code=${run.code}）`);
+    throw Object.assign(new Error(why), { ran, stderr });
+  }
+  const found = absolutizeLocal(parseDetect(run.stdout), String(env.PATH || ''), isExecFile);
+  logger.info('bins', `本机检测 PATH=${env.PATH}`);
+  return { found, ran, stderr };
 }
 
 /** 在远端跑一条命令并**拿回 stdout**（`writeRemoteFile` 丢掉输出）。 */
@@ -5269,7 +5316,7 @@ function readTextOrNull(p: string): string | null {
 
 /** 本机的 kiro / claude / codex 候选 —— 和设置里「自动检测」同一套（Windows 走 Node，别处走 bash 脚本）。 */
 async function detectLocalBins() {
-  return process.platform === 'win32' ? detectWindows(probeOneLocal) : parseDetect(await runProbe('local', detectScript()));
+  return process.platform === 'win32' ? detectWindows(probeOneLocal) : (await detectLocalPosix()).found;
 }
 
 /** 本机 PATH 上的某个 CLI（找不到 = undefined）。 */
@@ -22004,10 +22051,13 @@ ${hint}` : ''}` };
 
         远端那一半照旧走脚本（远端是 Linux），所以判据是"**本机**且在 Windows 上"。
       */
-      const localWin = (!machine || machine === 'local') && process.platform === 'win32';
+      const isLocal = !machine || machine === 'local';
+      const localWin = isLocal && process.platform === 'win32';
+      /* macOS / Linux 本机：补全 PATH 再跑，并带回实际执行的命令（`detectLocalPosix`）；远端照旧 */
+      const localRun = isLocal && !localWin ? await detectLocalPosix() : undefined;
       const found = localWin
         ? await detectWindows(probeOneLocal)
-        : parseDetect(await runProbe(machine, detectScript()));
+        : localRun ? localRun.found : parseDetect(await runProbe(machine, detectScript()));
       const hist = binHistory(KIROLEX_CONFIG_PATH)[machine] || {};
       /* 历史排前面并打上 known —— 一个真的起过会话的命令比"文件在这儿"可信得多 */
       const merged = {
@@ -22016,9 +22066,9 @@ ${hint}` : ''}` };
         codex: mergeHistory(found.codex, hist.codex),
       };
       logger.info('bins', `检测 ${machine}：kiro=${merged.kiro.length} claude=${merged.claude.length} codex=${merged.codex.length}`);
-      return { ok: true, tools: merged };
+      return { ok: true, tools: merged, tried: detectTried(undefined, localWin), ...(localRun ? { ran: localRun.ran, stderr: localRun.stderr } : {}) };
     } catch (err: any) {
-      return { ok: false, error: err?.message || String(err) };
+      return { ok: false, error: err?.message || String(err), ...(err?.ran ? { ran: err.ran, stderr: err.stderr } : {}) };
     }
   });
 

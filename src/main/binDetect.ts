@@ -18,6 +18,7 @@
  */
 
 import fs from 'fs';
+import { execFile } from 'child_process';
 import path from 'path';
 import { tr } from './uiText.ts';
 
@@ -272,6 +273,93 @@ export function mergeHistory(found: BinCandidate[], history: string[] = []): Bin
     out.push({ command: cmd, ok: false, known: true, error: tr('Not detected this time (it worked before)') });
   }
   for (const c of found) if (left.has(c.command)) out.push(c);
+  return out;
+}
+
+/* ------------------------------------- macOS / Linux 本机：探测用哪套 PATH、跑完说得出试了什么 */
+
+/**
+ * **本机探测不能只用 Electron 进程自己的 PATH** —— Mac 上实测「自动检测」三个工具一个都找不到，
+ * 而同一段脚本在终端里 `bash -lc` 三个都在。
+ *
+ * 根因：从 Finder / Dock / 另一个 Electron 应用（agent-board）起的 KiroLex，PATH 只有
+ * `/usr/bin:/bin:/usr/sbin:/sbin`；而 macOS 的默认登录 shell 是 **zsh**，Homebrew（`brew shellenv`）
+ * 和 `~/.local/bin` 是在 `~/.zprofile` / `~/.zshrc` 里加的 —— `bash -l` 根本不读它们。
+ * 于是 PATH 上的名字全找不到；npm 装的 CLI（`#!/usr/bin/env node`）就算按绝对路径找到了也起不来（找不到 node）。
+ *
+ * 所以探测用的 PATH = 用户登录 shell 的 PATH（`$SHELL -ilc` 问出来的，那是"平时用的那套"）
+ * + 进程自己的 + 这几个常见安装位置兜底。顺序就是可信度。
+ */
+export const LOCAL_FALLBACK_DIRS = ['~/.local/bin', '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+
+export function localProbePath(home: string, current = '', loginShell = ''): string {
+  const dirs = [
+    ...String(loginShell || '').split(':'),
+    ...String(current || '').split(':'),
+    ...LOCAL_FALLBACK_DIRS.map((d) => d.replace(/^~/, home)),
+  ].map((d) => d.trim()).filter(Boolean);   // 空段 = 当前目录，不要
+  return dirs.filter((d, i) => dirs.indexOf(d) === i).join(':');
+}
+
+/** 在登录 shell 里问 PATH。前后加标记：rc 文件可能打欢迎语（oh-my-zsh 之类），只认标记之间那段。 */
+export const LOGIN_PATH_SCRIPT = 'printf "\n__KX_PATH__%s__KX_PATH__\n" "$PATH"';
+
+export function parseLoginShellPath(out: string): string {
+  return /__KX_PATH__(.*?)__KX_PATH__/.exec(String(out || ''))?.[1]?.trim() || '';
+}
+
+/** 在一个 `:` 分隔的 PATH 上找名字（找第一个）。 */
+export function resolveOnPath(name: string, pathStr: string, isExec: (p: string) => boolean): string | undefined {
+  for (const d of String(pathStr || '').split(':').filter(Boolean)) {
+    const full = `${d.replace(/\/+$/, '')}/${name}`;
+    if (isExec(full)) return full;
+  }
+  return undefined;
+}
+
+/**
+ * **本机检测到的裸名字换成绝对路径** —— 存进 `localBins` 的是 `kiro-cli` 的话，之后起执行器 / 查引擎状态
+ * 用的是 Electron 进程的精简 PATH，照样找不到（表现：检测明明成功了，状态还是 missing）。
+ * 用**PATH 上那一份**（`~/.local/bin/kiro-cli`、`/opt/homebrew/bin/claude`），不用解开符号链接后的真实文件：
+ * Homebrew 的真实文件在带版本号的目录里，升一次级就没了。解析不到就原样留着（不猜）。
+ */
+export function absolutizeLocal(res: DetectResult, pathStr: string, isExec: (p: string) => boolean): DetectResult {
+  const fix = (list: BinCandidate[]) => list.map((c) => {
+    if (c.command.includes('/')) return c;
+    const abs = resolveOnPath(c.command, pathStr, isExec);
+    return abs ? { ...c, command: abs } : c;
+  });
+  return { kiro: fix(res.kiro), claude: fix(res.claude), codex: fix(res.codex) };
+}
+
+/** 一次本机检测跑了什么、拿回了什么（失败时界面上原样给人看）。 */
+export interface LocalDetectRun { stdout: string; stderr: string; code: number | null; error?: string }
+
+/** 本机跑探测脚本：`bash -lc`，环境由调用方给（`localProbePath` 那套 PATH）。不抛，失败也把输出带回来。 */
+export function runLocalDetect(script: string, env: NodeJS.ProcessEnv, timeoutMs = 120_000, bash = 'bash'): Promise<LocalDetectRun> {
+  return new Promise((resolve) => {
+    execFile(bash, ['-lc', script], { timeout: timeoutMs, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, env }, (err: any, stdout, stderr) => {
+      resolve({
+        stdout: String(stdout || ''),
+        stderr: String(stderr || ''),
+        code: err ? (typeof err.code === 'number' ? err.code : null) : 0,
+        ...(err ? { error: err.killed ? tr('Timed out after {sec} s', { sec: String(Math.round(timeoutMs / 1000)) }) : String(err.message || err).split('\n')[0] } : {}),
+      });
+    });
+  });
+}
+
+/** 「实际执行的命令」：PATH + `bash -lc '<脚本>'`，复制到终端里就能原样重跑。 */
+export function describeLocalRun(pathStr: string, script: string): string {
+  const q = (s: string) => `'${String(s).replace(/'/g, `'\''`)}'`;
+  return `PATH=${q(pathStr)} bash -lc ${q(script)}`;
+}
+
+/** 每个工具试过哪些名字（PATH 上）和位置（兜底）—— 没检测到时照着说，而不是一个光秃秃的「missing」。 */
+export function detectTried(tools: ToolSpec[] = TOOLS, windows = false): Record<ToolId, { names: string[]; paths: string[] }> {
+  const out = {} as Record<ToolId, { names: string[]; paths: string[] }>;
+  /* Windows 本机试的是 winPaths（detectWindows），别处是 paths（detectScript） */
+  for (const t of tools) out[t.id] = { names: [...t.names], paths: [...(windows ? t.winPaths || [] : t.paths)] };
   return out;
 }
 

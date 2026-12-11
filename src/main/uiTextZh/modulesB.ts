@@ -63,6 +63,7 @@ export const ZH_MODULES_B: Record<string, string> = {
   'No probe result (could not connect, or the shell on that machine did not answer)': '没有拿到探测结果（连不上，或者那台机器的 shell 没回话）',
   'Not detected this time (it worked before)': '这次没检测到（以前起过）',
   'Version output does not look like {label}: {output}': '版本输出不像 {label}：{output}',
+  'Timed out after {sec} s': '等了 {sec} 秒还没跑完，超时了',
   // ── engines.ts ──
   'Auto title and session-memory tidying run on Kiro, so they are off for this {engine} session (its content is not sent to another AI). The title is taken from your first message; session memory can still be edited by hand. Follow-up suggestions come from {engine} itself.':
     '自动起标题和会话记忆整理是用 Kiro 跑的，所以这条 {engine} 会话不用它们（会话内容不会交给另一家 AI）。标题取你的第一条消息；会话记忆仍然可以手动编辑。追问建议由 {engine} 自己生成。',

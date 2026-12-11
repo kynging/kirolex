@@ -119,9 +119,17 @@ const BinRow: React.FC<{
   hint: string;
   value: string;
   candidates?: BinCandidate[];
+  /** 检测过了（`candidates` 为空 = 真的没检测到，不是"还没检测"）。 */
+  detected?: boolean;
+  /** 这个工具叫什么（没检测到时那句话里用）。 */
+  tool?: string;
+  /** 检测时试过的名字（PATH 上）和位置（兜底）。 */
+  tried?: { names: string[]; paths: string[] };
   onChange: (v: string) => void;
-}> = ({ label, hint, value, candidates, onChange }) => {
+}> = ({ label, hint, value, candidates, detected, tool, tried, onChange }) => {
   const t = useT();
+  const usable = (candidates || []).filter((c) => c.ok);
+  const bad = (candidates || []).filter((c) => !c.ok);
   return (
     <Field label={label} hint={hint}>
       <div className="bin-row">
@@ -152,6 +160,30 @@ const BinRow: React.FC<{
           ))}
         </div>
       )}
+      {/* 只有一个能用的、而框里填的不是它：给一颗明显的「使用这个」（框是空的时候检测已经替你填上了） */}
+      {usable.length === 1 && value !== usable[0].command && (
+        <div className="bin-use-one">
+          <button className="remote-btn remote-btn-primary" onClick={() => onChange(usable[0].command)}>
+            {t('Use this: {command}', { command: usable[0].command })}
+          </button>
+        </div>
+      )}
+      {/* 跑不起来的那几个：原因直接写出来（只放在悬停提示里等于没说） */}
+      {bad.length > 0 && (
+        <div className="bin-errors">
+          {bad.map((c) => <div key={c.command}>✗ <code>{c.command}</code>：{c.error || t('Does not start')}</div>)}
+        </div>
+      )}
+      {/* 检测过、一个都没有：明说没检测到、试了哪些 —— 不猜一个当默认值 */}
+      {detected && !candidates?.length && (
+        <div className="bin-errors">
+          {t('{tool} was not detected. Not on PATH: {names}. Not at: {paths}', {
+            tool: tool || label,
+            names: (tried?.names || []).join(', ') || '—',
+            paths: (tried?.paths || []).join(', ') || '—',
+          })}
+        </div>
+      )}
     </Field>
   );
 };
@@ -173,15 +205,22 @@ const BinFields: React.FC<{ bins: ExecBins; machine: string; onChange: (b: ExecB
   const [found, setFound] = useState<Record<string, BinCandidate[]> | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [err, setErr] = useState('');
+  /** 检测时试过什么 / 实际执行的命令 / stderr —— 没检测到或失败时给人看（不再一声不吭地 missing）。 */
+  const [tried, setTried] = useState<Record<string, { names: string[]; paths: string[] }> | null>(null);
+  const [ran, setRan] = useState<{ command: string; stderr?: string } | null>(null);
   /* 换机器就把上一台的结果丢掉 —— 拿 A 机器的候选去填 B 机器是最糟的一种"帮忙" */
   useEffect(() => { setFound(null); setErr(''); }, [machine]);
+  useEffect(() => { setTried(null); setRan(null); }, [machine]);
   const detect = async (): Promise<void> => {
     setDetecting(true);
     setErr('');
+    setRan(null);
     const r = await (window as any).kiroApi?.binsDetect?.(machine);
     setDetecting(false);
-    if (!r?.ok) { setErr(r?.error || t('Detection failed')); return; }
+    setRan(r?.ran ? { command: r.ran, stderr: r.stderr } : null);
+    if (!r?.ok) { setErr(t('Detection failed: {why}', { why: r?.error || '?' })); return; }
     setFound(r.tools || {});
+    setTried(r.tried || null);
     /* **不自动改你的配置**：只有那一栏是空的（= 用默认）时才替你填上第一个能跑的 ——
        已经填了东西就不动，那是你的选择。 */
     const pick = (t: 'kiro' | 'claude' | 'codex'): string | undefined =>
@@ -203,20 +242,28 @@ const BinFields: React.FC<{ bins: ExecBins; machine: string; onChange: (b: ExecB
         </button>
         {err && <span className="settings-hint" style={{ color: 'var(--error)' }}>{err}</span>}
       </div>
+      {/* 实际执行的命令（本机 macOS / Linux 带 PATH，复制到终端就能重跑）。失败时默认展开 */}
+      {ran && (
+        <details className="bin-ran" open={!!err}>
+          <summary>{t('Command that was run')}</summary>
+          <pre>{ran.command}</pre>
+          {ran.stderr ? <><div className="settings-hint">stderr</div><pre>{ran.stderr}</pre></> : null}
+        </details>
+      )}
       <BinRow
         label={t('kiro launch command')} hint={t('Empty = use kiro-cli from PATH. You can enter an absolute path or a different name')}
         value={bins.kiro || ''}
-        candidates={found?.kiro} onChange={(kiro) => onChange({ ...bins, kiro })}
+        candidates={found?.kiro} detected={!!found} tool="kiro-cli" tried={tried?.kiro} onChange={(kiro) => onChange({ ...bins, kiro })}
       />
       <BinRow
         label={t('claude CLI (for reference; sessions do not use this field)')} hint={t('{engine} sessions are started through its ACP adapter ({adapter}), not this command: on this machine KiroLex finds the npm global package (or {env}); on a remote machine it uses the adapter that "Install AI tools" sets up. This field only records which CLI was detected here.', { engine: 'Claude Code', adapter: 'claude-agent-acp', env: 'KIROLEX_CLAUDE_ACP' })}
         value={bins.claude || ''}
-        candidates={found?.claude} onChange={(claude) => onChange({ ...bins, claude })}
+        candidates={found?.claude} detected={!!found} tool="claude" tried={tried?.claude} onChange={(claude) => onChange({ ...bins, claude })}
       />
       <BinRow
         label={t('codex CLI (for reference; sessions do not use this field)')} hint={t('{engine} sessions are started through its ACP adapter ({adapter}), not this command: on this machine KiroLex finds the npm global package (or {env}); on a remote machine it uses the adapter that "Install AI tools" sets up. This field only records which CLI was detected here.', { engine: 'Codex', adapter: 'codex-acp', env: 'KIROLEX_CODEX_ACP' })}
         value={bins.codex || ''}
-        candidates={found?.codex} onChange={(codex) => onChange({ ...bins, codex })}
+        candidates={found?.codex} detected={!!found} tool="codex" tried={tried?.codex} onChange={(codex) => onChange({ ...bins, codex })}
       />
     </>
   );
