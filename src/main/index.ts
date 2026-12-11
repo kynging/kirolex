@@ -131,6 +131,7 @@ import { staleVerdict, staleRecoveryNote, isBareInternalError, POISONED_AFTER, R
 import { stampCliSessionOwner, pinCliSessionOwnerBeforeRetarget, cliSessionOwnerMismatch } from './cliSessionOwner.ts';
 import { isTransientTransportError as isTransientTransportErrorImpl } from './transientError.ts';
 import { probeHttpsReachable } from './netProbe.ts';
+import { KiroAuthGate, kiroNotLoggedInText, kiroLocalNotLoggedInLine } from './kiroAuthGate.ts';
 import { postPrimeAction, stopRoute, promptModelStep, checkOnCurrentTarget, netProbeKind, offlineRouteAfterLoginCheck, notLoggedInUnsentText, netNotLoggedInLine, netRetargetLine, type LoginCheck } from './netOffline.ts';
 import { classifyBackendError, classifyWithCliLog, notePrimeFailure, offlineRetryDelayMs, modelRetryDelayMs, modelNameInError, waitUntilOnline, cancellableSleep, pickSwapCandidates, modelSwapPlan, actualFailedModel, needsModelAlign, reportedModelOf, afterPrimeFailure, offlineResendAllowed, offlineWaitText, offlinePrimeText, offlineUnsentText, netOfflineLine, netBackOnlineLine } from './netOffline.ts';
 import { autoRecoveryCard, STUCK_NOTE_GROUP, rollbackBackupDir } from './sessionRecovery.ts';
@@ -1087,6 +1088,18 @@ async function swapSessionModel(sessionId: string, failedModel: string, label: s
  * `netWaits`：正在等网络的会话（按停止 → `cancelled`）；`netResentPrompts`：这条消息已经因为断网自动重发过一次了。
  */
 const netWaits = new Map<string, { cancelled: boolean; wake?: boolean }>();
+/**
+ * **本机 kiro-cli 没登录**（kiroAuthGate.ts）：本机 attach 因为没登录失败一次之后，1 分钟内再来的本机 kiro attach 直接给同一句、不再起 kiro-cli
+ * （原来渲染层的预热 / 切会话 / 发送一次次触发，每次都起进程、load 两次、再新起一次，同样失败）。本机引擎状态查到 kiro 已登录 / 本机 kiro attach 成功 → 放开。
+ */
+const localKiroAuthGate = new KiroAuthGate();
+/** attach 失败是因为本机 kiro 没登录：关上闸（之后 1 分钟的本机 kiro attach 不再起 kiro-cli）、记 `[kiro-login] local not-logged-in …`；闸本身挡下的那次不再记。 */
+function noteLocalKiroAuthFailure(sessionId: string, err: unknown): void {
+  if (!(err as any)?.kiroNotLoggedIn || store.readRecord(sessionId)?.profile?.remote?.sshHost) return;
+  if (localKiroAuthGate.blockedFor(Date.now()) !== null) return;
+  localKiroAuthGate.block(Date.now());
+  logger.warn('kiro-login', kiroLocalNotLoggedInLine(sessionId, 'attach', '-> login card (attach not retried)'));
+}
 const netResentPrompts = new Set<string>();
 
 /**
@@ -5534,6 +5547,11 @@ async function engineStatusesFor(machine: string, force = false): Promise<Engine
     }
     engineStatusCache.set(key, statuses);
     logger.info('engines', `状态 ${key}: ${statuses.map((s) => `${s.engine}=${s.state}${s.version ? `@${s.version}` : ''}`).join(' ')}`);
+    /* 本机 kiro 登上了（登录卡片等它的就是这一句）：「没登录」那道闸放开，卡片接着自动重连 */
+    if (key === 'local' && statuses.some((x) => x.engine === 'kiro' && x.state === 'ok') && localKiroAuthGate.blockedFor(Date.now()) !== null) {
+      localKiroAuthGate.clear();
+      logger.info('kiro-login', '[kiro-login] local kiro-cli is logged in now -> attach gate cleared');
+    }
     return statuses;
   })().finally(() => { engineStatusInFlight.delete(key); });
   engineStatusInFlight.set(key, job);
@@ -14566,6 +14584,10 @@ ${hint}` : ''}` };
       try { detail = err?.data ? ` — ${typeof err.data === 'string' ? err.data : JSON.stringify(err.data)}` : ''; } catch {}
       /* 这一轮的规模跟着错误一起进日志 —— 「好像 curl 那个大 json 的时候断掉了」这种判断
          原来只能靠人去翻 tool 行数。 */
+      if ((err as any)?.kiroNotLoggedIn && !entry.profile.remote?.sshHost) {
+        localKiroAuthGate.block(Date.now());
+        logger.warn('kiro-login', kiroLocalNotLoggedInLine(sessionId, 'prompt', '-> login card'));
+      }
       logger.warn('prompt', `error sessionId=${sessionId} cli=${entry.cliSessionId}`
         + ` 工具=${entry.toolsThisTurn || 0} 最大工具输出=${entry.maxToolOutputThisTurn || 0}字符`
         + `: ${err?.message || err}${detail}`);
@@ -19728,6 +19750,14 @@ ${hint}` : ''}` };
       try { attachCheckpoint(attachLive, sessionId, 'local tools'); }
       catch (err) { releaseLocalTools(sessionId, profile.remote); logger.info('attach', `sessionId=${sessionId} 准备本地工具期间${(err as any)?.why === 'archived' ? '被归档' : '被删除'}了，不再起后端`); throw err; }
       /* 起执行器（逐个候选模型）期间删了 / 归档了 → 不再试下一个，释放刚备好的本地工具 */
+      /* 本机 kiro 刚确认过没登录：不再起 kiro-cli，直接给「本机的 kiro-cli 没登录」（渲染层挂登录卡片；登上后闸放开、卡片自动重连） */
+      if (engineOf(profile) === 'kiro' && !profile.remote?.sshHost) {
+        const ago = localKiroAuthGate.blockedFor(Date.now());
+        if (ago !== null) {
+          logger.info('kiro-login', kiroLocalNotLoggedInLine(sessionId, 'attach-skipped', `(confirmed ${Math.round(ago / 1000)}s ago; not starting kiro-cli again)`));
+          throw Object.assign(new Error(kiroNotLoggedInText()), { kiroNotLoggedIn: true });
+        }
+      }
       let started: Awaited<ReturnType<typeof connectWithModelFallback>>;
       attachCheckpoints.set(sessionId, (stage) => attachCheckpoint(attachLive, sessionId, stage));
       try {
@@ -19798,6 +19828,8 @@ ${hint}` : ''}` };
             /* `Resource not found` 是确定的答案（那边就是没有这条），重试一次只是再等一遍 */
             /* 判定为确定失败时直接抛出 first：和返回 true 一样，resumeOrFresh 跳过重试、直接新起 */
             definitiveMiss: (first) => { if (/Resource not found/i.test(String(first?.message || ''))) throw first; return false; },
+            /* kiro-cli 没登录：load / session/new 都是同一句，重试和新起都没用（acp-client 标了 kiroNotLoggedIn） */
+            fatal: (e) => !!e?.kiroNotLoggedIn,
             onFirstFail: (first) => logger.info('attach', `resume attempt 1 failed sessionId=${sessionId} cli=${cliSessionId} bytes=${historyBytes} budget=${RESUME_TIMEOUT_MS}ms err=${first?.message}`),
             onRetryOk: () => logger.info('attach', `resume attempt 2 succeeded sessionId=${sessionId} cli=${cliSessionId}`),
             onGiveUp: (resumeErr) => logger.info('attach', `resume GAVE UP sessionId=${sessionId} cli=${cliSessionId} bytes=${historyBytes} budget=${RESUME_TIMEOUT_MS}ms err=${resumeErr?.message} -> fresh backend, history will be rebuilt`),
@@ -19961,6 +19993,8 @@ ${hint}` : ''}` };
       store.writeRecord(rec);
       mainWindow?.webContents.send('session:ready-for-first-prompt', { sessionId, projectId: profile.projectId });
     }
+    /* 本机 kiro 连上了 = 登录着：「没登录」那道闸放开 */
+    { const live = sessionClients.get(sessionId); if (live && engineOf(live.profile) === 'kiro' && !live.profile.remote?.sshHost) localKiroAuthGate.clear(); }
     /* 连上了：之前没建成留下的失败记录作废（窗口刷新后的快照里不能再有那条失败横幅） */
     creations.clearFailed(sessionId);
     newSessionArgs.delete(sessionId);
@@ -19973,6 +20007,7 @@ ${hint}` : ''}` };
         日志停在「本地会话挂上 kirolex-local」就没下文了，看着像卡住。只在这一份 attach 里记一次（跟进来的不重复记）。
       */
       /* 漂移不是失败：外面按记录重起，那边记过日志了 */
+      noteLocalKiroAuthFailure(sessionId, err);   // 本机 kiro 没登录：关闸、记 [kiro-login]
       if (!(err instanceof MountDriftError)) logger.warn('attach', attachFailureLine(sessionId, store.readRecord(sessionId)?.profile, err));
       throw err;
     } finally {

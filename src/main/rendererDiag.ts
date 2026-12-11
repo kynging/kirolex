@@ -14,7 +14,9 @@
 
 /** `ime`：输入框的输入法组字（renderer/imeGuard.ts，2026-12-11「Mac 中文输入法打长英文单词组字被打断」） */
 export const RENDERER_DIAG_SCOPES = ['rendererlag', 'ctxmenu', 'ime'] as const;
-export type RendererDiagScope = typeof RENDERER_DIAG_SCOPES[number];
+/** 主日志收的全部 scope：上面那几个 + `kiro-login`（「登录 kiro」卡片出现 / 登录完成 / 自动重连的结果，renderer/kiroLoginView.ts `kiroLoginLogLine`，2026-12-12 本机 kiro-cli 没登录） */
+export const RENDERER_LOG_SCOPES = [...RENDERER_DIAG_SCOPES, 'kiro-login'] as const;
+export type RendererDiagScope = typeof RENDERER_LOG_SCOPES[number];
 
 const MAX_LINE = 400;
 
@@ -22,7 +24,7 @@ const MAX_LINE = 400;
 export function sanitizeRendererDiag(d: unknown): { scope: RendererDiagScope; line: string } | null {
   if (!d || typeof d !== 'object') return null;
   const { scope, line } = d as { scope?: unknown; line?: unknown };
-  if (typeof scope !== 'string' || !(RENDERER_DIAG_SCOPES as readonly string[]).includes(scope)) return null;
+  if (typeof scope !== 'string' || !(RENDERER_LOG_SCOPES as readonly string[]).includes(scope)) return null;
   if (typeof line !== 'string') return null;
   // eslint-disable-next-line no-control-regex
   const one = line.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_LINE);

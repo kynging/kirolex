@@ -4,9 +4,16 @@
  * 选 free / pro（pro 可填 start URL 和区）→「登录 kiro」→ 本机开终端（远端经同一条连接 ssh -t 跑 device flow）
  * → 自动等到那台机器上 kiro 可用 → 有会话就自动重连。逻辑在 `kiroLoginView.ts`。
  */
-import React, { useEffect, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useT } from '../hooks/useLang';
-import { createKiroLoginStore, choiceOf, keyOf, type KiroLoginStore, type KiroLoginTarget } from '../kiroLoginView';
+import { createKiroLoginStore, choiceOf, keyOf, kiroLoginLogLine, type KiroLoginLogEvent, type KiroLoginStore, type KiroLoginTarget } from '../kiroLoginView';
+
+/** 卡片的几件事进主日志（`[kiro-login] …`，main/rendererDiag.ts 的 kiro-login scope）。只发不等、出错不管。 */
+function logKiroLogin(event: KiroLoginLogEvent, target: KiroLoginTarget, extra?: string): void {
+  try { (window as any).kiroApi?.logRendererDiag?.({ scope: 'kiro-login', line: kiroLoginLogLine(event, target, extra) }); } catch { /* 诊断不许影响界面 */ }
+}
+/** 卡片出现只记一次（同一条会话的卡片在提示下面和 🔑 tab 里各一份，重渲染也不重复记） */
+const shownLogged = new Set<string>();
 import { reconnectAfterLogin } from '../adapterInstallState';
 
 let shared: KiroLoginStore | null = null;
@@ -21,7 +28,10 @@ export function kiroLoginStore(): KiroLoginStore {
       const r = await api?.enginesStatus?.(machine, { force: true });
       return !!r?.ok && r.statuses?.find((s: any) => s.engine === 'kiro')?.state === 'ok';
     },
-    reconnect: (sid) => reconnectAfterLogin(sid, 'kiro'),
+    reconnect: (sid) => reconnectAfterLogin(sid, 'kiro').then((r) => {
+      logKiroLogin(r.ok ? 'reconnect ok' : 'reconnect failed', { sessionId: sid }, r.ok ? undefined : r.error);
+      return r;
+    }),
   });
   return shared;
 }
@@ -32,8 +42,15 @@ export function KiroLoginCard({ target, compact, onDone }: { target: KiroLoginTa
   const key = keyOf(target);
   const st = useSyncExternalStore(store.subscribe, () => store.get(key));
   useEffect(() => { void store.init(target); }, [key, store]);
+  useEffect(() => { if (!shownLogged.has(key)) { shownLogged.add(key); logKiroLogin('card shown', target); } }, [key]);
   const phase = st?.phase;
   useEffect(() => { if (phase === 'done') onDone?.(); }, [phase]);
+  /* 登上了（有会话时先进 reconnecting 再到 done）：只记一次 */
+  const loggedDone = useRef(false);
+  useEffect(() => {
+    if ((phase === 'done' || phase === 'reconnecting') && !loggedDone.current) { loggedDone.current = true; logKiroLogin('login done', target); }
+    else if (phase === 'failed') { loggedDone.current = false; logKiroLogin('login failed', target, st?.error); }
+  }, [phase]);
   if (!st) return null;
   const busy = st.phase === 'loading' || st.phase === 'opening' || st.phase === 'waiting' || st.phase === 'reconnecting';
   const choice = choiceOf(st.draft);

@@ -49,6 +49,11 @@ export async function resumeOrFresh(io: {
   checkpoint: (stage: string) => void;
   /** 这个失败是确定的答案（例如 `Resource not found`），不必重试 */
   definitiveMiss: (err: any) => boolean;
+  /**
+   * **这个失败换什么都没用、新起也一样**（例如 kiro-cli 没登录：load 和 session/new 都报 Authentication required）：
+   * 不重试 resume、**不新起**后端会话，原样抛出去（attach 失败，渲染层挂「登录 kiro」卡片）。不给 = 老行为。
+   */
+  fatal?: (err: any) => boolean;
   onFirstFail?: (err: any) => void;
   onRetryOk?: () => void;
   onGiveUp?: (err: any) => void;
@@ -58,6 +63,7 @@ export async function resumeOrFresh(io: {
       await io.tryResume();
     } catch (first: any) {
       if (first instanceof AttachCancelled) throw first;
+      if (io.fatal?.(first)) throw first;
       if (io.definitiveMiss(first)) throw first;
       io.onFirstFail?.(first);
       io.checkpoint('before resume retry');
@@ -66,6 +72,7 @@ export async function resumeOrFresh(io: {
     }
   } catch (err: any) {
     if (err instanceof AttachCancelled) throw err;
+    if (io.fatal?.(err)) throw err;
     io.onGiveUp?.(err);
     io.checkpoint('before fresh backend session');
     const id = await io.newSession();

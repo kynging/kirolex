@@ -203,7 +203,10 @@ export function offlineUnsentText(reason: 'stopped' | 'still-offline', err: stri
 export function isUnsentReport(text: unknown): boolean {
   const t = String(text ?? '');
   return /so this message was not sent/i.test(t)
-    || /这条消息没发出/.test(t);
+    || /这条消息没发出/.test(t)
+    /* kiro-cli 没登录（本机 / 远端，kiroAuthGate.kiroNotLoggedInText / 远端预检那句）：这一条也没发出去 —— 不自己重连重发、不放回队列，标可重发，挂登录卡片 */
+    || /kiro-cli on .+? is not logged in/.test(t)
+    || /上的 kiro-cli 没登录/.test(t);
 }
 
 /** 日志行（scope `net`）。 */

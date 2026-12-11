@@ -189,7 +189,7 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /** 发送路径每一步写一行主日志 `[send] step=…`（main/sendLog.ts），只发不等 */
   logSend: (d: { step: string; sessionId?: string | null; messageId?: string | null; queueId?: string | null; reason?: string | null; via?: string | null; chars?: number | null }) => ipcRenderer.send('app:log-send', d),
   /** 渲染层诊断进主进程日志：`[rendererlag]` / `[ctxmenu]` / `[ime]`（main/rendererDiag.ts），只发不等 */
-  logRendererDiag: (d: { scope: 'rendererlag' | 'ctxmenu' | 'ime'; line: string }) => ipcRenderer.send('app:renderer-diag', d),
+  logRendererDiag: (d: { scope: 'rendererlag' | 'ctxmenu' | 'ime' | 'kiro-login'; line: string }) => ipcRenderer.send('app:renderer-diag', d),
   /* 上下文占用提醒 / 压缩进主进程日志（`[context] remind|compact sessionId=… pct=…`） */
   logContext: (d: { kind: 'remind' | 'compact' | 'queued'; sessionId: string; pct?: number; via?: string }) => ipcRenderer.send('acp:context-log', d),
   /* 渲染端挂好 session:engine-models 监听了（窗口刷新后）：请主进程把连着的会话的能力各推一次 */

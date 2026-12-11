@@ -20,6 +20,8 @@ export interface KiroLoginTarget { machine?: string; sessionId?: string }
 const NOT_LOGGED_IN = [
   /kiro-cli on .+? is not logged in/,
   /上的 kiro-cli 没登录/,
+  /* kiro-cli 自己的原文（主进程没换成上面那句时兜底，例如旧的失败提示）：「Authentication required. Not logged in. … run `kiro-cli login` …」 */
+  /Authentication required\.?\s*Not logged in/i,
 ];
 export function kiroLoginOffer(text: string | null | undefined): boolean {
   const s = String(text || '');
@@ -126,3 +128,13 @@ export function createKiroLoginStore(deps: KiroLoginDeps) {
   };
 }
 export type KiroLoginStore = ReturnType<typeof createKiroLoginStore>;
+
+/**
+ * 「登录 kiro」卡片的那几行主日志（经 `app:renderer-diag`，scope `kiro-login`）：卡片出现、登录完成 / 没登上、登上后自动重连的结果。
+ * 2026-12-12 本机 kiro-cli 没登录那次，日志里只有 attach 失败，看不出用户到底有没有看到卡片、登没登上、重连成没成。
+ */
+export type KiroLoginLogEvent = 'card shown' | 'login done' | 'login failed' | 'reconnect ok' | 'reconnect failed';
+export function kiroLoginLogLine(event: KiroLoginLogEvent, target: KiroLoginTarget, extra?: string): string {
+  const who = target.sessionId ? `sessionId=${target.sessionId}` : `machine=${target.machine || 'local'}`;
+  return `[kiro-login] ${event} ${who}${extra ? ` ${String(extra).replace(/\s+/g, ' ').slice(0, 160)}` : ''}`;
+}

@@ -390,4 +390,7 @@ export const ZH_MODULES_B: Record<string, string> = {
   'Network was down, so this message was not sent (you stopped waiting). Press Resend to send it again.': '网络断开，这条消息没发出去（你停止了等待）。点「重发」再发一次。',
   'Network is still down, so this message was not sent ({err}). Press Resend once you are back online.': '网络还没恢复，这条消息没发出去（{err}）。网络恢复后点「重发」。',
   'kiro-cli on {host} is not logged in, so this message was not sent. Log in with the card below, then press Resend.': '{host} 上的 kiro-cli 没登录，这条消息没发出去。用下面的卡片登录后点「重发」。',
+  // ── kiroAuthGate.ts ──
+  "kiro-cli on {host} is not logged in. Click \"Log in to kiro\" on the card below: it opens a terminal that logs in on that machine with a device code. Once logged in, this chat reconnects by itself.": "{host} 上的 kiro-cli 没登录。点下面卡片里的「登录 kiro」：会开一个终端，用设备码在那台机器上登录。登上后这条会话会自己重连。",
+  "kiro-cli on this computer is not logged in. Click \"Log in to kiro\" on the card below: it opens a terminal that runs kiro-cli login on this computer. Once logged in, this chat reconnects by itself.": "本机上的 kiro-cli 没登录。点下面卡片里的「登录 kiro」：会在本机开一个终端跑 kiro-cli login。登上后这条会话会自己重连。",
 };

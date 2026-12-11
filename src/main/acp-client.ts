@@ -12,6 +12,7 @@ import { ENGINE_LABEL, REMOTE_ADAPTER_BIN, adapterAuthMessage, adapterMissingMes
 import { adapterExecLine, remoteAdapterLaunchFor, type AdapterVerdict } from './remoteAdapterProbe.ts';
 import { ADAPTER_TAG_ENV } from './remoteLocalTools.ts';
 import { isSshTransportExit, remotePortBusyFromStderr, sshDropMessage } from './transientError.ts';
+import { isKiroNotLoggedInError, kiroNotLoggedInText } from './kiroAuthGate.ts';
 import { tr, trConcat } from './uiText.ts';
 import { NOTE_DETAIL_SEP } from './kirolexNote.ts';
 import { findEffortOption } from './engineEffort.ts';
@@ -1127,11 +1128,15 @@ export class AcpClient extends EventEmitter {
           // data, e.g. a stale session lock or bad session state).
           /* Claude Code / Codex 没登录：ACP 的 auth_required —— 换成说清是哪个工具、去哪登录的那句（原文留在 data） */
           const authMissing = this.engine !== 'kiro' && isAuthRequiredError(msg.error);
+          /* kiro-cli 没登录（「Authentication required. Not logged in…」）：换成「<机器> 上的 kiro-cli 没登录」—— 渲染层据此挂「登录 kiro」卡片（kiroAuthGate.ts） */
+          const kiroNotLoggedIn = this.engine === 'kiro' && isKiroNotLoggedInError(msg.error);
           const e: any = new Error(authMissing
             ? adapterAuthMessage(this.engine as Exclude<Engine, 'kiro'>)
+            : kiroNotLoggedIn ? kiroNotLoggedInText(this.remote?.sshHost)
             : (msg.error.message || JSON.stringify(msg.error)));
-          if (authMissing) e.data = msg.error.data ?? msg.error.message;
+          if (authMissing || kiroNotLoggedIn) e.data = msg.error.data ?? msg.error.message;
           else if (msg.error.data !== undefined) e.data = msg.error.data;
+          if (kiroNotLoggedIn) e.kiroNotLoggedIn = true;
           if (msg.error.code !== undefined) e.code = msg.error.code;
           pending.reject(e);
         } else {
