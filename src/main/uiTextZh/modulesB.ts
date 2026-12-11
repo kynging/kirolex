@@ -389,4 +389,5 @@ export const ZH_MODULES_B: Record<string, string> = {
   '📡 Network is down; rebuilding history resumes once it is back (next check in {s}s)': '📡 网络断开，恢复后继续重建历史（{s} 秒后再检查）',
   'Network was down, so this message was not sent (you stopped waiting). Press Resend to send it again.': '网络断开，这条消息没发出去（你停止了等待）。点「重发」再发一次。',
   'Network is still down, so this message was not sent ({err}). Press Resend once you are back online.': '网络还没恢复，这条消息没发出去（{err}）。网络恢复后点「重发」。',
+  'kiro-cli on {host} is not logged in, so this message was not sent. Log in with the card below, then press Resend.': '{host} 上的 kiro-cli 没登录，这条消息没发出去。用下面的卡片登录后点「重发」。',
 };

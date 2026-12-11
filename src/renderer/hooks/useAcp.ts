@@ -43,6 +43,7 @@ import { asVariants } from '../../main/uiText.ts';
 import { isSafeguardReport } from '../../main/safeguardError.ts';
 import { isUnsentReport } from '../../main/netOffline.ts';
 import { cancelMarksInterrupted } from '../unsentBar';
+import { kiroLoginOffer } from '../kiroLoginView';
 import { withLiveNote, notesAfterReload } from '../noticeMerge.ts';
 import { cleanIpcError } from '../sessionRequestStatus.ts';
 import { firstUserText } from '../titleSource.ts';
@@ -1402,6 +1403,15 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     setInterruptedSessionIds((prev) => (prev.includes(sid) ? prev.filter((id) => id !== sid) : prev));
     offerRerun(sid, msgId);
     setUnsentSessionIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]));
+  };
+  /**
+   * 「没发出去」的原因落在哪：**kiro-cli 没登录**（主进程 notLoggedInUnsentText，`kiroLoginOffer` 认得）→ 会话里放连接失败那条提示，
+   * ChatArea 在它上面挂现成的「登录 kiro」卡片（kiro:login 的 device flow）；其他 → 错误横幅。两种都另外标「没发出去」+「重发」（markUnsent）。
+   */
+  const unsentWhy = (sid: string | null | undefined, msg: string) => {
+    if (!sid) return;
+    if (kiroLoginOffer(msg)) mutateSessionMessages(sid, (prev) => replaceConnectFailureNotices(prev, connectFailureNotice(msg, undefined, uiLangNow())));
+    else noteError(sid, msg);
   };
   const clearRerunOffer = (sid: string) => {
     setUnsentSessionIds((prev) => (prev.includes(sid) ? prev.filter((id) => id !== sid) : prev));
@@ -4954,7 +4964,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         if (handBack('busy')) return;
       } else if (isUnsentReport(msg)) {
         /* 主进程说这条没发出去（断网 / 重建历史没完成）：不再自己重连重发（主进程已经等过 / 试过了），标「没发出去」+「重发」 */
-        noteError(sid, msg);
+        unsentWhy(sid, msg);
         markUnsent(sid!, userMessageId);
         display?.onUnsent?.();
       } else if (isSafeguardReport(msg)) {
@@ -5015,7 +5025,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           turnOutcomeRef.current.set(sid!, { kind: 'error', message: retryErr?.message || t('Failed to send message.') });
           /* 重连后重发报的是「没发出去」（断网 / 重建历史没完成）：同上，标在消息上、给「重发」 */
           if (isUnsentReport(msg)) {
-            noteError(sid, msg);
+            unsentWhy(sid, msg);
             markUnsent(sid!, userMessageId);
             display?.onUnsent?.();
             return;
@@ -5593,7 +5603,7 @@ ${text}`,
       抛给 App 的排空，它认得这句、不放回队列自动重试 —— 你按了停止就是不要它自己再发。
     */
     if (deliveryError && isUnsentReport(String(deliveryError?.message || deliveryError))) {
-      noteError(sessionId, String(deliveryError?.message || deliveryError));
+      unsentWhy(sessionId, String(deliveryError?.message || deliveryError));
       markUnsent(sessionId, userMessageId);
       throw deliveryError;
     }

@@ -30,7 +30,8 @@ describe('prompt：网络错误不判 poisoned、不换后端会话，等网络�
     const cliAt = M.lastIndexOf('const cliWhy = await cliErrorContext(diagHost(entry.profile.remote));', at);
     assert.ok(cliAt > 0 && at - cliAt < 8000, 'cliWhy 在同一个 catch 里先读好');
     assert.match(body, /offlineResendAllowed\(/);
-    assert.match(body, /waitForNetwork\(sessionId, entry\.profile, 'prompt'/);
+    /* 探测按会话当前的 profile（切换远端目标后探新目标，见 netNotLoggedIn.test.ts） */
+    assert.match(body, /waitForNetwork\(sessionId, profileNow, 'prompt'/);
     assert.match(body, /emitNetStatus\(sessionId, true, offlineWaitText\(ms\)\)/);
     /* 停止 → 没发出去；回来了重发一次（标记已重发） */
     assert.match(body, /if \(back === 'cancelled'\) throw new Error\(offlineUnsentText\('stopped'/);
@@ -67,12 +68,14 @@ describe('prime：网络错误不 SPLIT、不 swap、不 GAVE UP，等网络回�
   test('offline 分支在换模型和 primeVerdict（拆块 / 放弃）之前，只等网络、不动游标、continue 同一块', () => {
     const at = loop.indexOf('if (offline) {');
     assert.ok(at > 0);
-    /* 等网络那一段（停止那条收场分支另有测试）：只等、不动游标、不换模型、不拆块 */
+    /* 等网络那一段（没登录 / 停止这两条收场分支另有测试，netNotLoggedIn.test.ts）：只等、不动游标、不换模型、不拆块 */
     const end = loop.indexOf('if (entry.primeNetWaitStopped) {', at);
-    const body = loop.slice(at, end);
+    const body = loop.slice(loop.indexOf('entry.primeNetWaiting = true;', at), end);
+    assert.ok(body.length > 0);
     /* 没停：continue 同一块（游标没动） */
     assert.match(loop.slice(end, loop.indexOf('continue;', end) + 'continue;'.length), /\n\s*\}\s*continue;$/);
-    assert.match(body, /waitForNetwork\(sessionId, entry\.profile, 'prime'/);
+    /* 重建挂在这个执行器上：探它自己的 profile（被换掉时 cancelled） */
+    assert.match(body, /waitForNetwork\(sessionId, \(\) => entry\.profile, 'prime'/);
     assert.match(body, /offlinePrimeText\(ms\)/);
     assert.doesNotMatch(body, /primeCursor|splice|swapSessionModel|primeVerdict|primeGaveUp/);
     assert.ok(at < loop.indexOf("if (step.route === 'model') {"), 'offline 先于换模型');

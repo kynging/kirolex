@@ -66,21 +66,39 @@ export function netBackoffMs(n: number): number {
  * 先等一段再探（刚报的错，立刻探多半还是不通）。`sleep` 要能被取消打断的话，由调用方在里面分小段查 `cancelled`。
  */
 export async function waitUntilOnline(d: {
-  probe: () => Promise<boolean>;
+  /**
+   * true = 通了；false = 还不通；`'not-logged-in'` = 机器连得上、只是 kiro-cli 没登录（远端预检 not-logged-in / 本机 whoami 说没登录）——
+   * 那不是断网，再等也等不来：马上结束等待（调用方给「登录 kiro」卡片、消息保持可重发）。
+   */
+  probe: () => Promise<boolean | 'not-logged-in'>;
   sleep: (ms: number) => Promise<void>;
   cancelled: () => boolean;
   /** 每次开始等之前（第 n 次，等 ms）—— 主进程据此更新界面上的「网络断开」那句。 */
   onWait?: (ms: number, n: number) => void;
-}): Promise<'online' | 'cancelled'> {
+  /**
+   * **这次探测是对哪个目标做的**（机器 / 引擎）。探测发出时记下，回来时再取一次：变了（等待中切换了远端目标 / 换了机器）→
+   * 这个结果说的是旧目标，**丢掉**，马上按新目标重探（不再睡一段）。不给就不校验（老行为）。
+   */
+  targetKey?: () => string;
+  /** 丢掉了一次旧目标的结果（日志用）。 */
+  onStale?: (from: string, to: string, result: boolean | 'not-logged-in') => void;
+}): Promise<'online' | 'cancelled' | 'not-logged-in'> {
   for (let n = 0; ; n++) {
     if (d.cancelled()) return 'cancelled';
     const ms = netBackoffMs(n);
     d.onWait?.(ms, n);
     await d.sleep(ms);
     if (d.cancelled()) return 'cancelled';
-    let ok = false;
-    try { ok = await d.probe(); } catch { ok = false; }
-    if (d.cancelled()) return 'cancelled';
+    let ok: boolean | 'not-logged-in' = false;
+    for (;;) {
+      const sentTo = d.targetKey?.();
+      try { ok = await d.probe(); } catch { ok = false; }
+      if (d.cancelled()) return 'cancelled';
+      const nowTo = d.targetKey?.();
+      if (sentTo === nowTo) break;
+      d.onStale?.(String(sentTo), String(nowTo), ok);
+    }
+    if (ok === 'not-logged-in') return 'not-logged-in';
     if (ok) return 'online';
   }
 }
@@ -284,4 +302,60 @@ export function promptModelStep(d: { kind: BackendErrorKind; errorModel: string 
   if (d.kind !== 'model-unavailable') return 'not-model';
   if (modelSwapPlan({ errorModel: d.errorModel, profileModel: d.profileModel }) === 'realign') return d.realigns < d.maxRealigns ? 'realign' : 'report';
   return 'swap';
+}
+
+/**
+ * **没登录不算断网**（2026-12-11，远端 tokyo-arm 上 kiro-cli `whoami` = Not logged in）：kiro-cli 没登录时每一轮也报
+ * `Internal error … dispatch failure`，原来被当成断网一直等（探测看预检的模型清单，没登录时是空的 → 永远「still offline」），
+ * 而同一时段预检已经连着报了 18 次 not-logged-in。所以：网络类错误先看一次预检 / 登录状态，没登录 → 不等网络，结束这一轮。
+ *
+ * 登录检查的结果怎么走：`not-logged-in` → 登录卡片 + 没发出去（可重发）；其他（ok / 连不上 / 问不出来）→ 照旧当断网等。
+ */
+export type LoginCheck = 'ok' | 'not-logged-in' | 'unreachable' | 'unknown';
+export function offlineRouteAfterLoginCheck(check: LoginCheck): 'login-card' | 'wait-network' {
+  return check === 'not-logged-in' ? 'login-card' : 'wait-network';
+}
+
+/**
+ * 「没登录、这条没发出去」—— 同时让渲染端两条判据都认得：`kiroLoginOffer`（挂「登录 kiro」卡片）和 `isUnsentReport`（标没发出去 + 重发）。
+ */
+export function notLoggedInUnsentText(host: string): string {
+  return tr('kiro-cli on {host} is not logged in, so this message was not sent. Log in with the card below, then press Resend.', { host });
+}
+
+/** 日志行（scope `net`）。 */
+export function netNotLoggedInLine(machine: string, sessionId: string, where: string): string {
+  return `[net] not offline: ${machine} not logged in -> login card sessionId=${sessionId} where=${where}`;
+}
+export function netRetargetLine(sessionId: string, trigger: string, outcome: 'retargeted' | 'cancelled'): string {
+  return `[net] wait ${outcome} by ${String(trigger).trim().replace(/\s+/g, '-')} sessionId=${sessionId}`;
+}
+
+/**
+ * **按「当前目标」做一次检查**（进入等网络之前那次登录检查，index.ts）：检查发出时记下目标（引擎 + 机器），回来时再取一次；
+ * 变了（检查期间切换了远端目标 / 换了机器）→ 这个结果说的是旧目标，丢掉，按新目标重查。和 waitUntilOnline 的 targetKey 同一个道理。
+ */
+export async function checkOnCurrentTarget<T>(d: {
+  check: () => Promise<T>;
+  targetKey: () => string;
+  onStale?: (from: string, to: string, result: T) => void;
+}): Promise<{ result: T; target: string }> {
+  for (;;) {
+    const sentTo = d.targetKey();
+    const result = await d.check();
+    const nowTo = d.targetKey();
+    if (sentTo === nowTo) return { result, target: nowTo };
+    d.onStale?.(sentTo, nowTo, result);
+  }
+}
+
+/**
+ * **按会话当前的引擎选探测方式**（index.ts netProbeFor）：远端预检查的是 kiro-cli（装没装、登没登录、模型清单），
+ * 只对 kiro 有意义。等网络时会话被切到远端 / 本机的 Claude Code / Codex：新执行器已经起来了（切换就是先起新的、成了才换），
+ * 那就是「新目标可用」—— 不拿 kiro 的预检去判它（否则那台机器的 kiro 没登录会误报登录卡片，没装 kiro 会一直等）。
+ */
+export type NetProbeKind = 'executor-ok' | 'kiro-remote-preflight' | 'kiro-local';
+export function netProbeKind(engine: string, remote: boolean): NetProbeKind {
+  if (engine !== 'kiro') return 'executor-ok';
+  return remote ? 'kiro-remote-preflight' : 'kiro-local';
 }

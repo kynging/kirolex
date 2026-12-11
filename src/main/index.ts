@@ -131,7 +131,7 @@ import { staleVerdict, staleRecoveryNote, isBareInternalError, POISONED_AFTER, R
 import { stampCliSessionOwner, pinCliSessionOwnerBeforeRetarget, cliSessionOwnerMismatch } from './cliSessionOwner.ts';
 import { isTransientTransportError as isTransientTransportErrorImpl } from './transientError.ts';
 import { probeHttpsReachable } from './netProbe.ts';
-import { postPrimeAction, stopRoute, promptModelStep } from './netOffline.ts';
+import { postPrimeAction, stopRoute, promptModelStep, checkOnCurrentTarget, netProbeKind, offlineRouteAfterLoginCheck, notLoggedInUnsentText, netNotLoggedInLine, netRetargetLine, type LoginCheck } from './netOffline.ts';
 import { classifyBackendError, classifyWithCliLog, notePrimeFailure, offlineRetryDelayMs, modelRetryDelayMs, modelNameInError, waitUntilOnline, cancellableSleep, pickSwapCandidates, modelSwapPlan, actualFailedModel, needsModelAlign, reportedModelOf, afterPrimeFailure, offlineResendAllowed, offlineWaitText, offlinePrimeText, offlineUnsentText, netOfflineLine, netBackOnlineLine } from './netOffline.ts';
 import { autoRecoveryCard, STUCK_NOTE_GROUP, rollbackBackupDir } from './sessionRecovery.ts';
 import { silentStallAction, isRevisionPromptText, SILENT_STALL_RESEND_GROUP, SILENT_STALL_REPEAT_GROUP } from './silentStall.ts';
@@ -1086,18 +1086,68 @@ async function swapSessionModel(sessionId: string, failedModel: string, label: s
  * **本机连不上模型服务**（`netOffline.ts`）：等网络回来的那几处共用的东西。
  * `netWaits`：正在等网络的会话（按停止 → `cancelled`）；`netResentPrompts`：这条消息已经因为断网自动重发过一次了。
  */
-const netWaits = new Map<string, { cancelled: boolean }>();
+const netWaits = new Map<string, { cancelled: boolean; wake?: boolean }>();
 const netResentPrompts = new Set<string>();
 
-/** 网络回来了没有：本机会话探 kiro-cli 要连的端点（任何 HTTP 响应都算通）；远程会话问那台机器（preflight 能拿到模型清单 = 通）。 */
-async function netProbeFor(profile: AgentProfile): Promise<boolean> {
-  if (profile.remote?.sshHost) {
+/**
+ * 网络回来了没有：本机会话探 kiro-cli 要连的端点（任何 HTTP 响应都算通）；远程会话问那台机器（preflight 能拿到模型清单 = 通）。
+ * **连得上、只是没登录** → `'not-logged-in'`（远端预检 not-logged-in / 本机 whoami 说没登录）：那不是断网，等待马上结束（netOffline.waitUntilOnline）。
+ * 调用方每次都按会话**当前**的 profile 传（切换远端目标后探的是新目标，不是进入等待时那一份）。
+ */
+async function netProbeFor(profile: AgentProfile): Promise<boolean | 'not-logged-in'> {
+  const kind = netProbeKind(engineOf(profile), !!profile.remote?.sshHost);
+  /* 切到了 Claude Code / Codex：新执行器已经起来 = 新目标可用；kiro 的预检 / 登录跟它无关（netOffline.netProbeKind） */
+  if (kind === 'executor-ok') return true;
+  if (kind === 'kiro-remote-preflight' && profile.remote) {
     try {
       const list = await remotePreflight(profile.remote, { force: true });
       return Array.isArray(list) && list.length > 0;
-    } catch { return false; }
+    } catch (err: any) { return err?.preflightCode === 'not-logged-in' ? 'not-logged-in' : false; }
   }
-  return probeHttpsReachable();
+  if (!(await probeHttpsReachable())) return false;
+  return engineOf(profile) === 'kiro' && (await kiroLoginCheck(profile)) === 'not-logged-in' ? 'not-logged-in' : true;
+}
+
+/**
+ * **这台机器上的 kiro-cli 登录了没有**（网络类错误时先问一次，netOffline.offlineRouteAfterLoginCheck）：远端补跑一次预检（force，不吃熔断），
+ * 本机看引擎状态（`kiro-cli whoami`，force）。本机连 kiro 的端点都不通时不下「没登录」的结论（断网时 whoami 也可能失败）—— 那是真断网。
+ */
+async function kiroLoginCheck(profile: AgentProfile): Promise<LoginCheck> {
+  if (engineOf(profile) !== 'kiro') return 'unknown';
+  if (profile.remote?.sshHost) {
+    try { await remotePreflight(profile.remote, { force: true }); return 'ok'; } catch (err: any) {
+      const code = err?.preflightCode;
+      return code === 'not-logged-in' ? 'not-logged-in' : code === 'unreachable' ? 'unreachable' : 'unknown';
+    }
+  }
+  try {
+    const kiro = (await engineStatusesFor('local', true)).find((x) => x.engine === 'kiro');
+    if (kiro?.state !== 'not-logged-in') return kiro?.state === 'ok' ? 'ok' : 'unknown';
+    return (await probeHttpsReachable()) ? 'not-logged-in' : 'unreachable';
+  } catch { return 'unknown'; }
+}
+
+/** 等网络 / 登录检查说的是哪个目标：引擎 + 机器（切换远端目标 / 换机器 / 换引擎就变；只换后端会话不变）。 */
+function netTargetKeyOf(p: AgentProfile): string {
+  return `${engineOf(p)}|${p.remote?.sshHost || 'local'}`;
+}
+
+/** 「<机器> 上的 kiro-cli 没登录」里的那台机器：远端用设置里的机器名（没有就 ssh 主机），本机说「这台电脑」。 */
+function machineLabelOf(profile: AgentProfile): string {
+  const host = profile.remote?.sshHost;
+  if (!host) return tr('this computer');
+  return findRemoteIdForHost(host) || host;
+}
+
+/**
+ * **执行器换了 / 换了后端会话**（切换远端目标、换机器、换引擎、换模型、换后端会话……，`adoptExecutor` / `recreateBackendSession` 调）：
+ * 正在进行的等网络马上醒过来、按会话**当前**的 profile 再探一次（新目标可用 → 在新目标上重发一次，规则照 offlineResendAllowed）；
+ * 重建历史那边的等网络挂在旧执行器上，旧的被换掉就作废（prime 的 cancelled 认 `sessionClients.get(sessionId) !== entry`）。
+ */
+function retargetNetWaits(sessionId: string, trigger: string, previous?: SessionEntry): void {
+  const w = netWaits.get(sessionId);
+  if (w) { w.wake = true; logger.info('net', netRetargetLine(sessionId, trigger, 'retargeted')); }
+  if (previous?.primeNetWaiting && sessionClients.get(sessionId) !== previous) logger.info('net', netRetargetLine(sessionId, trigger, 'cancelled'));
 }
 
 /** 告诉界面这条会话在等网络（`text` = 那句「网络断开，恢复后自动重发」）/ 不等了。 */
@@ -1111,16 +1161,24 @@ function emitNetStatus(sessionId: string, offline: boolean, text?: string): void
  */
 async function waitForNetwork(
   sessionId: string,
-  profile: AgentProfile,
+  /** 每次探测都现取：会话**当前**的 profile（切换远端目标之后探新目标） */
+  profileNow: () => AgentProfile,
   where: 'prompt' | 'prime',
   reason: string,
-  opts: { cancelled: () => boolean; onWait: (ms: number) => void },
-): Promise<'online' | 'cancelled'> {
+  opts: { cancelled: () => boolean; onWait: (ms: number) => void; wake?: { wake?: boolean } },
+): Promise<'online' | 'cancelled' | 'not-logged-in'> {
   logger.warn('net', netOfflineLine(sessionId, reason, where));
   const started = Date.now();
   const r = await waitUntilOnline({
-    probe: () => netProbeFor(profile),
-    sleep: (ms) => cancellableSleep(ms, opts.cancelled),
+    probe: () => netProbeFor(profileNow()),
+    /* 探测是对哪个目标做的：回来时目标已经换了（切换远端 / 换机器 / 换引擎）→ 丢掉这次结果、按新目标马上重探 */
+    targetKey: () => netTargetKeyOf(profileNow()),
+    onStale: (from, to, result) => logger.info('net', `[net] stale probe dropped sessionId=${sessionId} where=${where} probed=${from} now=${to} result=${result} -> re-probing the new target`),
+    /* 执行器换了（retargetNetWaits）：别睡满这一段，马上按新目标再探 */
+    sleep: async (ms) => {
+      await cancellableSleep(ms, () => opts.cancelled() || !!opts.wake?.wake);
+      if (opts.wake) opts.wake.wake = false;
+    },
     cancelled: opts.cancelled,
     onWait: (ms, n) => {
       logger.info('net', `[net] still offline sessionId=${sessionId} where=${where} next probe in ${Math.round(ms / 1000)}s (#${n + 1})`);
@@ -1129,10 +1187,12 @@ async function waitForNetwork(
   });
   if (r === 'online') {
     logger.info('net', netBackOnlineLine(sessionId, where, Date.now() - started));
-    if (!profile.remote?.sshHost) {
+    if (!profileNow().remote?.sshHost) {
       localModelIdsCache = null;
       void localModelIds();
     }
+  } else if (r === 'not-logged-in') {
+    logger.warn('net', netNotLoggedInLine(machineLabelOf(profileNow()), sessionId, where));
   } else {
     logger.info('net', `[net] wait cancelled sessionId=${sessionId} where=${where} after=${Math.round((Date.now() - started) / 1000)}s`);
   }
@@ -2725,12 +2785,33 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           */
           if (offline) {
             const primeCancelled = () => !!entry.primeAbandoned || !!entry.primeNetWaitStopped || sessionClients.get(sessionId) !== entry;
+            /*
+              **没登录不算断网**：先问一次那台机器；没登录 / 等着等着发现没登录 → 这次重建收场，等着它的那条消息**不发**，
+              报「<机器> 上的 kiro-cli 没登录」（登录卡片 + 可重发）；标 primeGaveUp，别让它马上又自动重排、一直「正忙」。
+            */
+            const notLoggedIn = () => {
+              entry.primeGaveUp = true;
+              logger.info('prime', `not logged in on ${machineLabelOf(entry.profile)} sessionId=${sessionId} — rebuild still owed, waiting prompt will NOT be sent`);
+              return { ok: false, error: notLoggedInUnsentText(machineLabelOf(entry.profile)), netStopped: true } as any;
+            };
+            const primeLogin = await kiroLoginCheck(entry.profile);
+            /* 查的这几秒里执行器被换掉了（切换远端目标等）：结果说的是旧机器 —— 丢掉，回到循环顶上按「执行器换了」收场 */
+            if (sessionClients.get(sessionId) !== entry) {
+              logger.info('net', `[net] stale login check dropped sessionId=${sessionId} where=prime result=${primeLogin} (executor replaced while checking)`);
+              continue;
+            }
+            if (offlineRouteAfterLoginCheck(primeLogin) === 'login-card') {
+              logger.warn('net', netNotLoggedInLine(machineLabelOf(entry.profile), sessionId, 'prime'));
+              return notLoggedIn();
+            }
             entry.primeNetWaiting = true;
             try {
-              await waitForNetwork(sessionId, entry.profile, 'prime', msg, {
+              /* 重建挂在这个执行器上：探它自己的 profile（执行器被换掉时 primeCancelled 成立，新执行器自己重建） */
+              const primeBack = await waitForNetwork(sessionId, () => entry.profile, 'prime', msg, {
                 cancelled: primeCancelled,
                 onWait: (ms) => { entry.primeDetail = offlinePrimeText(ms); emitSessionBusy(sessionId); },
               });
+              if (primeBack === 'not-logged-in') return notLoggedIn();
               /* 探测说通了、上一轮却还是网络错（探测的端点通、模型服务不通）：再按退避多等一会儿，照旧当断网 —— 不转成普通失败 */
               const extra = offlineRetryDelayMs(offlineRounds);
               if (extra > 0 && !primeCancelled()) {
@@ -5726,7 +5807,8 @@ async function runPreflight(remote: RemoteTarget, opts?: { force?: boolean }): P
   }
   /* 记进熔断器：紧接着的那些会话直接复用，别把 sshd 压得更死 */
   reachability.fail(host, verdict.message);
-  throw new Error(verdict.message);
+  /* 带上判定（not-logged-in / unreachable …）：断网等待据此分清「没登录」和「连不上」（kiroLoginCheck / netProbeFor） */
+  throw Object.assign(new Error(verdict.message), { preflightCode: verdict.code });
 }
 
 /**
@@ -5855,7 +5937,13 @@ function adoptExecutor(sessionId: string, entry: SessionEntry, what: string): vo
       const carried = entry.compactWait;
       entry.compactWait = undefined;
       entry.compactWaitTimer = undefined;
+      const previous = sessionClients.get(sessionId);
+      /* 新执行器不带旧的那次重建等网络（{ ...oldEntry } 复制过来的标记） */
+      entry.primeNetWaiting = false;
+      entry.primeNetWaitStopped = false;
       sessionClients.set(sessionId, entry);
+      /* 正在等网络：按新执行器（新目标）马上再探；旧执行器上的重建等网络作废（retargetNetWaits） */
+      retargetNetWaits(sessionId, what, previous);
       if (compactHolds(carried) || compactWaiters.has(sessionId)) abandonCompactWait(sessionId, what);
     },
     discard: () => {
@@ -7199,6 +7287,8 @@ async function recreateBackendSession(sessionId: string, entry: SessionEntry, tr
   }
   /* 换完 id，那条旧对话的失败计数就没意义了 */
   cliFailStreak.delete(oldId);
+  /* 换了后端会话：正在等网络的话马上再探一次 */
+  retargetNetWaits(sessionId, trigger);
   return { oldId, newId: made.sessionId };
 }
 
@@ -14571,11 +14661,27 @@ ${hint}` : ''}` };
       }
       const offlineText = `${err?.message || ''}${detail}`;
       if (engineOf(entry.profile) === 'kiro' && !ownsHandOver && classifyWithCliLog(offlineText, cliWhy) === 'offline') {
+        /*
+          **没登录不算断网**（2026-12-11 tokyo-arm）：kiro-cli 没登录时每一轮也是 dispatch failure。先问一次那台机器（远端补跑预检、本机 whoami）：
+          没登录 → 不等网络，结束这一轮，报「<机器> 上的 kiro-cli 没登录，这条消息没发出去」—— 渲染端据此挂「登录 kiro」卡片、标可重发。
+        */
+        /* 按会话**当前**的目标查；查的这几秒里切换了远端目标 → 旧机器的结果丢掉，按新目标重查（checkOnCurrentTarget） */
+        const checkedProfile = entry.profile;
+        const currentProfile = () => sessionClients.get(sessionId)?.profile ?? checkedProfile;
+        const login = await checkOnCurrentTarget({
+          check: () => kiroLoginCheck(currentProfile()),
+          targetKey: () => netTargetKeyOf(currentProfile()),
+          onStale: (from, to, result) => logger.info('net', `[net] stale login check dropped sessionId=${sessionId} where=prompt checked=${from} now=${to} result=${result} -> re-checking the new target`),
+        });
+        if (offlineRouteAfterLoginCheck(login.result) === 'login-card') {
+          logger.warn('net', netNotLoggedInLine(machineLabelOf(currentProfile()), sessionId, 'prompt'));
+          throw new Error(notLoggedInUnsentText(machineLabelOf(currentProfile())));
+        }
         const resendKey = `${sessionId}|${display?.messageId || ''}`;
         const producedText = !!(entry.textThisTurn || entry.assistantBuf);
         const toolsRan = entry.toolsThisTurn || 0;
         if (offlineResendAllowed({ producedText, toolsRan, alreadyResent: netResentPrompts.has(resendKey) })) {
-          const wait = { cancelled: false };
+          const wait: { cancelled: boolean; wake?: boolean } = { cancelled: false };
           /*
             **等网络的整段时间里会话算占用**：内层 finally 已经把 busy 清掉了，不占住的话空闲回收（ensureExecutorCapacity / canEvict）
             会把这个执行器当空闲的收掉，网络回来也没得重发；界面 / 等待退出也会当它空闲。用发送准备的那个占位（sendPrepHolds），
@@ -14584,11 +14690,15 @@ ${hint}` : ''}` };
           const releaseNetHold = sendPrepHolds.hold(sessionId);
           netWaits.set(sessionId, wait);
           emitSessionBusy(sessionId);
-          let back: 'online' | 'cancelled';
+          let back: 'online' | 'cancelled' | 'not-logged-in';
+          /* 探测每次按会话**当前**的执行器 / profile（切了远端目标就探新目标）；会话没了就用进来时那份（随后 cancelled 也会成立） */
+          const enteredProfile = entry.profile;
+          const profileNow = () => sessionClients.get(sessionId)?.profile ?? enteredProfile;
           try {
-            back = await waitForNetwork(sessionId, entry.profile, 'prompt', cliWhy ? `${offlineText} | kiro-cli: ${cliWhy}` : offlineText, {
+            back = await waitForNetwork(sessionId, profileNow, 'prompt', cliWhy ? `${offlineText} | kiro-cli: ${cliWhy}` : offlineText, {
               cancelled: () => wait.cancelled || !sessionClients.has(sessionId) || deletedSessionIds.has(sessionId),
               onWait: (ms) => emitNetStatus(sessionId, true, offlineWaitText(ms)),
+              wake: wait,
             });
           } finally {
             if (netWaits.get(sessionId) === wait) netWaits.delete(sessionId);
@@ -14597,6 +14707,8 @@ ${hint}` : ''}` };
             emitSessionBusy(sessionId);
           }
           if (back === 'cancelled') throw new Error(offlineUnsentText('stopped', offlineText));
+          /* 等着等着发现那台机器只是没登录：同上，登录卡片 + 可重发，不再循环 */
+          if (back === 'not-logged-in') throw new Error(notLoggedInUnsentText(machineLabelOf(profileNow())));
           logger.info('prompt', `网络恢复，自动重发一次 sessionId=${sessionId}`);
           netResentPrompts.add(resendKey);
           try {
