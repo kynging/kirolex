@@ -3368,12 +3368,12 @@ const ChatInputBox = memo<{
     // saveClipboardImage() re-encodes the bitmap into a new PNG and loses the
     // original name, while this references the file itself.
     //
-    // NOTE: `File.path` is an Electron extension (present in Electron 31, which
-    // this app uses). Electron 32+ removed it in favour of
-    // `webUtils.getPathForFile()`. handleDrop above relies on the same property,
-    // so both must be migrated together on an upgrade.
-    const clipFiles = Array.from(e.clipboardData?.files || []) as any[];
-    const withPaths = clipFiles.filter((f) => f && typeof f.path === 'string' && f.path);
+    // NOTE: Electron 32+ removed `File.path`; the path comes from
+    // `webUtils.getPathForFile()` via preload. handleDrop below does the same.
+    const clipFiles = Array.from(e.clipboardData?.files || []);
+    const withPaths = clipFiles
+      .map((f) => ({ f, path: window.kiroApi.getPathForFile?.(f) || '' }))
+      .filter((x) => x.path);
     // What this paste MEANS is decided in `pasteDecision.ts` (pure, tested). The condition used
     // to live here as `hasImage && !plain`, which silently dropped every image pasted from a
     // browser / Word / Excel / a chat app, because those put the image AND its alt text on the
@@ -3387,9 +3387,9 @@ const ChatInputBox = memo<{
       // point where it can still be prevented.
       void (async () => {
         const attached = [] as any[];
-        for (const f of withPaths) {
+        for (const { f, path: filePath } of withPaths) {
           const isImage = /^image\//.test(String(f.type || ''));
-          let p = f.path as string;
+          let p = filePath;
           if (isImage) {
             try { p = (await window.kiroApi.prepareImageAttachment?.(p))?.path || p; } catch {}
           }
@@ -5833,7 +5833,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         // Was missing, so a dropped image was attached as a generic file and never
         // rendered as one. Same MIME test the paste path uses.
         const isImage = /^image\//.test(String(f.type || ''));
-        let p = (f as any).path || f.name;
+        let p = window.kiroApi.getPathForFile?.(f) || f.name;
         // Same dimension cap as the paste path: see prepare-image-attachment.
         if (isImage) {
           try { p = (await window.kiroApi.prepareImageAttachment?.(p))?.path || p; } catch {}

@@ -212,6 +212,7 @@ import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
 import { applyDockIcon, dockIconPath } from './dockIcon';
+import { readClipboardImageBytes } from './clipboardImage';
 import { zoomKeyAction } from './zoomKeys.ts';
 import { primeVerdict, primeGiveUpNote } from './primeRetry.ts';
 import { setUiLang, uiLang, tr, trConcat, trList, bothLangs, textVariants, asVariants, type TextVariants } from './uiText.ts';
@@ -19116,9 +19117,11 @@ ${hint}` : ''}` };
   });
 
   // path, filename, and a small thumbnail data URL for preview.
-  ipcMain.handle('app:save-clipboard-image', () => {
+  ipcMain.handle('app:save-clipboard-image', async () => {
     try {
-      const raw = clipboard.readImage();
+      const bytes = await readClipboardImageBytes(clipboard);
+      if (!bytes) return null;
+      const raw = nativeImage.createFromBuffer(bytes);
       if (raw.isEmpty()) return null;
       // Cap BEFORE writing: this file is what kiro-cli reads into the conversation.
       const capped = capImageSize(raw);

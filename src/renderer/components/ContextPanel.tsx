@@ -36,7 +36,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
           id: `ctx_${Date.now()}_${Math.random().toString(36).slice(2)}`,
           type: 'file',
           name: file.name,
-          path: (file as any).path || file.name,
+          path: window.kiroApi.getPathForFile?.(file) || file.name,
           content: reader.result as string,
         });
       };
@@ -58,7 +58,7 @@ export const ContextPanel: React.FC<ContextPanelProps> = ({
           id: `ctx_${Date.now()}_${Math.random().toString(36).slice(2)}`,
           type: 'file',
           name: file.name,
-          path: (file as any).path || file.name,
+          path: window.kiroApi.getPathForFile?.(file) || file.name,
           content: reader.result as string,
         });
       };

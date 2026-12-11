@@ -259,8 +259,13 @@ test('真起应用：断线 / 重连失败 / 主进程卡住 / reload / owed sna
         if (frozen && e.sender.id === frozen) return;
         if (!fired && key === 'kirolex-queues' && String(value || '').includes(${JSON.stringify(recoverMsg)})) {
           fired = true; frozen = e.sender.id; globalThis.__kxFroze = true;
-          e.sender.once('did-finish-load', () => { frozen = 0; });
-          e.sender.reload();
+          const wc = e.sender;
+          wc.once('did-finish-load', () => { frozen = 0; });
+          /* uiSet 同时镜像到这一页的 localStorage，新的一页在主进程没有这个键时会从那里认领（uiStore.uiGet）。
+             「没写盘」得两份都没有：Electron 44 上旧页刚写的 localStorage 刷新后还在（31 上没留下来），
+             所以先让这一页再也写不了 localStorage、删掉刚镜像的那份，再刷新 */
+          wc.executeJavaScript("Storage.prototype.setItem = function () {}; try { localStorage.removeItem('kirolex-queues'); } catch {} true")
+            .catch(() => {}).then(() => wc.reload());
           return;
         }
         orig(e, key, value);

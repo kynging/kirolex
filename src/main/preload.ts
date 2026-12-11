@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webFrame } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import type { TurnUsage } from './turnUsage.ts';
 
 /** Shared UI state (project groups, split layout, settings, widths…).
@@ -681,6 +681,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
   setHelperModels: (model: string, fallback: string) => ipcRenderer.invoke('app:set-helper-models', model, fallback),
   pickFiles: () => ipcRenderer.invoke('app:pick-files'),
   saveClipboardImage: () => ipcRenderer.invoke('app:save-clipboard-image'),
+  /** On-disk path of a dropped / pasted File ('' for in-memory data such as a screenshot).
+   *  Electron 32 removed `File.path`; this is its replacement. */
+  getPathForFile: (file: File) => { try { return webUtils.getPathForFile(file) || ''; } catch { return ''; } },
 
   /* Registered skills: a skill must be registered (structure rewritten, reviewed, frozen) before a
      project can select it. Stored under ~/.kirolex/flows, never under ~/.kiro. */

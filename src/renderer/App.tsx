@@ -381,6 +381,7 @@ declare global {
       setDraftPastes: (sessionId: string, blocks: any[]) => Promise<{ ok: boolean }>;
       pickFiles: () => Promise<Array<{ path: string; name: string; isImage: boolean }>>;
       saveClipboardImage: () => Promise<{ path: string; name: string; thumbnail: string } | null>;
+      getPathForFile?: (file: File) => string;
       /** Registered flows (KiroLex's own registry, ~/.kirolex/flows). A project may only pick a
        *  CONFIRMED one — a draft nobody checked must not be drawn as if it were the skill. */
       flowRegList?: () => Promise<any[]>;
