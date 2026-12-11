@@ -696,4 +696,16 @@ export const ZH_CHAT: Record<string, string> = {
   'More copy formats': '更多复制格式',
   'Copy as table (HTML + tab-separated text)': '复制为表格（HTML + 制表符文本）',
   'Copy as Markdown': '复制为 Markdown',
+  // ── 没有会话 / 本机没检测到引擎（NoSessionState、新建会话框）──
+  'No chats yet': '还没有会话',
+  'Click “New Session” in the sidebar (or the button below) to start one. Each chat runs on an AI tool you pick: Kiro, Claude Code or Codex.': '点侧栏的「＋ 新建会话」（或下面的按钮）开始。每条会话跑在你选的 AI 工具上：Kiro、Claude Code 或 Codex。',
+  'AI tools on this computer': '本机上的 AI 工具',
+  'No AI tool was detected on this computer, so a chat cannot start yet. Install one above, or go to Settings → Machines → This machine to auto-detect it or enter its launch command.': '本机还没检测到任何 AI 工具，所以现在还开不了会话。可以在上面直接安装一个，或者去 设置 → 机器 → 本机 自动检测、或填写启动命令。',
+  'Open Settings → Machines → This machine': '打开 设置 → 机器 → 本机',
+  'No AI tool detected on this computer': '本机没检测到 AI 工具',
+  'Checking the AI tools on this computer…': '正在检测本机的 AI 工具…',
+  'Could not check the AI tools on this computer': '没能检测本机的 AI 工具',
+  'Checking which AI tools are installed on this computer. You can create the chat once the check is done.': '正在检测本机装了哪些 AI 工具，检测完就可以创建。',
+  'Could not check which AI tools are installed on this computer, so no AI tool is picked for this chat.': '没能检测本机装了哪些 AI 工具，所以这条会话先不选 AI 工具。',
+  'None of Kiro / Claude Code / Codex was detected on this computer. Install one below, or go to Settings → Machines → This machine to auto-detect or set the launch commands.': '本机没检测到 Kiro / Claude Code / Codex 中的任何一个。可以在下面直接安装，或者去 设置 → 机器 → 本机 自动检测、或填写启动命令。',
 };

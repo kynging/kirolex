@@ -20,8 +20,19 @@ export function notifyRemoteTargetsChanged(): void {
   try { window.dispatchEvent(new Event(REMOTE_TARGETS_CHANGED)); } catch { /* 没有 window 的环境 */ }
 }
 
-export function useRemoteTargets(): { enabled: boolean; targets: RemoteTargetInfo[] } {
-  const [state, setState] = useState<{ enabled: boolean; targets: RemoteTargetInfo[] }>({ enabled: false, targets: [] });
+/**
+ * `loaded` / `localBins`：本机那三个启动命令（`config.json` 的 `localBins`）。读到之前 `loaded` 为 false ——
+ * 「本机没设 kiro 启动命令就别去问 kiro 的清单」要分清"没设"和"还没读到"（`engineAvailability.ts`）。
+ */
+export interface RemoteTargetsState {
+  enabled: boolean;
+  targets: RemoteTargetInfo[];
+  loaded: boolean;
+  localBins?: { kiro?: string; claude?: string; codex?: string };
+}
+
+export function useRemoteTargets(): RemoteTargetsState {
+  const [state, setState] = useState<RemoteTargetsState>({ enabled: false, targets: [], loaded: false });
   useEffect(() => {
     let alive = true;
     /*
@@ -32,7 +43,7 @@ export function useRemoteTargets(): { enabled: boolean; targets: RemoteTargetInf
     const load = (): void => {
       void (window as any).kiroApi?.remoteTargets?.().then((r: any) => {
         if (!alive || !r) return;
-        setState({ enabled: !!r.enabled, targets: Array.isArray(r.targets) ? r.targets : [] });
+        setState({ enabled: !!r.enabled, targets: Array.isArray(r.targets) ? r.targets : [], loaded: true, localBins: r.localBins || undefined });
       }).catch(() => {});
     };
     load();

@@ -208,7 +208,8 @@ describe('接线', () => {
 
   test('新建会话框：按将要运行的那台机器（本机 / 选中的远端）显示状态面板，高亮选中的引擎', () => {
     assert.match(A, /const target = newChatRemoteId \? remoteTargets\.targets\.find\(\(r\) => r\.id === newChatRemoteId\) : undefined;/);
-    assert.match(A, /<EngineStatusPanel\s+compact\s+machine=\{target \? target\.id : 'local'\}\s+selected=\{newChatEngine\}/);
+    /* 高亮的是实际会用的那个（本机只在检测到的里挑，engineAvailability.ts） */
+    assert.match(A, /<EngineStatusPanel\s+compact\s+machine=\{target \? target\.id : 'local'\}\s+selected=\{newChatEngineShown \|\| undefined\}/);
   });
 
   test('设置 → 机器 → 本机：列出三个引擎的状态', () => {
@@ -217,7 +218,7 @@ describe('接线', () => {
   });
 
   test('新建会话框：点状态面板的一行直接选中那家（onSelect=setNewChatEngine）；设置页不传、不可点', () => {
-    assert.match(A, /<EngineStatusPanel\s+compact\s+machine=\{target \? target\.id : 'local'\}\s+selected=\{newChatEngine\}\s+onSelect=\{setNewChatEngine\}/);
+    assert.match(A, /<EngineStatusPanel\s+compact\s+machine=\{target \? target\.id : 'local'\}\s+selected=\{newChatEngineShown \|\| undefined\}\s+onSelect=\{setNewChatEngine\}/);
     const at = R.indexOf('<EngineStatusPanel');
     assert.doesNotMatch(R.slice(at, R.indexOf('/>', at)), /onSelect/);
     const S = read('src', 'renderer', 'components', 'EngineStatusPanel.tsx');

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import { baseName } from './pathBits.ts';
 import { type SubagentRow, type TurnSubagent } from '../main/subagents.ts';
 import { uiGet, uiSet, uiRemove } from './uiStore';
@@ -71,7 +71,9 @@ import type { QuestionCard } from '../main/elicitation.ts';
 import type { TurnUsage } from '../main/turnUsage.ts';
 import { replyWaitBadges, type ReplyWatch } from '../main/sessionCalls.ts';
 import { foreignDraftText, rejoinQueueEdit } from './foreignMessages.ts';
-import { EngineStatusPanel } from './components/EngineStatusPanel';
+import { EngineStatusPanel, engineStatusStore } from './components/EngineStatusPanel';
+import { NoSessionState } from './components/NoSessionState';
+import { pickNewChatEngine, kiroListsAllowed, showNoSessionState } from './engineAvailability';
 import { placeholderRows, offloadSummary, offloadFailureText, type OffloadPlaceholderRow, type OffloadedMark } from './offloadView.ts';
 import { noteEngineSwitchResult } from './engineSwitch';
 import { cleanIpcError } from './sessionRequestStatus.ts';
@@ -1282,9 +1284,15 @@ const App: React.FC = () => {
    */
   const [agentsByMachine, setAgentsByMachine] = useState<Record<string, Array<{ name: string; isDefault: boolean; source: 'built-in' | 'global' | 'local' }>>>({});
   const askedAgents = useRef(new Set<string>());
+  /**
+   * 本机设了 kiro 启动命令没有（`kiroListsAllowed`，值在 `remoteTargets` 读到之后填）。没设就不去问本机 kiro 的
+   * 模型 / agent 清单 ——「没有可用引擎时，不要在后台反复调 acp:list-models 去刷报错」。ref：两个 refresh 先于它声明。
+   */
+  const localKiroListsRef = useRef(false);
 
   const refreshAgents = useCallback(async (machine = 'local') => {
     const key = `${AGENTS_CACHE_KEY}${machine === 'local' ? '' : `:${machine}`}`;
+    if (machine === 'local' && !localKiroListsRef.current) return;
     try {
       const data = await window.kiroApi.listKiroAgents(machine === 'local' ? undefined : machine);
       if (!data?.agents?.length) return;
@@ -2431,6 +2439,34 @@ const App: React.FC = () => {
     try { uiSet('kirolex-new-chat-engine', newChatEngine); } catch {}
   }, [newChatEngine]);
   const remoteTargets = useRemoteTargets();
+  /*
+    **本机检测到了哪些引擎**（和新建会话框、设置 → 机器 → 本机同一份 `engines:status`）。这里只订阅、不主动问：
+    新建会话框 / 空状态里的面板挂上时会问，项目里的「＋」没问过时现问（`handleNewSessionInProject`）。
+  */
+  const engineStore = engineStatusStore();
+  const localEngines = useSyncExternalStore(engineStore.subscribe, () => engineStore.get('local'));
+  const localKiroLists = kiroListsAllowed('local', remoteTargets, localEngines?.statuses?.find((x) => x.engine === 'kiro')?.state);
+  localKiroListsRef.current = localKiroLists;
+  /**
+   * **新建会话实际用哪个引擎** ——「不要默认认定 kiro-cli」。本机：在检测到的里挑（记住的那个能用就用它），
+   * 一个都没有 = null（新建会话框里引导去设置、「创建」不可点）。远端：照旧用记住的（不改远程会话的逻辑）。
+   */
+  const newChatEngineFor = useCallback((remoteId: string, statuses = localEngines?.statuses) => (
+    remoteId ? newChatEngine : pickNewChatEngine(newChatEngine, statuses)
+  ), [newChatEngine, localEngines]);
+  /* 新建会话框里显示 / 会用的那个；本机一个都没检测到时为 null */
+  const newChatTargetId = remoteTargets.targets.find((r) => r.id === newChatRemoteId)?.id || '';
+  const newChatEngineShown = newChatEngineFor(newChatTargetId);
+  const noLocalEngine = !newChatTargetId && newChatEngineShown === null;
+  /* 本机还没有一次成功的检测结果：检测中 / 检测失败（这两种也不建会话，见 pickNewChatEngine） */
+  const localDetect: 'done' | 'checking' | 'failed' = localEngines?.statuses ? 'done' : (localEngines?.error !== undefined && !localEngines.loading) ? 'failed' : 'checking';
+  /** 引导去 设置 → 机器（没配远端时落在「本机」那一页：检测 / 安装 / 填启动命令）。 */
+  const openLocalMachineSettings = useCallback(() => {
+    setShowNewChat(false);
+    setSettingsTab('machines');
+    setSettingsNewMachine(false);
+    setShowSettings(true);
+  }, []);
   const [newChatProject, setNewChatProject] = useState<string>(''); // '' = none, '__new__' = create
   const [newChatNewProjectName, setNewChatNewProjectName] = useState('');
 
@@ -3013,34 +3049,64 @@ const App: React.FC = () => {
    * 而主进程起会话时还会再验一遍（`pickRemoteModel`），不会静默跑错。
    */
   /* 只对 kiro 挑（`engineModelPick.ts` newChatModel）：Claude Code / Codex 不塞 kiro 的模型 id，由 engineModels + 适配器清单定 */
-  const modelForNewChat = useCallback((targetId?: string): string => {
+  const modelForNewChat = useCallback((targetId: string | undefined, engine: 'kiro' | 'claude' | 'codex'): string => {
     let wanted: string | undefined;
     try { wanted = uiGet('kirolex-last-model') || undefined; } catch {}
     const list = targetId ? (modelsByMachine[targetId] || []) : models;
-    return newChatModel(newChatEngine, wanted, list.map((m: any) => m?.model_id).filter(Boolean));
-  }, [models, modelsByMachine, newChatEngine]);
+    return newChatModel(engine, wanted, list.map((m: any) => m?.model_id).filter(Boolean));
+  }, [models, modelsByMachine]);
 
   const handleNewSessionInProject = useCallback((project: string) => {
     const target = remoteTargets.targets.find((t) => t.id === newChatRemoteId);
-    void cwdFor(project).then((cwd) => newSession(cwd, modelForNewChat(target?.id), project, undefined, {
-      remoteId: target?.id, remoteLabel: target?.label, engine: newChatEngine,
-    }));
-  }, [newSession, homeDir, modelForNewChat, remoteTargets.targets, newChatRemoteId, newChatEngine]);
+    void (async () => {
+      /* 本机还没问过有哪些引擎：先问（主进程缓存 5 分钟），别拿记住的 / kiro 硬起 */
+      let statuses = localEngines?.statuses;
+      if (!target && !statuses) {
+        await engineStore.load('local');
+        statuses = engineStore.get('local')?.statuses;
+      }
+      const engine = newChatEngineFor(target?.id || '', statuses);
+      if (!engine) {
+        /* 本机一个引擎都没检测到：打开新建会话框（里面有检测 / 安装 / 去设置的引导），不建一条起不来的会话 */
+        setNewChatProject(project);
+        setNewChatNewProjectName('');
+        setShowNewChat(true);
+        return;
+      }
+      const cwd = await cwdFor(project);
+      newSession(cwd, modelForNewChat(target?.id, engine), project, undefined, {
+        remoteId: target?.id, remoteLabel: target?.label, engine,
+      });
+    })();
+  }, [newSession, homeDir, modelForNewChat, remoteTargets.targets, newChatRemoteId, newChatEngineFor, localEngines, engineStore]);
 
   // Create a chat from the New Chat dialog, assigning the chosen project (if any)
   // at creation.
-  const handleCreateChat = useCallback(() => {
+  /* 等检测结果那几秒里再点一次「创建」/ 再按一次 Enter 不该建出两条 */
+  const creatingChatRef = useRef(false);
+  const handleCreateChat = useCallback(async () => {
+    if (creatingChatRef.current) return;
     const proj = newChatProject === '__new__'
       ? (newChatNewProjectName.trim() || undefined)
       : (newChatProject || undefined);
     const target = remoteTargets.targets.find((t) => t.id === newChatRemoteId);
-    void cwdFor(proj).then((cwd) => newSession(cwd, modelForNewChat(target?.id), proj, undefined, {
-      remoteId: target?.id, remoteLabel: target?.label, engine: newChatEngine,
+    /* 框里的检测还没回来就点了「创建」：等它回来再挑（同 handleNewSessionInProject），别拿记住的 / kiro 硬起 */
+    let statuses = localEngines?.statuses;
+    if (!target && !statuses) {
+      creatingChatRef.current = true;
+      try { await engineStore.load('local'); } finally { creatingChatRef.current = false; }
+      statuses = engineStore.get('local')?.statuses;
+    }
+    const engine = newChatEngineFor(target?.id || '', statuses);
+    /* 本机一个引擎都没检测到：不建，框留着（里面是检测 / 安装 / 去设置的引导） */
+    if (!engine) return;
+    void cwdFor(proj).then((cwd) => newSession(cwd, modelForNewChat(target?.id, engine), proj, undefined, {
+      remoteId: target?.id, remoteLabel: target?.label, engine,
     }));
     setShowNewChat(false);
     setNewChatProject('');
     setNewChatNewProjectName('');
-  }, [newChatProject, newChatNewProjectName, newSession, homeDir, modelForNewChat, remoteTargets.targets, newChatRemoteId, newChatEngine]);
+  }, [newChatProject, newChatNewProjectName, newSession, homeDir, modelForNewChat, remoteTargets.targets, newChatRemoteId, newChatEngineFor, localEngines, engineStore]);
 
   const confirmDelete = useCallback(() => {
     if (deleteConfirm) {
@@ -3097,6 +3163,11 @@ const App: React.FC = () => {
       setModelsByMachine((prev) => ({ ...prev, [machine]: list }));
       if (machine === 'local') setModels(list);
     };
+    /* 本机没设 kiro 启动命令：不去问（问了只会报「还没有设置本机的 kiro 启动命令」），有缓存就照旧显示缓存 */
+    if (machine === 'local' && !localKiroListsRef.current) {
+      if (cached.length) apply(cached);
+      return;
+    }
     try {
       const data = await window.kiroApi.listModels(machine === 'local' ? undefined : machine);
       const next = data?.models || [];
@@ -3178,6 +3249,23 @@ const App: React.FC = () => {
     };
   }, [refreshModels]);
 
+  /*
+    **本机刚设好 kiro 启动命令就补问一次清单**（之前没设时 refreshModels / refreshAgents 直接跳过了）。
+    第一次读到配置不算"刚设好"：启动时那一次交给推迟的 warmupDelay（给启动风暴让路）；
+    它已经跑过（配置读得比它晚）才在这里补。
+  */
+  const modelWarmupDoneRef = useRef(false);
+  const localKiroListsWasRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (!remoteTargets.loaded && !localKiroLists) return;
+    const was = localKiroListsWasRef.current;
+    localKiroListsWasRef.current = localKiroLists;
+    if (localKiroLists && (was === false || (was === null && modelWarmupDoneRef.current))) {
+      void refreshModels();
+      void refreshAgents();
+    }
+  }, [localKiroLists, remoteTargets.loaded, refreshModels, refreshAgents]);
+
   /**
    * **网络回来之后把看得见的那几条会话接回来** ——「我看到现在远程会话断了，为什么没有自动刷新」。
    *
@@ -3245,6 +3333,7 @@ const App: React.FC = () => {
        * 4 秒是给 eager-attach 让路，不是魔法数字：日志里 `reveal: window shown` 通常落在 +2～4s。
        */
       const warmupDelay = setTimeout(() => {
+        modelWarmupDoneRef.current = true;
         void refreshModels();
         /* agent 列表走同一条路（`refreshAgents`：空列表不收 + 落盘）—— 不再各写一遍 */
         void refreshAgents();
@@ -5572,9 +5661,20 @@ const App: React.FC = () => {
           之后为什么这个界面还会显示」.
         */}
         {!splitActive ? (
+          /*
+            一条会话都没有（全新安装）：空状态引导，不画会话框和输入框 ——「没有会话时不应显示会话输入框」。
+            有会话时照旧（关掉最后一格落回的那个开屏也不变）。
+          */
+          showNoSessionState({ hydrated, sessionCount: sessions.length }) && !(panes[0] || currentSessionId) ? (
+            <NoSessionState
+              onNewChat={() => { setNewChatProject(''); setNewChatNewProjectName(''); setShowNewChat(true); }}
+              onOpenMachines={openLocalMachineSettings}
+            />
+          ) : (
           // With nothing assigned AND nothing focused this resolves to null, i.e. the
           // ordinary opening screen -- which is where closing the last pane lands.
           renderPane(panes[0] || currentSessionId, true, false)
+          )
         ) : (
           // Nested flex: a column of rows, each row its own set of panes. Dividers
           // are real elements between them, so every split is draggable and the
@@ -5954,19 +6054,48 @@ const App: React.FC = () => {
             <label style={{ display: 'block', fontSize: 12, color: 'var(--text-muted)', marginBottom: 4 }}>
               {t('Which AI')}
             </label>
+            {/*
+              显示的是**实际会用的**那个（`newChatEngineFor`）：本机只在检测到的引擎里挑，不默认 kiro。
+              本机一个都没检测到（`noLocalEngine`）→ 下面一行引导去检测 / 安装，「创建」不可点。
+            */}
             <select
               className="rename-popup-input"
-              value={newChatEngine}
+              value={newChatEngineShown || ''}
               onChange={(e) => setNewChatEngine(e.target.value as 'kiro' | 'claude' | 'codex')}
               style={{ marginBottom: 12 }}
             >
+              {!newChatEngineShown && <option value="" disabled>{
+                noLocalEngine && localDetect === 'checking' ? t('Checking the AI tools on this computer…')
+                  : noLocalEngine && localDetect === 'failed' ? t('Could not check the AI tools on this computer')
+                    : t('No AI tool detected on this computer')
+              }</option>}
               <option value="kiro">Kiro</option>
               <option value="claude">Claude Code</option>
               <option value="codex">Codex</option>
             </select>
-            {newChatEngine !== 'kiro' && (
+            {noLocalEngine && localDetect === 'checking' && (
+              <p className="new-chat-no-engine" style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: -6, marginBottom: 12, lineHeight: 1.5 }}>
+                {t('Checking which AI tools are installed on this computer. You can create the chat once the check is done.')}
+              </p>
+            )}
+            {noLocalEngine && localDetect === 'failed' && (
+              <p className="new-chat-no-engine" style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: -6, marginBottom: 12, lineHeight: 1.5 }}>
+                {t('Could not check which AI tools are installed on this computer, so no AI tool is picked for this chat.')}
+                {' '}
+                <button type="button" className="engine-status-link" onClick={() => { void engineStore.load('local', true); }}>{t('Check again')}</button>
+                <button type="button" className="engine-status-link" onClick={openLocalMachineSettings}>{t('Open Settings → Machines → This machine')}</button>
+              </p>
+            )}
+            {noLocalEngine && localDetect === 'done' && (
+              <p className="new-chat-no-engine" style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: -6, marginBottom: 12, lineHeight: 1.5 }}>
+                {t('None of Kiro / Claude Code / Codex was detected on this computer. Install one below, or go to Settings → Machines → This machine to auto-detect or set the launch commands.')}
+                {' '}
+                <button type="button" className="engine-status-link" onClick={openLocalMachineSettings}>{t('Open Settings → Machines → This machine')}</button>
+              </p>
+            )}
+            {newChatEngineShown && newChatEngineShown !== 'kiro' && (
               <p style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: -6, marginBottom: 12, lineHeight: 1.5 }}>
-                {t('Uses {engine}’s own login and default model. To run it on a remote machine, that machine needs its ACP adapter installed (Settings → Machines → “Install AI tools”) and signed in.', { engine: newChatEngine === 'claude' ? 'Claude Code' : 'Codex' })}
+                {t('Uses {engine}’s own login and default model. To run it on a remote machine, that machine needs its ACP adapter installed (Settings → Machines → “Install AI tools”) and signed in.', { engine: newChatEngineShown === 'claude' ? 'Claude Code' : 'Codex' })}
               </p>
             )}
             {remoteTargets.enabled && remoteTargets.targets.length > 0 && (
@@ -5987,7 +6116,7 @@ const App: React.FC = () => {
                 </select>
                 {newChatRemoteId && (
                   <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 12, lineHeight: 1.5 }}>
-                    {t('Files stay local. The remote {engine} reads and writes the files on this machine through a tunnel (nothing is copied).', { engine: engineCliName(newChatEngine) })}
+                    {t('Files stay local. The remote {engine} reads and writes the files on this machine through a tunnel (nothing is copied).', { engine: engineCliName(newChatEngineShown || newChatEngine) })}
                   </p>
                 )}
               </>
@@ -6002,7 +6131,7 @@ const App: React.FC = () => {
                 <EngineStatusPanel
                   compact
                   machine={target ? target.id : 'local'}
-                  selected={newChatEngine}
+                  selected={newChatEngineShown || undefined}
                   onSelect={setNewChatEngine}
                   title={target ? t('Status on {machine}', { machine: target.label }) : t('Status on this computer')}
                 />
@@ -6010,7 +6139,7 @@ const App: React.FC = () => {
             })()}
             <div className="actions">
               <button className="btn deny" onClick={() => setShowNewChat(false)}>{t('Cancel')}</button>
-              <button className="btn allow" onClick={handleCreateChat}>{t('Create')}</button>
+              <button className="btn allow" onClick={handleCreateChat} disabled={!newChatEngineShown}>{t('Create')}</button>
             </div>
           </div>
         </>

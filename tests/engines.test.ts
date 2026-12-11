@@ -103,7 +103,8 @@ describe('引擎跟着会话走（每一处白名单都要带上它）', () => {
   test('界面：新建对话能选引擎，侧栏只挂远程 tag，kiro 的 agent / 模型下拉对另外两家换成它们自己的', () => {
     const app = read('src', 'renderer', 'App.tsx');
     assert.match(app, /<option value="claude">Claude Code<\/option>/);
-    assert.match(app, /engine: newChatEngine,/);
+    /* 传下去的是挑出来的那个（本机只在检测到的里挑，engineAvailability.ts） */
+    assert.match(app, /remoteId: target\?\.id, remoteLabel: target\?\.label, engine,/);
     assert.match(app, /engine=\{session\?\.engine\}/);
     const sb = read('src', 'renderer', 'components', 'Sidebar.tsx');
     /* 「左侧会话框不要显示 claude 这个 tag，你应该显示的仍然是远程 tag」 */

@@ -139,7 +139,9 @@ describe('接线', () => {
   });
 
   test('渲染层新建会话按引擎选模型', () => {
-    assert.match(A, /newChatModel\(newChatEngine, /);
+    /* 引擎是实际要用的那个（newChatEngineFor 挑出来的，见 engineAvailability.ts），两条入口都按它选模型 */
+    assert.match(A, /newChatModel\(engine, /);
+    assert.equal((A.match(/modelForNewChat\(target\?\.id, engine\)/g) || []).length, 2);
   });
 
   test('attach 不把渲染层带来的模型名写进 Claude / Codex 会话的记录', () => {

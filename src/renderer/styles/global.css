@@ -10887,3 +10887,14 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .context-reminder-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; white-space: normal; }
 .context-reminder-actions .session-notice-action:disabled { cursor: not-allowed; }
 .context-reminder-wait { color: var(--text-muted); }
+
+/* 一条会话都没有时的主区域（NoSessionState）：说明 + 本机引擎状态 + 去设置，没有输入框 */
+.no-session-state { align-items: center; justify-content: center; overflow-y: auto; padding: 24px; }
+.no-session-card { max-width: 520px; text-align: center; color: var(--text-muted); }
+.no-session-icon { font-size: 44px; margin-bottom: 12px; }
+.no-session-title { font-size: 20px; font-weight: 500; margin-bottom: 8px; color: var(--text-secondary); }
+.no-session-text { font-size: 13px; line-height: 1.6; margin: 0 0 14px; }
+.no-session-warn { color: var(--text-secondary); text-align: left; }
+.no-session-new { background: var(--accent); color: white; font-size: 13px; padding: 8px 18px; border: none; border-radius: 6px; cursor: pointer; margin-bottom: 16px; }
+.no-session-settings { margin-left: 0; font-size: 12px; }
+.permission-dialog .btn:disabled { opacity: 0.45; cursor: not-allowed; }
