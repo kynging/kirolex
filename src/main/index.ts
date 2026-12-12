@@ -82,6 +82,7 @@ import { THEME_FILE, ensureThemeFile, readThemeFile, resetThemeFile, themeFilePa
 import { McpComboWatcher, comboFingerprint, remountExclusive, COMBO_FILE_BROKEN } from './mcpComboWatch.ts';
 import { AGENT_PROFILES_REL, PROFILE_CONFLICTS_DIR, PROFILE_ENGINES, agentProfilesRoot, readProfileFile, saveProfileText, readLocalRules, parseClaudeProfile, parseCodexProfile, computeDiff, buildSyncPlan, planHasWork, probeScript, parseProbeOutput, runProfileSync, remotePinCommand, remoteApplyCommand, collectMarketplaceFiles, CLAUDE_PROFILE_TEMPLATE, CODEX_PROFILE_TEMPLATE, type ProfileEngine, type ProbeResult, type DiffItem, type SyncPlan, type ClaudeProfile, type CodexProfile } from './agentProfile.ts';
 import { syncProfileFiles, listLocalProfileFiles, listConflictCopies, readProfileMarks, writeProfileMarks } from './agentProfileSync.ts';
+import { syncSkills, skillReportLine } from './skillSync.ts';
 import { AwsCredsResolver, resolveSyncSnapshot, lockThenResolve, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
 import { SyncRounds, RoundAbandoned, type SyncRound } from './syncRound.ts';
 import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
@@ -9411,6 +9412,26 @@ async function syncAgentProfilesWithBucket(creds: S3Creds, prefix: string | unde
   }
 }
 
+/**
+ * **`~/.kirolex/skills/` 和桶里那份对一下**（判据在 `skillSync.ts` 的 `syncSkills`，逐文件同 agent-profiles）。
+ * 不跟 excludeProjects / 单会话开关走。每轮一行 `[s3] skills …`。出错：这一轮不传。返回传了几个文件。
+ */
+async function syncSkillsWithBucket(creds: S3Creds, prefix: string | undefined): Promise<number> {
+  try {
+    const r = await syncSkills({
+      bucket: bucketOps(creds), prefix, home: KIROLEX_HOME, now: Date.now(), machine: machineTag(os.hostname()),
+      beforeLocalWrite: () => checkLive(creds),   // 被看门狗放弃的那一轮不改本机
+    });
+    logger.info('s3', skillReportLine(r));
+    for (const c of r.conflicts) logger.warn('s3', `skill ${c.name}/${c.rel} 两边都改过，没有覆盖任何一边：本机这份留着，桶里那份存到 ${c.copy}`);
+    return r.uploaded;
+  } catch (err: any) {
+    if (err instanceof RoundAbandoned) throw err;
+    logger.warn('s3', `skills 同步没成功（这一轮不传）：${err?.message || err}`);
+    return 0;
+  }
+}
+
 function walkDirs(dir: string): string[] {
   try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name); } catch { return []; }
 }
@@ -10012,6 +10033,10 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
       /* 远程机器的 AI 工具配置（agent-profiles/）：同样跨电脑共用，两边都改过时留冲突副本、不静默覆盖 */
       round.stage('同步 agent-profiles');
       uploaded += await syncAgentProfilesWithBucket(creds!, cfg.prefix);
+      round.check();
+      /* KiroLex 自己的 skill（skills/<名>/）：同一套逐文件判据，加上整个 skill 的删除记录 / 大小上限（skillSync.ts） */
+      round.stage('同步 skills');
+      uploaded += await syncSkillsWithBucket(creds!, cfg.prefix);
       round.check();
       /* 定时任务（schedules/<会话>/<id>.json）：只管在同步的会话；运行状态只认 runner，定义 runner 本机不收远端改的（scheduleSync.ts） */
       noteScheduleDevices(oldCatalog);

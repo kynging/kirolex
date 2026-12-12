@@ -357,6 +357,9 @@ export interface BucketOps {
 }
 export type CleanupLog = (level: 'info' | 'warn', msg: string) => void;
 
+/** 删掉的 KiroLex skill 在回收站里的目录名前缀（`skillSync.ts`）。 */
+export const SKILL_TRASH_PREFIX = 'skill.';
+
 export function cloudTrashRoot(prefix?: string): string {
   return `${joinPrefix(prefix)}${LAYOUT}/trash/`;
 }
@@ -385,6 +388,16 @@ export interface TrashMeta {
   /** 原来那条 catalog 条目 —— 恢复时放回去。 */
   entry: CatalogEntry;
   objects: number;
+  /**
+   * `'skill'`：这一份是删掉的 KiroLex skill（`skillSync.ts`，目录 `skill.<名>__<时间>/skills/<名>/…`），不是会话 ——
+   * 照样按保留天数到期清空，但不能「恢复到云端备份」（恢复是按会话写 catalog 的）。
+   */
+  kind?: 'skill';
+  /**
+   * skill 的这次移动（`skillSync.ts`）：哪个 skill、按哪条删除记录（删除时间）移的、每个原件复制时的 ETag。
+   * 和 `moving` / `undoPending` 一起用：没做完之前这一份不会被到期清空；由 skillSync 接着做完或撤回，会话的收尾逻辑不碰它。
+   */
+  skillMove?: { name: string; expectDeletedAt: number; originals: Array<{ key: string; etag?: string }> };
   /**
    * 移进回收站之后**没删掉的原件**（`sessions/<id>/` 下）和复制那一刻服务器给它的修改时间。
    * 每轮同步重试删（`retryPendingOriginals`）；修改时间对不上 = 后来被重新写过，不删。没删完之前这一份不做到期清空。
@@ -1081,6 +1094,8 @@ export async function retryPendingOriginals(
   const undeletable = new Map<string, { ids: string[]; n: number; reason: string }>();
   for (const item of items) {
     if (!item.meta) continue;
+    /* 删掉的 KiroLex skill（skillSync.ts）：它的移动 / 撤回由 skill 同步自己做，这里按会话的规矩撤回会撤错地方 */
+    if (item.meta.kind === 'skill') continue;
     /* 上次没撤回完的：接着撤回（只补原位置缺的，不盖新的 —— 不管能不能按版本删都安全） */
     if (item.undoPending) { await undo(item, '上次撤回没做完'); continue; }
     /*
@@ -1414,6 +1429,8 @@ function trashDirOk(dir: string): boolean {
  */
 export async function restoreFromCloudTrash(bucket: BucketOps, prefix: string | undefined, dir: string, now: number, log: CleanupLog): Promise<{ id: string; restored: number; kept: number }> {
   if (!trashDirOk(dir)) throw new Error('回收站目录名不对');
+  /* 会话 id 里没有点（sessionStore.safeId），`skill.` 开头的只会是删掉的 skill */
+  if (dir.startsWith(SKILL_TRASH_PREFIX)) throw new Error('这是删掉的 KiroLex skill，不是会话，不能恢复到云端备份（文件在回收站这一份的 skills/ 下）');
   const base = `${cloudTrashRoot(prefix)}${dir}/`;
   const objs = (await bucket.list(base)).filter((o) => o.key.startsWith(base));
   if (!objs.length) throw new Error('云端回收站里已经没有这一份了');

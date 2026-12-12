@@ -201,11 +201,13 @@ describe('一轮同步（假 S3 计数）：mcp-combos.json 上传 / 下载都�
     assert.ok(s3.gets.includes(COMBOS_KEY));
   });
 
-  test('模拟的这一轮和真实接线对得上：runS3Sync 每轮只调外观 / agent-profiles / 定时任务 / 后台任务这几个配置同步', () => {
+  test('模拟的这一轮和真实接线对得上：runS3Sync 每轮只调外观 / agent-profiles / skills / 定时任务 / 后台任务这几个配置同步', () => {
     const at = M.indexOf('async function runS3Sync(');
     const body = M.slice(at, M.indexOf('function rescheduleS3Sync', at));
     const calls = [...body.matchAll(/await (sync\w+WithBucket)\(/g)].map((m) => m[1]);
-    assert.deepEqual(calls, ['syncAppearanceWithBucket', 'syncAgentProfilesWithBucket', 'syncSchedulesWithBucket', 'syncBgJobsWithBucket']);
+    assert.deepEqual(calls, ['syncAppearanceWithBucket', 'syncAgentProfilesWithBucket', 'syncSkillsWithBucket', 'syncSchedulesWithBucket', 'syncBgJobsWithBucket']);
+    /* skill 同步（skillSync.ts）只碰桶里 skills/ 下和云端回收站，不碰 mcp-combos.json */
+    assert.doesNotMatch(fs.readFileSync(path.join(ROOT, 'src', 'main', 'skillSync.ts'), 'utf-8'), /mcp-combos|mcpCombos/);
     /* 会话 / 记忆的上传循环用的是 planUpload，它的白名单里没有 mcp-combos.json（上面那一轮已验） */
     assert.match(body, /planUpload\(/);
   });

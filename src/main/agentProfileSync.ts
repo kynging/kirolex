@@ -91,14 +91,22 @@ export interface ProfileSyncReport {
   raced: string[];
 }
 
-export async function syncProfileFiles(io: ProfileSyncIo): Promise<ProfileSyncReport> {
+/**
+ * 别的目录（KiroLex 自己的 skill，`skillSync.ts`）也用这一套判据，只是"哪些相对路径同步"和单文件上限不同。
+ * 不传 = agent-profiles 的规矩。
+ */
+export interface FileSyncRules { syncable?: (rel: string) => boolean; maxFile?: number }
+
+export async function syncProfileFiles(io: ProfileSyncIo, rules: FileSyncRules = {}): Promise<ProfileSyncReport> {
+  const syncable = rules.syncable || syncableRel;
+  const maxFile = rules.maxFile ?? PROFILE_FILE_MAX;
   const report: ProfileSyncReport = { uploaded: [], pulled: [], conflicts: [], raced: [] };
   const marks = { ...io.readMarks() };
-  const remoteList = (await io.listRemote()).filter(syncableRel);
-  const rels = [...new Set([...io.listLocal().filter(syncableRel), ...remoteList])].sort();
+  const remoteList = (await io.listRemote()).filter(syncable);
+  const rels = [...new Set([...io.listLocal().filter(syncable), ...remoteList])].sort();
   for (const rel of rels) {
     const got = remoteList.includes(rel) ? await io.get(rel) : null;
-    if (got && got.body.length > PROFILE_FILE_MAX) continue;
+    if (got && got.body.length > maxFile) continue;
     /*
       **本机内容在下载完之后才读**：下载要等网络，这期间你可能在界面上刚存了一份（或者新建了这个文件）。
       先读后等的话，判断用的是旧内容，拉下来就把你刚存的盖掉了。从这里到写盘之间没有 await，
