@@ -213,6 +213,7 @@ import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
 import { applyDockIcon, dockIconPath } from './dockIcon';
+import { detachFromConsole, probeConsoleAttached, readParentCommandLine, scrubDetachEnv, shouldDetachFromConsole } from './consoleDetach';
 import { readClipboardImageBytes } from './clipboardImage';
 import { zoomKeyAction } from './zoomKeys.ts';
 import { primeVerdict, primeGiveUpNote } from './primeRetry.ts';
@@ -11337,14 +11338,25 @@ function ensureExecutorCapacity(excludeId?: string): boolean {
   return true;
 }
 
+/* Windows 上从控制台起来（npm start / 终端里 electron .）：重新拉起自身、原进程退出，控制台窗口跟着关掉（见 consoleDetach.ts）。
+   放在抢单实例锁之前 —— 原进程不碰锁，新进程起来后照常抢；已有实例在跑时由新进程按下面的逻辑交给它。 */
+scrubDetachEnv(process.env);
+const relaunchedDetached = shouldDetachFromConsole({
+  platform: process.platform, argv: process.argv, env: process.env, isPackaged: app.isPackaged,
+  consoleAttached: process.platform === 'win32' && probeConsoleAttached(fs),
+  parentCommandLine: () => readParentCommandLine({ ppid: process.ppid }),
+}) && detachFromConsole({ argv: process.argv, execPath: process.execPath, env: process.env, app, log: (m) => logger.info('app', m) });
+
 // Enforce single instance to prevent localStorage/leveldb corruption from
 // multiple processes (the tray keeps the app alive after closing the window)
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
+const gotSingleInstanceLock = !relaunchedDetached && app.requestSingleInstanceLock();
 /** Distinct exit code so the dev supervisor can tell "another instance owns the
  *  lock" apart from "the code I just compiled is broken" -- retrying the first case
  *  forever is pointless, and that is what a bare non-zero exit looked like. */
 const EXIT_CODE_ALREADY_RUNNING = 42;
-if (!gotSingleInstanceLock) {
+if (relaunchedDetached) {
+  // 已经交给重拉出来的新进程，detachFromConsole 里 app.exit(0) 了
+} else if (!gotSingleInstanceLock) {
   // Say so. This used to quit in total silence, which is indistinguishable from
   // "the app will not start": a stale instance (e.g. one left behind by a dev
   // session whose window never rendered) holds the lock, so every relaunch died
