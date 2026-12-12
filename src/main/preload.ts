@@ -803,6 +803,10 @@ contextBridge.exposeInMainWorld('kiroApi', {
     return () => ipcRenderer.removeListener('remote:bootstrap-output', handler);
   },
   /** 远程机器的 AI 工具配置（`~/.kirolex/agent-profiles/`）：读 / 存 / 和某台机器比 / 同步过去（index.ts `agent-profile:*`）。 */
+  /** 「KiroLex 里的 skill」（`~/.kirolex/skills`，index.ts `kirolex-skills:*` → skillSync.ts）：只读列表 / 删除 / 打开文件夹。 */
+  kirolexSkillsList: () => ipcRenderer.invoke('kirolex-skills:list'),
+  kirolexSkillsDelete: (name: string) => ipcRenderer.invoke('kirolex-skills:delete', name),
+  kirolexSkillsOpenDir: () => ipcRenderer.invoke('kirolex-skills:open-dir'),
   agentProfileRead: () => ipcRenderer.invoke('agent-profile:read'),
   agentProfileSave: (engine: 'claude' | 'codex', text: string, expected?: string | null) => ipcRenderer.invoke('agent-profile:save', engine, text, expected),
   agentProfileOpenDir: () => ipcRenderer.invoke('agent-profile:open-dir'),

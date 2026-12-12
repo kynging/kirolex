@@ -3,6 +3,7 @@ import { useT } from '../hooks/useLang';
 import { formatJsonOnOpen, formatJsonText, jsonErrorAt } from '../jsonText.ts';
 import { JsonCodeEditor } from './JsonCodeEditor';
 import { engineCliName } from '../engineLabel';
+import { KirolexSkillsList } from './KirolexSkillsList';
 
 /**
  * **机器人按钮里 Agent 之外的那几个 tab** —— 每个 tab 都是"文件列表 + 编辑器"，
@@ -71,6 +72,8 @@ export const KiroConfigPanel: React.FC<{
   onOpenMemory?: () => void;
 }> = ({ sessionId, category, onClose, onOpenMemory }) => {
   const instructions = category.kind === 'instructions';
+  /* Skills 页签（kiro / claude / codex 各一个）：上方加「KiroLex 里的 skill」只读列表，下面引擎自己的 skill 目录照旧 */
+  const kirolexSkills = /skills$/.test(category.id);
   const t = useT();
   const [where, setWhere] = useState('');
   const [entries, setEntries] = useState<Entry[]>([]);
@@ -178,7 +181,8 @@ export const KiroConfigPanel: React.FC<{
 
   return (
     <>
-      <div className="agent-config-editor-workspace kiro-config-workspace">
+      {kirolexSkills && <KirolexSkillsList />}
+      <div className={`agent-config-editor-workspace kiro-config-workspace${kirolexSkills ? ' with-kirolex-skills' : ''}`}>
         <aside className="agent-config-agent-list" aria-label={category.label}>
           <div className="agent-config-group-head">
             <span title={t('This is the copy the {engine} on this machine reads', { engine: engineCliName(category.engine) })}>{where || '…'}</span>

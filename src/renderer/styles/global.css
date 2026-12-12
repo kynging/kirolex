@@ -10898,3 +10898,31 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .no-session-new { background: var(--accent); color: white; font-size: 13px; padding: 8px 18px; border: none; border-radius: 6px; cursor: pointer; margin-bottom: 16px; }
 .no-session-settings { margin-left: 0; font-size: 12px; }
 .permission-dialog .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* Skills 页签上方的「KiroLex 里的 skill」（KirolexSkillsList.tsx）：只读列表，限高自己滚，下面的文件编辑区照旧 */
+.agent-config-editor-dialog .kirolex-skills {
+  flex: none; max-height: 32vh; overflow-y: auto; margin: 0 0 8px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--bg-secondary); font-size: 12px;
+}
+.agent-config-editor-dialog .kirolex-skills-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.agent-config-editor-dialog .kirolex-skills-root { color: var(--text-muted); font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-config-editor-dialog .kirolex-skills-note { color: var(--text-secondary); font-size: 11.5px; flex: 1; min-width: 160px; }
+.agent-config-editor-dialog .kirolex-skills-open { padding: 3px 10px; font-size: 12px; }
+.agent-config-editor-dialog .kirolex-skills-empty,
+.agent-config-editor-dialog .kirolex-skills-error { margin-top: 6px; color: var(--text-muted); }
+.agent-config-editor-dialog .kirolex-skills-error { color: var(--error, #ef5350); }
+.agent-config-editor-dialog .kirolex-skills-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.agent-config-editor-dialog .kirolex-skills-row { padding: 6px 0; border-top: 1px solid var(--border); }
+.agent-config-editor-dialog .kirolex-skills-line { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; line-height: 1.6; word-break: break-all; }
+.agent-config-editor-dialog .kirolex-skills-name { font-weight: 600; }
+.agent-config-editor-dialog .kirolex-skills-meta { color: var(--text-secondary); font-size: 11.5px; }
+.agent-config-editor-dialog .kirolex-skills-meta code { font-size: 11px; }
+.agent-config-editor-dialog .kirolex-skills-commit { margin-left: 4px; }
+.agent-config-editor-dialog .kirolex-skills-warn { color: var(--warning); font-size: 11.5px; }
+.agent-config-editor-dialog .kirolex-skills-status { padding: 0 6px; border-radius: 4px; font-size: 11px; border: 1px solid var(--border); color: var(--text-secondary); }
+.agent-config-editor-dialog .kirolex-skills-status.synced { color: var(--success, #4caf50); border-color: color-mix(in srgb, var(--success, #4caf50) 50%, var(--border)); }
+.agent-config-editor-dialog .kirolex-skills-status.conflict,
+.agent-config-editor-dialog .kirolex-skills-status.too-big,
+.agent-config-editor-dialog .kirolex-skills-status.invalid-name { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); }
+.agent-config-editor-dialog .kirolex-skills-delete { margin-left: auto; color: var(--error, #ef5350); }
+.agent-config-editor-dialog .agent-config-editor-workspace.with-kirolex-skills { min-height: 320px; }

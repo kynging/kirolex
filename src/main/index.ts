@@ -82,7 +82,7 @@ import { THEME_FILE, ensureThemeFile, readThemeFile, resetThemeFile, themeFilePa
 import { McpComboWatcher, comboFingerprint, remountExclusive, COMBO_FILE_BROKEN } from './mcpComboWatch.ts';
 import { AGENT_PROFILES_REL, PROFILE_CONFLICTS_DIR, PROFILE_ENGINES, agentProfilesRoot, readProfileFile, saveProfileText, readLocalRules, parseClaudeProfile, parseCodexProfile, computeDiff, buildSyncPlan, planHasWork, probeScript, parseProbeOutput, runProfileSync, remotePinCommand, remoteApplyCommand, collectMarketplaceFiles, CLAUDE_PROFILE_TEMPLATE, CODEX_PROFILE_TEMPLATE, type ProfileEngine, type ProbeResult, type DiffItem, type SyncPlan, type ClaudeProfile, type CodexProfile } from './agentProfile.ts';
 import { syncProfileFiles, listLocalProfileFiles, listConflictCopies, readProfileMarks, writeProfileMarks } from './agentProfileSync.ts';
-import { syncSkills, skillReportLine } from './skillSync.ts';
+import { syncSkills, skillReportLine, listKirolexSkills, deleteLocalSkill, sourceBrowseUrl, SKILLS_REL } from './skillSync.ts';
 import { AwsCredsResolver, resolveSyncSnapshot, lockThenResolve, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
 import { SyncRounds, RoundAbandoned, type SyncRound } from './syncRound.ts';
 import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
@@ -22563,6 +22563,40 @@ ${hint}` : ''}` };
   ipcMain.handle('agent-profile:open-dir', async () => {
     const root = agentProfilesRoot(profileHome);
     try { fs.mkdirSync(path.join(root, 'claude', 'rules'), { recursive: true }); } catch { /* 打开时再报 */ }
+    const err = await shell.openPath(root);
+    return err ? { ok: false, error: err } : { ok: true };
+  });
+
+  /*
+   * 机器人面板 Skills 页签上方的「KiroLex 里的 skill」（~/.kirolex/skills，skillSync.ts）：只读列表 + 删除 + 打开文件夹。
+   * 列表就是同步模块的 listKirolexSkills（清单 / 同步状态 / 冲突副本 / 超限原因），删除走它的 deleteLocalSkill（写删除记录，
+   * 下一轮同步云端那份进回收站、其他电脑跟着删）。
+   */
+  ipcMain.handle('kirolex-skills:list', () => {
+    try {
+      const cfg = loadSyncConfig();
+      const items = listKirolexSkills(KIROLEX_HOME).map((i) => ({
+        ...i, sourceUrl: i.manifest.state === 'ok' ? sourceBrowseUrl(i.manifest.manifest.source) : null,
+      }));
+      return { ok: true, root: path.join(KIROLEX_HOME, SKILLS_REL), s3Enabled: !!cfg.enabled && !!cfg.bucket, items };
+    } catch (error: any) {
+      return { ok: false, error: error?.message || String(error) };
+    }
+  });
+
+  ipcMain.handle('kirolex-skills:delete', (_event, name: string) => {
+    try {
+      const to = deleteLocalSkill(KIROLEX_HOME, String(name ?? ''), Date.now());
+      logger.info('skills', `删除 skill ${name}：本机那份挪到 ${to}，下一轮同步写删除记录`);
+      return { ok: true, trashedTo: to };
+    } catch (error: any) {
+      return { ok: false, error: error?.message || String(error) };
+    }
+  });
+
+  ipcMain.handle('kirolex-skills:open-dir', async () => {
+    const root = path.join(KIROLEX_HOME, SKILLS_REL);
+    try { fs.mkdirSync(root, { recursive: true }); } catch { /* 打开时再报 */ }
     const err = await shell.openPath(root);
     return err ? { ok: false, error: err } : { ok: true };
   });
