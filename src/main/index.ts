@@ -208,7 +208,7 @@ import {
 import { ConvertOnce, LO_PROFILE_DIR, userInstallationArg } from './convertOnce.ts';
 import { logger } from './logger';
 import { createLagMonitor, createSerialLane, lagPhases, yieldToLoop } from './mainLag';
-import { formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
+import { formatRerunTrace, formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
 import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
@@ -17469,6 +17469,11 @@ ${hint}` : ''}` };
   ipcMain.on('app:log-send', (_event, d: unknown) => {
     const e = sanitizeSendTrace(d);
     if (e) logger.info('send', formatSendTrace(e));
+  });
+  /* 编辑重跑的每一步（renderer/rerunWait.ts）：`[rerun] <步骤> sid=… mid=… [after=Nms] [reason=…]` */
+  ipcMain.on('app:log-rerun', (_event, d: unknown) => {
+    const e = sanitizeSendTrace(d);
+    if (e) logger.info('rerun', formatRerunTrace(e));
   });
 
   /** 渲染层的诊断（rendererDiag.ts）：`[rendererlag] blocked=…`（渲染层长任务 ≥ 200ms，带阶段）、`[ctxmenu] open|pointerdown|click|closed …`（侧栏右键菜单）、`[ime] …`（输入框的输入法组字） */

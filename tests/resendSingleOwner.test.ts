@@ -707,9 +707,13 @@ describe('接线（源码扫描）', () => {
     const note = body.indexOf('await window.kiroApi.resendNote?.(sid, target.id, origin, sentId)');
     const cancel = body.indexOf('await window.kiroApi.cancel(sid, modelForSession(sid), true);');
     const rewrite = body.indexOf('await window.kiroApi.rewriteTranscript(sid, storedRetained, { cutAt: target.id });');
-    const send = body.indexOf('await sendMessage(');
+    /* 发送包在 deliver 里（编辑重跑：被「正忙」拒收就进队列，见 rerunWait.ts） */
+    const send = body.indexOf('await deliver((onBusy) => sendMessage(');
     assert.ok(note > 0 && cancel > note && rewrite > cancel && send > rewrite, `顺序：note ${note} < cancel ${cancel} < rewrite ${rewrite} < send ${send}`);
-    assert.match(body, /if \(streamingIdsRef\.current\.has\(sid\) \|\| \(liveOld && sentId !== target\.id\)\) \{/);
+    assert.match(body, /const oldTurnLive = streamingIdsRef\.current\.has\(sid\) \|\| \(liveOld && sentId !== target\.id\);/);
+    /* 正在跑就先停：自动重发直接停，你点的重跑停掉并等它结束（stopAndWaitOldTurn 的 cancel） */
+    assert.match(body, /if \(oldTurnLive\) await stopOldTurn\(\);/);
+    assert.match(body, /stopAndWaitOldTurn\(\{\s*oldTurnLive,\s*cancel: stopOldTurn,/);
     assert.ok(body.indexOf('const sentId = ') < note, '新 id 在记账之前就定下');
     assert.match(body, /rewriteTranscript\(sid, storedRetained, \{ cutAt: target\.id \}\)/);
   });

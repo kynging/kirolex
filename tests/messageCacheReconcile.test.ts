@@ -494,7 +494,8 @@ test('接线：自动重发前先和 store 对账，问题不是这条会话的�
 
 test('接线：只在界面上的消息登记成 localOnly（本地回显、复制会话带过来的历史），pending → 真 id 时跟着搬', () => {
   assert.match(H, /const localOnlyIdsRef = useRef<Map<string, Set<string>>>\(new Map\(\)\);/);
-  const send = H.slice(H.indexOf('const sendMessage = useCallback('), H.indexOf('const sendMessage = useCallback(') + 20000);
+  /* 截到 sendMessage 结束（原来固定 20000 字，函数里多一行就把末尾那段挤出窗口） */
+  const send = H.slice(H.indexOf('const sendMessage = useCallback('), H.indexOf('const sendMessageRef = useRef(sendMessage);'));
   assert.match(send, /if \(localResponse\) \{[\s\S]{0,400}markLocalOnly\(sid, \[userMessageId, response\.id\]\)/);
   assert.match(send, /moveLocalOnly\(prevId, sid\)/);
   /* 发出的那条用户消息、发送失败的报错气泡：为这条会话写的，没落盘也认 */

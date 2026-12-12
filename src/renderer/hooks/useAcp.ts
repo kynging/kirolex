@@ -2,7 +2,8 @@ import { useState, useCallback, useEffect, useMemo, useRef, type SetStateAction 
 import { consumeHandoff } from '../handoffDraft';
 import { type SubagentRow, type TurnSubagent, asTurnSubagents, appendSubagentOutput, foldTurnRoster, noteSubagent } from '../../main/subagents.ts';
 import { withTurnSubagents } from '../subagentGroups.ts';
-import { traceSend } from '../sendTrace.ts';
+import { traceSend, traceRerun } from '../sendTrace.ts';
+import { stopAndWaitOldTurn, deliverRerun, isBusyRejection, planQueuedRerunCut, RERUN_WAIT_MS, type RerunStep } from '../rerunWait.ts';
 import { noteSetSessions, setRendererPhaseSource, startRendererLagMonitor } from '../rendererLag.ts';
 import { isNotConnectedError, queuedSendRefusal } from '../connectingSend.ts';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
@@ -484,7 +485,15 @@ type SendDisplay = {
   onNotDelivered?: (reason: string) => void;
   /** 主进程说「没发出去」（isUnsentReport）：气泡标了「没发出去 · 重发」—— 调用方据此在账本上把它标成「等你决定」（刷新后退回输入框） */
   onUnsent?: () => void;
+  /**
+   * 主进程按「这一轮还在跑」拒收时交还给调用方（编辑重跑：进 KiroLex 队列，见 rerunWait.ts）——
+   * 不再借断线那条 renderer-recover 重连重发（同一条消息两次并发提交，第二次照样被拒、最后悬着）。乐观气泡同时撤掉。
+   */
+  onBusy?: (reason: string) => void;
 };
+
+/** 编辑重跑放进队列的那张卡片（App 的 QueuedMessage 的子集） */
+export type RerunQueueSink = (sessionId: string, item: { id: string; content: string; attachments: any[]; pastes?: any[]; createdAt: number; retryBatch: { id: string; size: number }; rerunOf?: string }) => void;
 
 export function useAcp() {  const [status, setStatus] = useState<ConnectionStatus>('disconnected');
   /** Error banner text PER CHAT.
@@ -1688,6 +1697,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // Anchored to the turn's BASE user message (steers are merged into it on disk, separate in memory).
     const base = found.base;
     const target = msgs[base];
+    /* 这一条正被一张编辑重跑的排队卡片取代（等超时进的队列，重启后恢复的也算）：不重发、不标中断、不放回输入框 —— 卡片发出时会截掉它 */
+    if (rerunReplaces(sid, target.id)) return;
     /*
       **循环的一轮（id `loop_…`）、或者被循环占着的会话：不重发，只认领还在跑的那一轮**。
       循环的轮次归主进程的幂等账本（loopDriver.ts）：重启后「已落地 / 没开始 / in-doubt」由它按 transcript 判；
@@ -1812,6 +1823,8 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
           if (ledgerUnknown) { watchMainResend(sid, target.id, opts); return; }
           /* 主进程在自动重发这一条：等它收场 —— 它的那一轮开跑就接管显示；收场了还没答上再来判一次（这时才轮到这里重发） */
           if (gate?.verdict === 'main-owned') watchMainResend(sid, target.id, opts);
+          /* 这期间这一条被编辑重跑的排队卡片取代了 / 已经截掉了：不标中断、不放回输入框 */
+          if (rerunReplaces(sid, target.id)) return;
           /* 上次已经开始做了（跑过工具 / 出过字）：不自动重发，标成被打断 —— 消息上给「重跑」，由你决定 */
           if (gate?.verdict === 'started') markTurnInterrupted(sid);
           return;
@@ -1876,6 +1889,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     if (!isRebuilding(sid)) setSessionActivity(sid, null);
     recoveryCheckedRef.current.delete(sid);
     if (outcome === 'wait-ledger' || claim?.verdict === 'main-owned') watchMainResend(sid, messageId, opts);
+    if (rerunReplaces(sid, messageId)) return 'refused';
     if (claim?.verdict === 'started') markTurnInterrupted(sid);
     return 'refused';
   };
@@ -1911,6 +1925,22 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       }
     })();
   };
+  /** 编辑重跑等不到旧一轮结束 / 被「正忙」拒收时，把修改后的消息放进 App 的队列（见 rerunFromMessage、rerunWait.ts） */
+  const rerunQueueSinkRef = useRef<RerunQueueSink | null>(null);
+  /** App 的队列里有没有一张卡片要覆盖这一条（`QueuedMessage.rerunOf`）—— App 和上面的出口一起接上 */
+  const rerunQueuedRef = useRef<((sessionId: string, messageId: string) => boolean) | null>(null);
+  /**
+   * **这一条已经被编辑重跑取代了**：排队卡片要覆盖它，或者卡片发出时已经把它截掉了（界面上没了）。
+   * 中断恢复（重启 / 刷新后）据此让位 —— 不然它会把这一轮标成「被打断」、把问题放回输入框（实测重启后输入框里多了一份）。
+   */
+  const rerunReplaces = (sid: string, messageId: string): boolean => {
+    if (rerunQueuedRef.current?.(sid, messageId)) return true;
+    const cur = messagesCacheRef.current.get(sid);
+    return !!cur && rerunCutDoneRef.current.has(`${sid}
+${messageId}`) && !cur.some((m) => m.id === messageId);
+  };
+  /** 编辑重跑的排队卡片发出时截掉的那几条（会话 + 原来那条的 id） */
+  const rerunCutDoneRef = useRef<Set<string>>(new Set());
   // Ref to rerunFromMessage (defined later) so the send path can invoke the
   // overwrite without a circular useCallback dependency.
   /** NOTE the 4th parameter. It exists on `rerunFromMessage` but was MISSING from
@@ -4680,6 +4710,16 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     return () => window.removeEventListener('kirolex:sessions-restored', onRestored);
   }, []);
 
+  /**
+   * 编辑重跑撞上「正忙」（`display.onBusy`）：撤掉乐观气泡、交回调用方排队，不走下面的重连重发。
+   * 中英两版的拒收文字都认（`isBusyRejection`）—— 中文界面下主进程那句原来落进 renderer-recover 那条。
+   */
+  const busyHandBack = (sid: string, userMessageId: string, msg: string, display?: SendDisplay): boolean => {
+    if (!display?.onBusy || !isBusyRejection(msg)) return false;
+    mutateSessionMessages(sid, (current) => current.filter((m) => m.id !== userMessageId));
+    display.onBusy(msg);
+    return true;
+  };
   const sendMessage = useCallback(async (prompt: any[], localResponse?: string, attachments?: any[], model?: string, display?: SendDisplay, targetSid?: string) => {
     // `targetSid` makes this send TARGET-ADDRESSED. Without it this function always
     // sent to whatever chat was focused, which is wrong for every caller that acts
@@ -4983,6 +5023,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       const msg = String(err?.message || '');
       if (isNotConnectedError(msg) && handBack('not-connected')) return;
       traceSend('prompt-failed', { sessionId: sid, messageId: userMessageId, reason: msg.slice(0, 160) });
+      if (busyHandBack(sid!, userMessageId, msg, display)) return;
       // Session is busy with a long turn / context compaction — NOT a dropped
       // connection. Do not reconnect or show a raw remote-method error; show a
       // soft, clear status so it doesn't look broken. The message text stays put.
@@ -5290,13 +5331,75 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // still streaming, abort it first (its partial output is discarded by the
     // truncation below), then reuse the live session to resend the edited text.
     /* 界面不知道、但主进程正在跑原来那条的一轮（它自己的自动重发）：同样先停掉，再截记录 */
-    if (streamingIdsRef.current.has(sid) || (liveOld && sentId !== target.id)) {
+    const oldTurnLive = streamingIdsRef.current.has(sid) || (liveOld && sentId !== target.id);
+    const stopOldTurn = async () => {
       try {
         await window.kiroApi.cancel(sid, modelForSession(sid), true);
       } catch { /* best-effort; truncation + resend still discards it */ }
       removeStreaming(sid);
       dropPermissionCardIfEnded(sid);
+    };
+    /*
+      **你点的重跑：等旧一轮真正结束再截记录、再发**（rerunWait.ts，2026-12-12 实测）—— cancel 只是发出取消请求，
+      后端那一轮要几十秒才真正停；原来马上发，被主进程按「正忙」拒掉，修改后的消息就悬在那里。
+      等的时候状态行显示已等的秒数；等超时 / 发的时候仍被拒 → 进 KiroLex 队列（落盘），旧一轮结束后自动发出。
+      等待期间标「恢复中」（排空队列、空闲回收、自动压缩都让开），别让排着的别的消息抢在它前面。
+      自动重发（carryMark）不走这条：照旧停掉就接着做。
+    */
+    const userRerun = origin === 'user-rerun';
+    const rerunLog = (step: RerunStep, extra?: { afterMs?: number; reason?: string }) => traceRerun(step, {
+      sessionId: sid, messageId: sentId,
+      ...(extra?.afterMs != null ? { afterMs: extra.afterMs } : {}),
+      ...(extra?.reason ? { reason: extra.reason } : step === 'cancel-sent' ? { reason: `old=${target.id}` } : {}),
+    });
+    const ownRecover = userRerun && oldTurnLive && !recoveringRef.current.has(sid);
+    if (ownRecover) markRecovering(sid, true);
+    let oldEnded = true;
+    if (!userRerun) {
+      if (oldTurnLive) await stopOldTurn();
+    } else {
+      ({ ended: oldEnded } = await stopAndWaitOldTurn({
+        oldTurnLive,
+        cancel: stopOldTurn,
+        probe: async () => (await window.kiroApi.getBusyMap?.())?.[sid] ?? null,
+        timeoutMs: RERUN_WAIT_MS,
+        onTick: (ms) => setSessionActivity(sid, t('⏳ Stopping the previous turn… {n}s', { n: Math.round(ms / 1000) })),
+        log: rerunLog,
+      }));
+      if (oldTurnLive) setSessionActivity(sid, null);
     }
+    /**
+     * 发出修改后的消息。你点的重跑：等到了就发、仍被「正忙」拒收（onBusy）就进队列；等超时直接进队列。
+     * `draft` 是进队列时的那张卡片（显示文字、附件、粘贴块带上原文 —— 排空按 `content` 展开占位符）。
+     */
+    const deliver = async (
+      send: (onBusy?: (why: string) => void) => Promise<void>,
+      draft: { content: string; attachments?: any[]; pastes?: any[]; rerunOf?: string },
+    ) => {
+      const sink = rerunQueueSinkRef.current;
+      if (!userRerun || !sink) { await send(); return; }
+      await deliverRerun({
+        ended: oldEnded,
+        send,
+        enqueue: async () => {
+          const pastes = draft.pastes?.length
+            ? await Promise.all(draft.pastes.map(async (blk: any) => {
+              if (typeof blk?.content === 'string') return blk;
+              let body: unknown;
+              try { body = await window.kiroApi.readPaste?.(blk.path); } catch { body = undefined; }
+              return typeof body === 'string' ? { ...blk, content: body } : blk;
+            }))
+            : undefined;
+          /* id = 这次重跑定下的那个消息 id，封成一批：排空时原样用它发（来源标记、主进程去重都认它） */
+          sink(sid, {
+            id: sentId, content: draft.content, attachments: draft.attachments?.length ? draft.attachments : [],
+            ...(pastes?.length ? { pastes } : {}), createdAt: Date.now(), retryBatch: { id: sentId, size: 1 },
+            ...(draft.rerunOf ? { rerunOf: draft.rerunOf } : {}),
+          });
+        },
+        log: rerunLog,
+      });
+    };
 
     noteError(sid, null);
     // A-mode rerun: REUSE the live backend session — never detach + rebuild.
@@ -5306,6 +5409,17 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     // The backend keeps its own internal history (accepted A tradeoff), so the
     // rerun is instant and never shows "正在重建后端会话".
     try {
+      /*
+        **等超时：先不分叉、不截记录**，修改后的消息直接进队列 —— 旧一轮还在跑，现在截的话它收尾时那段半截回复会落在截断点之后
+        （实测：盘上留下一条没有提问的回复），后端忙着也分不了叉。卡片上带着要覆盖的那条（`rerunOf`，随卡片落盘）：
+        这张真正发出去时（后端已空）sendQueuedMessage 先分叉后端、再截记录、再发（`cutForQueuedRerun`）。
+      */
+      if (userRerun && !oldEnded && rerunQueueSinkRef.current) {
+        await deliver(async () => {}, override?.prompt?.length
+          ? { content: override.displayText ?? text, attachments: override.attachments, pastes: override.pastes, rerunOf: target.id }
+          : { content: text, attachments: target.attachments?.map((a) => ({ ...a })), pastes: (target as any).pastes, rerunOf: target.id });
+        return;
+      }
       // Rewrite the durable transcript to exactly the retained messages. Robust:
       // does NOT look up target.id in the transcript (which fails for messages
       // never persisted there, e.g. mid-turn steers). Thinking (💭) segments are
@@ -5355,14 +5469,14 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
         // Overwrite path: send exactly what the composer produced. Display keeps the
         // placeholders (the expanded blob must not be dumped into the bubble) and the
         // attachments are the NEW ones the user just picked.
-        await sendMessage(
-          override.prompt,
+        await deliver((onBusy) => sendMessage(
+          override.prompt!,
           undefined,
           override.attachments?.length ? override.attachments : undefined,
           modelForSession(sid),
-          { text: override.displayText ?? text, ...(override.pastes?.length ? { pastes: override.pastes } : {}), messageId: sentId },
+          { text: override.displayText ?? text, ...(override.pastes?.length ? { pastes: override.pastes } : {}), messageId: sentId, ...(onBusy ? { onBusy } : {}) },
           sid, // the chat whose transcript was just truncated -- never the focused one
-        );
+        ), { content: override.displayText ?? text, attachments: override.attachments, pastes: override.pastes });
         return;
       }
       const keptAttachments = target.attachments?.length
@@ -5393,26 +5507,32 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       } else {
         rerunPrompt.push({ type: 'text', text });
       }
-      await sendMessage(
+      await deliver((onBusy) => sendMessage(
         rerunPrompt,
         undefined,
         keptAttachments,
         modelForSession(sid),
         (keptPastes || sentId)
-          ? { text, ...(keptPastes ? { pastes: keptPastes } : {}), ...(carried ? { messageId: carried } : {}), ...(sentId !== carried ? { messageId: sentId } : {}) }
+          ? { text, ...(keptPastes ? { pastes: keptPastes } : {}), ...(carried ? { messageId: carried } : {}), ...(sentId !== carried ? { messageId: sentId } : {}), ...(onBusy ? { onBusy } : {}) }
           : undefined,
         sid, // same chat that was truncated above; see sendMessage's targetSid
-      );
+      ), { content: text, attachments: keptAttachments, pastes: keptPastes });
     } catch (error: any) {
       mutateSessionMessages(sid, () => current);
       noteError(sid, error?.message || t('Edit and rerun failed.'));
     } finally {
+      if (ownRecover) markRecovering(sid, false);
       void window.kiroApi.resendRelease?.(sid, target.id, origin);
     }
   }, [sendMessage, mutateSessionMessages]);
   // Expose rerunFromMessage to the send path (cancel-overwrite) without a
   // circular useCallback dependency.
   rerunFromMessageRef.current = rerunFromMessage;
+  /** 编辑重跑进 KiroLex 队列的出口：队列归 App 管（落盘在 ui-state 的 kirolex-queues），App 挂载时接上（`setRerunQueueSink`） */
+  const setRerunQueueSink = useCallback((sink: RerunQueueSink | null, queuedRerunOf?: ((sessionId: string, messageId: string) => boolean) | null) => {
+    rerunQueueSinkRef.current = sink;
+    rerunQueuedRef.current = queuedRerunOf || null;
+  }, []);
 
   /**
    * **恢复卡上的「回滚到某条消息」**：主进程先把整份记录备份进回收站、再截短（同编辑重跑的 rewriteTranscript）、
@@ -5442,6 +5562,31 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     条目就从队列里没了。窗口刚刷新、会话列表还没从磁盘读回来时排空先跑，正好走到这里。现在抛 QueuedSendRefused 说清楚：
     还没加载 → 排空放回去、退避再试；归档了 → 排空把文字退回输入框并说一声（归档的会话不接消息）。
   */
+  /**
+   * **编辑重跑等超时进队列的那张，真正发出之前**：和直接重跑同一套 —— Claude / Codex 先让后端忘掉被编辑之后的那段
+   * （forkBackendForEdit，按盘上还没截短的记录找分叉点，分不了时主进程在会话里说一句），再截记录（截断点 = 原来那条）、截界面。
+   * 这时后端已经空了（排空只在不忙时发）。界面上找不到原来那条（重启后这条会话的界面还没读回来 —— 实测）→ 按盘上的记录找；
+   * 盘上也没有（上一次发到一半截过了）→ 不截、不分叉。截不成就抛：这一批放回队头再试。
+   */
+  const cutForQueuedRerun = async (sessionId: string, targetId: string, messageId?: string) => {
+    const plan = planQueuedRerunCut(messagesCacheRef.current.get(sessionId) || [], targetId);
+    let storedRetained: any[] | null = plan ? toStoredTranscript(plan.retained) : null;
+    if (!storedRetained) {
+      let disk: any[] = [];
+      try { const t = await window.kiroApi.readTranscript(sessionId); disk = Array.isArray(t) ? t.filter((m: any) => typeof m?.id === 'string') : []; } catch { disk = []; }
+      storedRetained = planQueuedRerunCut(disk, targetId)?.retained ?? null;
+    }
+    traceRerun(storedRetained ? 'queued-cut' : 'queued-cut-skipped', { sessionId, messageId, reason: `old=${targetId}${plan ? '' : ' (from disk)'}` });
+    if (!storedRetained) return;
+    rerunCutDoneRef.current.add(`${sessionId}
+${targetId}`);
+    if (wantsEditFork(sessionsRef.current.find((s) => s.id === sessionId)?.engine)) {
+      try { await window.kiroApi.forkBackendForEdit?.(sessionId, storedRetained.map((m) => m.id)); } catch { /* 主进程不抛；IPC 本身失败也照常发 */ }
+    }
+    await window.kiroApi.rewriteTranscript(sessionId, storedRetained, { cutAt: targetId });
+    /* 界面上有的才截（没读回来的那份，之后从盘上读到的已经是截过的） */
+    mutateSessionMessages(sessionId, (msgs) => planQueuedRerunCut(msgs, targetId)?.retained ?? msgs);
+  };
   const sendQueuedMessage = useCallback(async (
     sessionId: string,
     text: string,
@@ -5451,11 +5596,14 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       fromHandoff?: string[];
       /** KiroLex 自己发的维护命令（自动压缩的 /compact）：这条会话在等你重发被打断的那一轮时**不发**、返回 'skipped' ——
        *  不能吃掉下面的覆盖标记、把停下的那一轮从记录里截掉（见 App 的自动压缩）。 */
-      maintenance?: boolean },
+      maintenance?: boolean;
+      /** 编辑重跑等超时进队列的那张：发之前先分叉后端、截到这条之前（`cutForQueuedRerun`） */
+      rerunOf?: string },
   ): Promise<'skipped' | void> => {
     const session = sessionsRef.current.find((candidate) => candidate.id === sessionId);
     { const refused = queuedSendRefusal(session, sessionId); if (refused) throw refused; }
     if (options?.maintenance && overwriteTargetRef.current.has(sessionId)) return 'skipped';
+    if (options?.rerunOf) await cutForQueuedRerun(sessionId, options.rerunOf, options.messageId);
 
     // Cancel/interrupt overwrite: if this session was interrupted (cancel or
     // mid-turn death set overwriteTargetRef), the NEXT queued item OVERWRITES
@@ -6726,6 +6874,7 @@ ${text}`,
     duplicateSession,
     retargetPendingSession,
     rerunFromMessage,
+    setRerunQueueSink,
     rollbackToMessage,
     switchSession,
     warmSession,

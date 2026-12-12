@@ -39,6 +39,8 @@ export interface OutboxQueueItem {
   afterRebuild?: boolean;
   retryBatch?: RetryBatch;
   fromHandoff?: string;
+  /** 编辑重跑等超时进队列的那张：发它时覆盖的那条（App 的 QueuedMessage.rerunOf） */
+  rerunOf?: string;
 }
 
 export interface OutboxEntry {

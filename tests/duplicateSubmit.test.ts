@@ -229,7 +229,8 @@ describe('接线：主进程', () => {
 describe('接线：渲染端', () => {
   test('排空 effect：退避期内跳过；messageId 跟着条目走；失败按会话退避、到点叫醒；答过的不放回去', () => {
     const at = APP.indexOf('// Drain every session independently when it becomes idle.');
-    const body = APP.slice(at, at + 7000);
+    /* 截到这个 effect 的依赖数组结束（原来固定 7000 字，effect 里多一行就把末尾的依赖挤出窗口） */
+    const body = APP.slice(at, APP.indexOf('\n  ]);\n', at) + 6);
     assert.match(body, /queueBackoffRef\.current\.blocked\(sessionId, Date\.now\(\)\) \|\|/);
     assert.match(body, /const picked = pickQueuedBatch\(queue, settings\.mergeQueuedMessages && !queue\[0\]\.afterRebuild, queuedBatch\);/);
     assert.match(body, /messageId: picked\.messageId,/);
@@ -244,7 +245,8 @@ describe('接线：渲染端', () => {
 
   test('sendQueuedMessage：挂载失败也把乐观插入的气泡收回去（不然每重试一次多一个）', () => {
     const at = HK.indexOf('const sendQueuedMessage = useCallback(');
-    const body = HK.slice(at, at + 9000);
+    /* 截到 sendQueuedMessage 结束（原来固定 9000 字，函数里多一行就把末尾那段挤出窗口） */
+    const body = HK.slice(at, HK.indexOf('const sendQueuedMessageRef = useRef(sendQueuedMessage);', at));
     assert.match(body, /\} catch \(attachError\) \{[\s\S]{0,200}undoOptimistic\(\);\s*\n\s*throw attachError;/);
     /* 主进程说这一条已经在盘上（答过了 / 上次已经开始执行）时气泡留着 —— 它就是盘上那条 */
     assert.match(body, /if \(deliveryError\) \{[\s\S]{0,200}?if \(!isDuplicateMessageError\(String\(deliveryError\?\.message \|\| deliveryError\)\)\) undoOptimistic\(\);/);

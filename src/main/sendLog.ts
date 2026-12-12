@@ -50,6 +50,8 @@ export interface SendTraceEntry {
   reason?: string | null;
   via?: string | null;
   chars?: number | null;
+  /** `[rerun]` 那几行：旧一轮等了多久（毫秒） */
+  afterMs?: number | null;
 }
 
 /** 一个字段的值：去掉换行 / 空白、截短（日志一行一条，不能被某个原因撑成几屏） */
@@ -66,6 +68,17 @@ export function formatSendTrace(e: SendTraceEntry): string {
   return parts.join(' ');
 }
 
+/**
+ * **编辑重跑**（renderer/rerunWait.ts）的步骤走 `app:log-rerun`，主进程写成单独的 `[rerun]` 一行：
+ *   `[rerun] <步骤> sid=<会话> mid=<新消息 id> [after=<N>ms] [reason=<原因>]`
+ */
+export function formatRerunTrace(e: SendTraceEntry): string {
+  const parts = [clean(e.step, 40) || '?', `sid=${clean(e.sessionId, 80) || '-'}`, `mid=${clean(e.messageId, 80) || '-'}`];
+  if (typeof e.afterMs === 'number' && Number.isFinite(e.afterMs)) parts.push(`after=${Math.max(0, Math.round(e.afterMs))}ms`);
+  if (e.reason) parts.push(`reason=${clean(e.reason)}`);
+  return parts.join(' ');
+}
+
 /** IPC 进来的东西不可信：只收认得的字段、只收字符串 / 数字 */
 export function sanitizeSendTrace(raw: unknown): SendTraceEntry | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -76,5 +89,6 @@ export function sanitizeSendTrace(raw: unknown): SendTraceEntry | null {
   return {
     step, sessionId: s('sessionId'), messageId: s('messageId'), queueId: s('queueId'), reason: s('reason'), via: s('via'),
     chars: typeof r.chars === 'number' ? r.chars : undefined,
+    afterMs: typeof r.afterMs === 'number' ? r.afterMs : undefined,
   };
 }

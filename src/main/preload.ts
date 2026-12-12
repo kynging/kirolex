@@ -188,6 +188,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   logBusyEnter: (d: { sessionId: string; engine?: string; mode?: string; route: string; reason?: string }) => ipcRenderer.send('acp:busy-enter-log', d),
   /** 发送路径每一步写一行主日志 `[send] step=…`（main/sendLog.ts），只发不等 */
   logSend: (d: { step: string; sessionId?: string | null; messageId?: string | null; queueId?: string | null; reason?: string | null; via?: string | null; chars?: number | null }) => ipcRenderer.send('app:log-send', d),
+  /* 编辑重跑的每一步，进主日志 `[rerun] …`（renderer/rerunWait.ts） */
+  logRerun: (d: { step: string; sessionId?: string | null; messageId?: string | null; reason?: string | null; afterMs?: number | null }) => ipcRenderer.send('app:log-rerun', d),
   /** 渲染层诊断进主进程日志：`[rendererlag]` / `[ctxmenu]` / `[ime]`（main/rendererDiag.ts），只发不等 */
   logRendererDiag: (d: { scope: 'rendererlag' | 'ctxmenu' | 'ime' | 'kiro-login'; line: string }) => ipcRenderer.send('app:renderer-diag', d),
   /* 上下文占用提醒 / 压缩进主进程日志（`[context] remind|compact sessionId=… pct=…`） */

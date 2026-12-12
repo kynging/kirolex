@@ -184,6 +184,7 @@ export const ZH_CHAT: Record<string, string> = {
   '⏳ This turn was silent too long and was interrupted; continuing automatically (attempt {n}/{max})…': '⏳ 这一轮静默太久已中断，正在自动续写（第 {n}/{max} 次）…',
   '⏳ No response this turn; interrupted and resending…': '⏳ 这一轮没有响应已中断，正在自动重发…',
   '⏳ The connection dropped mid-turn; reconnecting and resending this turn…': '⏳ 连接中途断了，正在重连并重发这一轮…',
+  '⏳ Stopping the previous turn… {n}s': '⏳ 正在停止上一轮… 已等 {n} 秒',
   'Connecting to chat…': '正在连接会话…',
   'Sent, waiting for {engine} to respond…': '已发送，等待 {engine} 响应…',
   '⏳ The current turn is still running (maybe compacting context); send after it finishes.': '⏳ 当前这一轮还在跑（可能在压缩上下文），等它结束再发。',

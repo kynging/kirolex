@@ -16,6 +16,7 @@ import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobDetailView,
 import { startupBlocksSend } from './createStages';
 import { queueUntilConnected, queueUntilAttached, queueableMessage, waitsForConnection, QueuedSendRefused, newComposerMessageId, type ConnectingFacts } from './connectingSend.ts';
 import { traceSend, takeSteerSubmit, noteSteerSubmit, noteSendNowId, takeSendNowId } from './sendTrace.ts';
+import { queuedRerunTarget } from './rerunWait.ts';
 import { OUTBOX_KEY, readOutbox, withOutboxEntry, withoutOutboxEntry, holdOutboxEntry, directOutboxEntry, queueOutboxEntry, recoverOutbox, requeueAtHead, withoutQueuedEntries, composerQueueEntry, releaseHeld, sendableHead, rekeyOutboxEntry, awaitQueueCard, pendingSteerIds, type Outbox, type QueueHold } from './sendOutbox.ts';
 // 给主会话的交底 —— 它原本对流程一无所知，连执行会话都不知道
 import { consumeHandoff } from './handoffDraft';
@@ -673,6 +674,11 @@ export interface QueuedMessage {
   /** 交给适配器却没轮到、放回来的那条原来的消息 id（主进程 pendingHandoffs）—— 重启恢复时据此不再放回第二遍 */
   fromHandoff?: string;
   /**
+   * **编辑重跑等超时进队列的那张**：它要覆盖的原来那条用户消息的 id（`rerunWait.queuedRerunTarget`）。
+   * 发这张时才分叉后端（Claude / Codex）、截记录；跟着卡片落盘、重启恢复，取消卡片就没了，别的卡片不会消费它。
+   */
+  rerunOf?: string;
+  /**
    * **等你决定、不自动发**（sendOutbox.QueueHold，第 7 轮）：没发出去且窗口刷新了 / 会话归档了 / 正在循环。
    * 卡片照常显示（原文、附件、粘贴块都在）并标出原因，点卡片上的「发送」才发；排空遇到队头是它就不动这条会话。
    */
@@ -1172,6 +1178,7 @@ const App: React.FC = () => {
     duplicateSession,
     retargetPendingSession,
     rerunFromMessage,
+    setRerunQueueSink,
     rollbackToMessage,
     switchSession,
     taskListFor,
@@ -3899,6 +3906,7 @@ const App: React.FC = () => {
             ...(item.retryBatch && typeof item.retryBatch.id === 'string' && Number(item.retryBatch.size) > 0
               ? { retryBatch: { id: item.retryBatch.id, size: Number(item.retryBatch.size) } } : null),
             ...(typeof item.fromHandoff === 'string' ? { fromHandoff: item.fromHandoff } : null),
+            ...(typeof item.rerunOf === 'string' && item.rerunOf ? { rerunOf: item.rerunOf } : null),
           })) as QueuedMessage[];
         if (kept.length) out[sid] = kept;
       }
@@ -3937,6 +3945,17 @@ const App: React.FC = () => {
       updateOutbox((box) => withoutQueuedEntries(box, alive));
     } catch {}
   }, [queuesBySession]);
+  /*
+    **编辑重跑等不到旧一轮结束 / 发的时候被「正忙」拒收**（useAcp rerunFromMessage、rerunWait.ts）：修改后的消息进这条会话的**队头**
+    —— 和普通排队消息同一份、同样落盘，旧一轮结束后由下面的排空照常发出（它替代的就是刚被停掉的那一轮，排在别的排队前面）。
+  */
+  useEffect(() => {
+    setRerunQueueSink((sessionId, item) => {
+      traceSend('enqueue', { sessionId, messageId: item.id, queueId: item.id, reason: 'rerun' });
+      setQueuesBySession((prev) => ({ ...prev, [sessionId]: [item as QueuedMessage, ...(prev[sessionId] || []).filter((q) => q.id !== item.id)] }));
+    }, (sessionId, messageId) => (queuesBySessionRef.current[sessionId] || []).some((q) => q.rerunOf === messageId));
+    return () => setRerunQueueSink(null);
+  }, [setRerunQueueSink]);
   const queueSendingRef = useRef<Set<string>>(new Set());
   /* 排队那条发失败之后按会话退避（`queueRetry.ts`）—— 退避到点时靠 `queueRetryTick` 叫醒排空 effect */
   const queueBackoffRef = useRef(new QueueBackoff());
@@ -4727,10 +4746,12 @@ const App: React.FC = () => {
       */
       /* 这一批里有从「交给适配器却没轮到」放回来的：它们原来的 id 跟着发出去、落进 transcript（重启恢复据此不再放回第二遍） */
       const fromHandoff = consumed.map((item) => item.fromHandoff).filter((x): x is string => !!x);
+      const rerunOf = queuedRerunTarget(consumed);
       const sendOpts = {
         ...(queuedPastes.length ? { displayText: content, pastes: queuedPastes } : null),
         messageId: picked.messageId,
         ...(fromHandoff.length ? { fromHandoff } : null),
+        ...(rerunOf ? { rerunOf } : null),
       };
       let failed = false, heldUnsent = false;
       Promise.resolve(sendQueuedMessage(sessionId, deliveredContent, attachments, sendOpts))

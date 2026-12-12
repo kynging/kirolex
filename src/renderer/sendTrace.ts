@@ -9,6 +9,13 @@ export function traceSend(step: SendStep, fields: Omit<SendTraceEntry, 'step'> =
   } catch { /* 诊断失败不影响发送 */ }
 }
 
+/** 编辑重跑的每一步（renderer/rerunWait.ts）：主进程写成 `[rerun] <步骤> sid=… mid=…` */
+export function traceRerun(step: string, fields: Omit<SendTraceEntry, 'step'> = {}): void {
+  try {
+    (window as any).kiroApi?.logRerun?.({ step, ...fields });
+  } catch { /* 诊断失败不影响发送 */ }
+}
+
 /**
  * 忙时 Enter（插话 / 交给适配器 / 进 KiroLex 队列）那条路的消息 id 交接：输入框在调 `onSteer` 之前记下「这条会话下一次插话是哪个 id」，
  * App 的 handleSteerMessage 一开头（同步）取走 —— 诊断日志里按键那一行和后面插话 / 排队的那几行就对得上（不改 onSteer 的参数，也不改插话的判定）。
