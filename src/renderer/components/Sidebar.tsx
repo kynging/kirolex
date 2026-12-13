@@ -42,6 +42,7 @@ import { offloadTooltip } from '../offloadView.ts';
 import { sessionDotStatus, type SessionStatus as DotStatus } from '../sessionDot.ts';
 import { logCtxMenu } from '../rendererLag.ts';
 import { activitySnapshot, planActivityApply, reorderDeferred, snapshotStale, sortSessionsForDisplay } from '../sessionOrder.ts';
+import { crossDeviceBadgeShown, crossDeviceEntryShown } from '../crossDeviceView.ts';
 
 type SessionStatus = DotStatus;
 
@@ -376,7 +377,7 @@ const SessionItem: React.FC<{
       )}
       {session.pinned && <span className="session-pin" title={t('Pinned')}>📌</span>}
       {/* 开了「在其他电脑上同步」：其他电脑上也有这条时，新消息两边合并（不会让它出现在没有它的电脑上） */}
-      {session.crossDevice && <span className="session-pin session-cross-device" title={t('Syncing new messages with your other computers')}>🔗</span>}
+      {crossDeviceBadgeShown(session) && <span className="session-pin session-cross-device" title={t('Syncing new messages with your other computers')}>🔗</span>}
       {/*
         画布会话那个 🧩 挪到了**右边**那排标记里 —— 「你把 flow 那个 tag 加到会话的右侧，不是左侧」。
         左边这一段是「这一行本身」的东西（分屏序号、📌、状态灯），而 flow 的身份和 worker 的 tag、子代理计数
@@ -1346,8 +1347,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             {`📌 ${ctxSession.pinned ? t('Unpin') : t('Pin')}`}
           </div>
-          {/* 「在其他电脑上同步」：缺省关（只备份）；开了，才自动合并其他电脑上同一条会话的新消息 */}
-          {!ctxSession.id.startsWith('pending_') && onToggleCrossDevice && (
+          {/* 「在其他电脑上同步」：缺省关（只备份）；开了，才自动合并其他电脑上同一条会话的新消息。已归档的不给（crossDeviceView.ts） */}
+          {!ctxSession.id.startsWith('pending_') && onToggleCrossDevice && crossDeviceEntryShown(ctxSession) && (
             <div
               className="context-menu-item"
               title={t('When on, new messages for this chat are merged in from your other computers that also have it (same backup bucket). It does not make the chat appear on computers that do not have it. When off, it is only backed up.')}
@@ -1357,7 +1358,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           )}
           {/* 还没建后端的分叉会话（`pending_*`）：主进程那边还没有记录，同步开关无处可记 —— 置灰并说明，不静默不给 */}
-          {ctxSession.id.startsWith('pending_') && onToggleCrossDevice && (
+          {ctxSession.id.startsWith('pending_') && onToggleCrossDevice && crossDeviceEntryShown(ctxSession) && (
             <div className="context-menu-item disabled" aria-disabled="true" title={t('Available once this chat is created (send a message first)')} onClick={(e) => e.stopPropagation()}>
               {`🔗 ${t('Sync to other computers')}`}
             </div>

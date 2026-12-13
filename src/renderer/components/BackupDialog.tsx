@@ -30,6 +30,7 @@ import { cleanupSentence, backupConfigured } from '../backupGroups.ts';
 import { setSessionSync } from '../../main/syncChoice.ts';
 import { groupBackups, groupSyncProjects, syncRowState, syncSummary, syncSummaryText, includedWhileProjectOff, compareFreshness, freshnessLabel, freshnessClass, groupPickState, groupHeadPick, toggleGroupHeadPick, restoreCounts, restoreCountsText, isPickable } from '../backupGroups.ts';
 import { uiGet, uiSet } from '../uiStore';
+import { crossDeviceEntryShown } from '../crossDeviceView.ts';
 import { useLang, useT } from '../hooks/useLang';
 
 interface Backup {
@@ -48,6 +49,8 @@ interface Backup {
   archived?: boolean;
   /** 本机这条开没开「在其他电脑上同步」（= 恢复页的「自动同步」；本机没有是 false）。 */
   crossDevice?: boolean;
+  /** 本机这条是不是归档的（本机 record.archived）—— 归档的不给自动同步入口；分组仍按云上的 archived。 */
+  localArchived?: boolean;
   /** 本机这条记录的 updatedAt（本机没有是 0）—— 新旧对比用。 */
   localUpdatedAt?: number;
   /** 恢复后会按云上的位置改到别的项目 / 改变归档状态（谁后挪用谁，主进程算的）。 */
@@ -779,6 +782,8 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
                         {(() => {
                           const renderRow = (e: Backup) => {
                           const fresh = compareFreshness(e);
+                          /* 自动同步的状态和按钮：已在本机、而且本机没归档才给（归档的会话没有同步入口） */
+                          const autoSyncShown = e.existsLocally && crossDeviceEntryShown({ archived: e.localArchived });
                           return (
                           <label
                             key={e.id}
@@ -822,12 +827,12 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
                                 ? t('Not on this machine; restoring simply adds it')
                                 : t('This machine {local} · cloud {cloud}', { local: when(e.localUpdatedAt), cloud: when(e.updatedAt) }) + '\n' + t('Restoring merges it with the local copy (deduplicated by message id, sorted by time)')}
                             >{freshnessLabel(fresh, lang)}</span>}
-                            {e.existsLocally && (
+                            {autoSyncShown && (
                               <span className="backup-restore-meta" title={t('Auto-sync = "Sync to other computers": new messages from your other computers are merged in automatically.')}>
                                 {e.crossDevice ? t('Auto-sync: on') : t('Auto-sync: off')}
                               </span>
                             )}
-                            {e.existsLocally && !e.crossDevice && (
+                            {autoSyncShown && !e.crossDevice && (
                               <button className="remote-btn backup-autosync" disabled={!!busy}
                                       title={t('Same as right-clicking the chat in the sidebar → "Sync to other computers". Does not restore or merge anything now.')}
                                       onClick={(ev) => { ev.preventDefault(); ev.stopPropagation(); void enableOne(e.id); }}>

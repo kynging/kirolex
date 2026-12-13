@@ -129,7 +129,7 @@ export function effectiveShared(
  */
 export function planBucketMerges(
   catalog: Catalog | null, localIds: Iterable<string>, thisMachine: string, seen: BucketSeen, now = Date.now(),
-  localFlags: ReadonlyMap<string, { crossDevice?: unknown; crossDeviceChangedAt?: unknown }> = new Map(),
+  localFlags: ReadonlyMap<string, { crossDevice?: unknown; crossDeviceChangedAt?: unknown; archived?: unknown }> = new Map(),
 ): CatalogEntry[] {
   if (!catalog || !Array.isArray(catalog.entries)) return [];
   let c: Catalog;
@@ -138,6 +138,8 @@ export function planBucketMerges(
   const out: CatalogEntry[] = [];
   for (const id of localIds) {
     const e = byId.get(id);
+    /* 本机已归档的不合并（「归档的会话不应该有同步按钮」）—— crossDevice 标记不动，取消归档后下一轮照原设置合并 */
+    if (localFlags.get(id)?.archived === true) continue;
     if (!e || !effectiveShared(localFlags.get(id), e)) continue;
     if (bucketMergeVerdict(e, thisMachine, seen).merge) out.push(e);
   }

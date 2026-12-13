@@ -282,15 +282,16 @@ export interface RestoreCounts {
   notLocal: number;
   /** 已在本机 */
   local: number;
-  /** 已在本机、但没开自动同步（「在其他电脑上同步」） */
+  /** 已在本机、没归档、但没开自动同步（「在其他电脑上同步」） */
   localNoSync: number;
   localNoSyncIds: string[];
 }
 
 /** 恢复页顶部那行计数：「云上 N 条：本机没有 A 条，已在本机 B 条（其中 C 条没开自动同步）」 */
-export function restoreCounts(entries: Array<{ id: string; existsLocally?: boolean; crossDevice?: boolean }>): RestoreCounts {
+export function restoreCounts(entries: Array<{ id: string; existsLocally?: boolean; crossDevice?: boolean; localArchived?: boolean }>): RestoreCounts {
   const local = entries.filter((e) => e.existsLocally);
-  const noSync = local.filter((e) => !e.crossDevice);
+  /* 本机已归档的没有同步入口（crossDeviceView.ts），不算「没开」、也不进「全部开启」 */
+  const noSync = local.filter((e) => !e.crossDevice && !e.localArchived);
   return { total: entries.length, notLocal: entries.length - local.length, local: local.length, localNoSync: noSync.length, localNoSyncIds: noSync.map((e) => e.id) };
 }
 

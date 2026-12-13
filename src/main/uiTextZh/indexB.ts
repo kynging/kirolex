@@ -101,6 +101,7 @@ export const ZH_INDEX_B: Record<string, string> = {
   '{host} did not report a model list (does its kiro-cli version not support this probe?)': '{host} 没有报出模型列表（kiro-cli 版本不认这个探测？）',
   '{path} on {host} is a directory, not a file': '{host} 上的 {path} 是目录，不是文件',
   'This session does not exist on disk (it may have been deleted), so it will not be rebuilt.': '该会话在磁盘上不存在（可能已被删除），不再重建。',
+  'This session is archived; unarchive it before syncing it to other computers.': '这条会话已归档，取消归档后才能在其他电脑上同步。',
   'Cannot reach {host}, so nothing was written back this time ({err}). Submit again once it is reachable': '连不上 {host}，这次没写回（{err}）—— 等它连上再提交',
   'This file is larger than the preview limit (512KB), so it was not backed up': '这个文件比预览上限（512KB）大 —— 没备份',
   'The content is empty, so nothing was written': '内容是空的，不写',

@@ -9785,7 +9785,8 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
       */
       const bucketSeen = readBucketSeen(S3_BUCKET_SEEN_PATH);
       /* 只合开了「在其他电脑上同步」的（本机这条开着、或桶里那条开着）；没开的只备份 */
-      const localFlags = new Map(sessions.map((r) => [r.id, { crossDevice: r.crossDevice, crossDeviceChangedAt: r.crossDeviceChangedAt }]));
+      /* 本机已归档的不合并（planBucketMerges）—— crossDevice 标记保留，取消归档后照原设置恢复 */
+      const localFlags = new Map(sessions.map((r) => [r.id, { crossDevice: r.crossDevice, crossDeviceChangedAt: r.crossDeviceChangedAt, archived: r.archived }]));
       const conflicts = planBucketMerges(oldCatalog, sessions.map((r) => r.id), thisMachine, bucketSeen, Date.now(), localFlags);
       /*
         **冲突自动合并** ——「这个不对，很显然应该自动合并」（见 `mergeBucketSession`）。
@@ -12451,6 +12452,8 @@ app.whenReady().then(async () => {
           existsLocally: local.has(e.id),
           /* 本机这条开没开「在其他电脑上同步」（恢复页的「自动同步：开 / 关」；本机没有 = false） */
           crossDevice: isShared(recById.get(e.id)),
+          /* 本机这条归档了没有 —— 归档的会话在恢复页不给自动同步入口（分组仍按云上的 archived） */
+          localArchived: !!recById.get(e.id)?.archived,
           /* 新旧对比用（本机较新 / 云上较新 / 两边一样） */
           localUpdatedAt: recById.get(e.id)?.updatedAt || 0,
           /* 恢复后位置会不会按云上的改（谁后挪用谁，见 `s3:restore`）—— 确认框里要说出来 */
@@ -22158,6 +22161,8 @@ ${hint}` : ''}` };
     if (refused) return { ok: false, error: refused };
     const rec = store.readRecord(id);
     if (!rec) return { ok: false, error: tr('This session does not exist on disk (it may have been deleted), so it will not be rebuilt.') };
+    /* 归档的会话没有同步入口（界面上都不给），这里再挡一次别的入口；关掉照常放行 */
+    if (on && rec.archived) return { ok: false, error: tr('This session is archived; unarchive it before syncing it to other computers.') };
     const next: store.SessionRecord = { ...rec, id, crossDeviceChangedAt: Date.now() };
     if (on) next.crossDevice = true; else delete next.crossDevice;
     try { store.writeRecordKeepUpdatedAt(next); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
