@@ -617,9 +617,10 @@ export const ZH_CHAT: Record<string, string> = {
   'Apply for the Cyber Verification Program': '申请 Cyber Verification Program',
   'Original error (for troubleshooting)': '原始报错（排查用）',
   // ── 会话卡住 → 恢复选择器（ChatArea 的 SafeguardCard，main/sessionRecovery.ts） ──
-  '🔧 Recover this chat': '🔧 恢复这条会话',
+  '🔧 Troubleshoot this chat': '🔧 排查这条会话',
   'KiroLex already retried and switched backend sessions where it could. Sending again will most likely fail the same way; pick a way out below.': 'KiroLex 已经在能做的范围里自动重试、换过后端会话了。再发多半还是同样失败；从下面选一个出路。',
   'If this chat is stuck or keeps getting blocked, pick a way out below.': '这条会话卡住了、或者一直被拦，从下面选一个出路。',
+  'When a chat gets stuck or keeps getting blocked, these are the ways out.': '会话卡住或被拦时，可以用下面这些办法。',
   'Switch to another model': '换一个模型',
   'Switch to another engine': '换一个引擎',
   'Switch engine': '换引擎',

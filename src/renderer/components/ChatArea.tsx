@@ -104,7 +104,7 @@ import { parseDeniedNoteGroup, deniedRoleArn, deniedCardPolicy, bedrockNoteActiv
 import { isSafeguardNoteGroup, safeguardModelChoices, cyberVerificationUrl, type ModelChoice } from '../../main/safeguardError.ts';
 import { isStuckNoteGroup, isRecoveryNoteGroup, rollbackChoices } from '../../main/sessionRecovery.ts';
 import { liveStallClock, splitMinSec, isSilentStallRepeatGroup } from '../../main/silentStall.ts';
-import { takeRecoveryRequest, subscribeRecoveryRequests } from '../recoveryRequest';
+import { takeRecoveryRequest, subscribeRecoveryRequests, recoveryIntro, type RecoveryOrigin } from '../recoveryRequest';
 import { bedrockCheckStore } from '../bedrockCheckStore.ts';
 import { PolicyBox, WebSearchToggle } from './BedrockIam';
 import { accentEngine } from '../engineTheme.ts';
@@ -1523,7 +1523,7 @@ const RECOVERY_ENGINES: readonly RecoveryEngine[] = ['kiro', 'claude', 'codex'];
  *   · 会话里的提示（落盘、自动弹，判据 `main/sessionRecovery`）：模型的安全过滤把整条会话标记了（`noteSafeguardBlock`）/
  *     同一上下文连续两次无输出静默卡住（`noteSilentStallRepeated`，`main/silentStall.ts`）/
  *     压缩那一下失败了、这一轮什么都没出（`noteCompactFailed`）/ 连着失败、自愈也试过了还不行（`noteSessionStuck`）；
- *   · 你从侧栏会话菜单「🔧 恢复这条会话…」主动调出（`onClose` 有值；不落盘，关掉就收起）。
+ *   · 你从侧栏会话菜单「🔧 排查卡住 / 被拦…」主动调出（`onClose` 有值；不落盘，关掉就收起；`origin` = menu，说明用中性的那句）。
  *
  * 出口全是既有入口，这里只聚合：
  *   1. 换一个模型 —— 模型下拉同一个入口（安全过滤那一类首选：同一模型上发什么都会被拦），换完点「重跑」；
@@ -1545,7 +1545,9 @@ export const SafeguardCard = memo<{
   onRollback?: (sessionId: string, messageId: string) => Promise<{ ok: boolean; removed?: number; error?: string }>;
   /** 主动调出的那张：关掉只是收起 */
   onClose?: () => void;
-}>(({ message, count, sessionId, modelSwitch, engine, messages, onRollback, onClose }) => {
+  /** 主动调出的那张是怎么来的（`recoveryRequest.RecoveryOrigin`）：menu = 会话菜单（中性说明），auto = 程序弹的 */
+  origin?: RecoveryOrigin;
+}>(({ message, count, sessionId, modelSwitch, engine, messages, onRollback, onClose, origin = 'auto' }) => {
   const t = useT();
   const hide = useSyncExternalStore(noticeHideStore.subscribe, noticeHideStore.get);
   const manual = !!onClose;
@@ -1565,7 +1567,7 @@ export const SafeguardCard = memo<{
   const [pickedPoint, setPickedPoint] = useState('');
   const [rollback, setRollback] = useState<{ phase: 'idle' | 'confirm' | 'working' | 'done' | 'failed'; error?: string; removed?: number }>({ phase: 'idle' });
   if (!manual && isNoticeHidden({ id: message.id, noteGroup: message.noteGroup }, hide)) return null;
-  const { main, detail } = manual ? { main: t('🔧 Recover this chat'), detail: '' } : splitNoteDetail(message.content);
+  const { main, detail } = manual ? { main: t('🔧 Troubleshoot this chat'), detail: '' } : splitNoteDetail(message.content);
   const badge = repeatBadge(count);
   const target = choices.some((o) => o.value === picked) ? picked : (choices[0]?.value || '');
   const targetEngine = engineChoices.find((e) => e === pickedEngine) || engineChoices[0];
@@ -1600,15 +1602,19 @@ export const SafeguardCard = memo<{
     const r = await onRollback(sessionId, point.id).catch((err) => ({ ok: false, error: cleanIpcError(err), removed: undefined }));
     setRollback(r.ok ? { phase: 'done', removed: r.removed, error: r.error } : { phase: 'failed', error: r.error });
   };
-  const intro = kind === 'safeguard'
+  const introKind = recoveryIntro(kind, origin);
+  const intro = introKind === 'safeguard'
     ? t('Retrying, or sending anything else (even one word) on the same model, gets the same error, so KiroLex did not resend it or switch backend sessions automatically.')
-    : kind === 'compact'
+    : introKind === 'compact'
       ? t('Compaction is itself a model call; when it fails the turn ends with nothing. Your message is still in the chat.')
-      : kind === 'stuck'
+      : introKind === 'stuck'
         ? t('KiroLex already retried and switched backend sessions where it could. Sending again will most likely fail the same way; pick a way out below.')
-        : kind === 'silent'
+        : introKind === 'silent'
           ? t('This turn was resent once and went silent again in the same context: no output, no tool running, no error. Resending on the same context will most likely hang again; switching engines or starting a new backend session is recommended.')
-        : t('If this chat is stuck or keeps getting blocked, pick a way out below.');
+        : introKind === 'menu'
+          /* 从会话菜单主动调出：会话不一定有问题，不说「卡住了 / 被拦」 */
+          ? t('When a chat gets stuck or keeps getting blocked, these are the ways out.')
+          : t('If this chat is stuck or keeps getting blocked, pick a way out below.');
   return (
     <div className="kirolex-message schedule-card safeguard-card" data-status="error" data-kind={kind} role="status">
       <div className="kirolex-message-card schedule-card-box">
@@ -5523,9 +5529,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
   const onEngineModelChange = (value: string): Promise<void> => onEngineOptionChange('model', value);
   /* 主动调出的恢复选择器（侧栏会话菜单发的请求，renderer/recoveryRequest.ts）：显示着这条会话的聊天格认领 */
-  const [manualRecovery, setManualRecovery] = useState<string | null>(null);
+  const [manualRecovery, setManualRecovery] = useState<{ sid: string; origin: RecoveryOrigin } | null>(null);
   useEffect(() => {
-    const claim = () => { if (takeRecoveryRequest(currentSessionId)) setManualRecovery(currentSessionId || null); };
+    const claim = () => { const origin = takeRecoveryRequest(currentSessionId); if (origin && currentSessionId) setManualRecovery({ sid: currentSessionId, origin }); };
     claim();
     return subscribeRecoveryRequests(claim);
   }, [currentSessionId]);
@@ -6869,8 +6875,8 @@ ${t('Click to see what it is doing')}`}
         {/* 等待提示卡：那条提示还没进列表（这一轮正在流式输出时提示先攒着，插在中间会把回复拆成两段）—— 跟在回复后面画 */}
         {pendingCard && !livePendingId && <PendingSwitchCard {...pendingCard} />}
 
-        {/* 主动调出的「恢复」选择器（侧栏会话菜单「🔧 恢复这条会话…」）：和会话里那张恢复卡同一张，不落盘 */}
-        {manualRecovery && manualRecovery === currentSessionId && (
+        {/* 主动调出的排查选择器（侧栏会话菜单「🔧 排查卡住 / 被拦…」）：和会话里那张恢复卡同一张，不落盘 */}
+        {manualRecovery && manualRecovery.sid === currentSessionId && (
           <SafeguardCard
             key={`recovery:${currentSessionId}`}
             message={{ id: `recovery:${currentSessionId}`, role: 'assistant', content: '', timestamp: Date.now() }}
@@ -6880,6 +6886,7 @@ ${t('Click to see what it is doing')}`}
             messages={messages}
             onRollback={onRollbackToMessage}
             onClose={() => setManualRecovery(null)}
+            origin={manualRecovery.origin}
           />
         )}
 

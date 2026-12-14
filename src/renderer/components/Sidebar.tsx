@@ -6,7 +6,7 @@ import { kiroTraceOn, setKiroTrace } from '../hooks/useFeatureFlags';
 import { useRemoteTargets } from '../hooks/useRemoteTargets';
 import { searchSessions, firstShown } from '../sessionSearch';
 import { noteEngineSwitchResult } from '../engineSwitch';
-import { requestRecovery } from '../recoveryRequest';
+import { requestRecovery, showTroubleshootItem } from '../recoveryRequest';
 import { sessionInfoRows, sessionInfoText, type SessionInfo } from '../sessionInfo';
 import { placeMenu, placeSubmenu } from '../menuPlacement';
 import { subagentTag, type SubagentRow } from '../../main/subagents.ts';
@@ -1372,18 +1372,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
               {`ℹ️ ${t('Session info…')}`}
             </div>
           )}
-          {/* 主动调出「恢复」选择器（换模型 / 换引擎 / 回滚 / 换后端会话）：不必等出错（renderer/recoveryRequest.ts） */}
-          {!ctxSession.id.startsWith('pending_') && (
+          {/* 主动调出排查选择器（换模型 / 换引擎 / 回滚 / 换后端会话）：不必等出错（renderer/recoveryRequest.ts）。
+              不叫「恢复」（留给取消归档 / 备份恢复）；已归档的不给 —— 要排查先取消归档 */}
+          {showTroubleshootItem(ctxSession) && (
             <div
               className="context-menu-item"
-              title={t('Stuck or blocked? Switch model or engine, roll back to an earlier message, or start a new backend session.')}
+              title={t('Troubleshoot a stuck or blocked chat: switch model or engine, roll back to an earlier message, or start a new backend session.')}
               onClick={() => {
-                requestRecovery(ctxSession.id);
+                requestRecovery(ctxSession.id, 'menu');
                 window.dispatchEvent(new CustomEvent('kirolex:open-session', { detail: { sessionId: ctxSession.id } }));
                 setContextMenu(null);
               }}
             >
-              {`🔧 ${t('Recover this chat…')}`}
+              {`🔧 ${t('Troubleshoot stuck chat…')}`}
             </div>
           )}
           {/* Deliberately NOT exposed here: 「重建上下文」(snapshot / full replay).
