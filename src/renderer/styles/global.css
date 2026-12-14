@@ -9306,6 +9306,8 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 }
 /* 说明性的整行文字：不参与下面那套"标签 + 控件"的对齐 */
 .backup-note { margin: 0; font-size: 11px; line-height: 1.5; }
+/* 「备份卡住：<操作> 已 N 分钟」+「重试」：一行，按钮靠在文字后面 */
+.backup-stuck { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 /*
   一行字段。标签定宽 → 6 个输入框左边缘是齐的（原来每行标签宽度各不相同，

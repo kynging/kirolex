@@ -83,8 +83,8 @@ import { McpComboWatcher, comboFingerprint, remountExclusive, COMBO_FILE_BROKEN 
 import { AGENT_PROFILES_REL, PROFILE_CONFLICTS_DIR, PROFILE_ENGINES, agentProfilesRoot, readProfileFile, saveProfileText, readLocalRules, parseClaudeProfile, parseCodexProfile, computeDiff, buildSyncPlan, planHasWork, probeScript, parseProbeOutput, runProfileSync, remotePinCommand, remoteApplyCommand, collectMarketplaceFiles, CLAUDE_PROFILE_TEMPLATE, CODEX_PROFILE_TEMPLATE, type ProfileEngine, type ProbeResult, type DiffItem, type SyncPlan, type ClaudeProfile, type CodexProfile } from './agentProfile.ts';
 import { syncProfileFiles, listLocalProfileFiles, listConflictCopies, readProfileMarks, writeProfileMarks } from './agentProfileSync.ts';
 import { syncSkills, skillReportLine, listKirolexSkills, deleteLocalSkill, sourceBrowseUrl, SKILLS_REL } from './skillSync.ts';
-import { AwsCredsResolver, resolveSyncSnapshot, lockThenResolve, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
-import { SyncRounds, RoundAbandoned, type SyncRound } from './syncRound.ts';
+import { AwsCredsResolver, resolveSyncSnapshot, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
+import { SyncRounds, RoundAbandoned, runSyncItem, withDeadline, type SyncRound } from './syncRound.ts';
 import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
 import {
   serialQueue, catalogIO, updateCatalog, readCatalog, deleteSessionBackups, writeSyncCatalog, forgetMissingEntries,
@@ -8049,14 +8049,23 @@ let lastSsoExpired: { profile?: string } | null = null;
  * （取凭证要等 aws CLI，期间配置被改的话，再读一次就是「旧凭证 + 新桶 / 新前缀」）。
  */
 async function resolveSyncCredsNow(): Promise<SyncCredsResult & { cfg: SyncConfig }> {
-  const r = await resolveSyncSnapshot(loadSyncConfig, {
+  /*
+    **取凭证有上限**（2026-12-14 备份整夜不跑：占着同步锁的那一次卡在取凭证 / S3 上）。aws 那一层自己也有（execRunner /
+    AwsCredsResolver.get 到点就结束），这里再兜一层：到点返回 problem，带上取凭证时读的那份配置快照。
+  */
+  let snapshot: SyncConfig | null = null;
+  const load = (): SyncConfig => (snapshot = loadSyncConfig());
+  const r = await withDeadline(resolveSyncSnapshot(load, {
     decrypt: decryptSecret, resolver: awsCreds,
     /* 操作途中 S3 拒了旧 token、重取时 SSO 过期：同样让设置页给「打开终端登录」 */
     onRefreshSso: (login) => {
       lastSsoExpired = login;
       if (login) logger.warn('s3', `重取 AWS 凭证时 SSO 过期（${login.profile ? `profile=${login.profile}` : '默认凭证链'}）`);
     },
-  });
+  }), SYNC_CREDS_TIMEOUT_MS, () => ({
+    problem: tr('Getting AWS credentials did not finish within {sec}s', { sec: SYNC_CREDS_TIMEOUT_MS / 1000 }),
+    cfg: snapshot ?? loadSyncConfig(),
+  }));
   const cfg = r.cfg;
   if (credentialSourceOf(cfg) !== 'keys') {
     lastSsoExpired = r.ssoLogin || null;
@@ -8066,14 +8075,31 @@ async function resolveSyncCredsNow(): Promise<SyncCredsResult & { cfg: SyncConfi
 }
 
 let syncRunning = false;
-/** 同步一次只跑一轮：`lockThenResolve` 经它占 / 放 `syncRunning`（取凭证之前就占住）。 */
+/**
+ * 同步一次只跑一件事：整轮同步和单项同步（定时任务 / 后台任务 / 外观）共用这把锁，**只经 `syncRounds.run` 占 / 放**
+ * （单项同步经 `runSyncItem`）—— 2026-12-14 单项同步自己经 lockThenResolve 拿锁、卡住后锁永远不放，备份整夜不跑。
+ */
 const syncLock: RunLock = { get held() { return syncRunning; }, set held(v: boolean) { syncRunning = v; } };
 /**
  * **备份同步的看门狗**（syncRound.ts）：一轮在同一个阶段卡 15 分钟没有进展就放弃、放锁，下一轮照常跑 ——
- * 「睡眠唤醒后定时同步卡死 2.5 小时、日志静默」（2026-11-26 Mac）。
+ * 「睡眠唤醒后定时同步卡死 2.5 小时、日志静默」（2026-11-26 Mac）。单项同步 10 分钟（`SYNC_ITEM_STALL_MS`）。
+ * 每次占锁 / 放锁记一行（带操作名）；同一个操作连续被放弃两次，备份状态里显示「备份卡住」（`stuck()`，推 s3:sync-done 让界面刷新）。
  */
 const SYNC_ROUND_STALL_MS = 15 * 60_000;
-const syncRounds = new SyncRounds({ limitMs: SYNC_ROUND_STALL_MS, log: (level, msg) => logger[level]('s3', msg) });
+const SYNC_ITEM_STALL_MS = 10 * 60_000;
+/** 取凭证（resolveSyncCredsNow）最多等多久；aws 那一层自己到 75 秒就结束，这里是外面再兜的一层。 */
+const SYNC_CREDS_TIMEOUT_MS = 2 * 60_000;
+const syncRounds = new SyncRounds({
+  limitMs: SYNC_ROUND_STALL_MS,
+  log: (level, msg) => logger[level]('s3', msg),
+  trace: (msg) => logger.info('s3', msg),
+  onStuckChange: () => mainWindow?.webContents.send('s3:sync-done', lastSyncSummary),
+});
+
+/** 单项同步：占锁（同一套看门狗）→ 带超时取凭证 → 跑这一项。锁被占着 → 'busy'（调用方稍后再试）。 */
+function syncItemNow(op: string, body: (creds: S3Creds, cfg: SyncConfig) => Promise<unknown>): ReturnType<typeof runSyncItem> {
+  return runSyncItem(syncRounds, syncLock, op, { resolveCreds: resolveSyncCredsNow, limitMs: SYNC_ITEM_STALL_MS }, body);
+}
 
 /**
  * **本机对 catalog.json 的操作排成一队**（删除 / 同步写 catalog / 恢复时清目录 / 以本机为准 / 从目录里移除）——
@@ -8951,14 +8977,8 @@ function scheduleSchedulePush(): void {
 /** 只同步定时任务这一项。和整轮同步共用一把锁；锁被占着就稍后再试。 */
 async function syncSchedulesNow(): Promise<void> {
   if (!loadSyncConfig().enabled) return;
-  const resolved = await lockThenResolve(syncLock, resolveSyncCredsNow);
-  if (!resolved) { scheduleSchedulePush(); return; }
-  try {
-    if (resolved.problem || !resolved.creds) return;
-    await syncSchedulesWithBucket(resolved.creds, resolved.cfg.prefix, { upload: true });
-  } finally {
-    if (resolved.creds) syncRunning = false;
-  }
+  const r = await syncItemNow('定时任务同步', (creds, cfg) => syncSchedulesWithBucket(creds, cfg.prefix, { upload: true }));
+  if (r === 'busy') scheduleSchedulePush();
 }
 
 /*
@@ -9120,14 +9140,8 @@ function scheduleBgPush(delayMs = 5_000): void {
 /** 只同步后台任务这一项。和整轮同步共用一把锁；锁被占着就稍后再试。 */
 async function syncBgJobsNow(): Promise<void> {
   if (!loadSyncConfig().enabled) return;
-  const resolved = await lockThenResolve(syncLock, resolveSyncCredsNow);
-  if (!resolved) { scheduleBgPush(15_000); return; }
-  try {
-    if (resolved.problem || !resolved.creds) return;
-    await syncBgJobsWithBucket(resolved.creds, resolved.cfg.prefix);
-  } finally {
-    if (resolved.creds) syncRunning = false;
-  }
+  const r = await syncItemNow('后台任务同步', (creds, cfg) => syncBgJobsWithBucket(creds, cfg.prefix));
+  if (r === 'busy') scheduleBgPush(15_000);
 }
 
 /** 界面上的一行（别的电脑上的后台任务，只读）：在哪台、多久没更新、本机重跑会用的 cwd 和确认摘要。 */
@@ -9294,14 +9308,8 @@ function scheduleAppearancePush(): void {
 async function syncAppearanceNow(retryIfBusy: boolean): Promise<void> {
   if (!loadSyncConfig().enabled) return;
   if (!appearanceSyncEnabled(readUiSettings())) return;
-  const resolved = await lockThenResolve(syncLock, resolveSyncCredsNow);
-  if (!resolved) { if (retryIfBusy) scheduleAppearancePush(); return; }
-  try {
-    if (resolved.problem || !resolved.creds) return;
-    await syncAppearanceWithBucket(resolved.creds, resolved.cfg.prefix);
-  } finally {
-    if (resolved.creds) syncRunning = false;
-  }
+  const r = await syncItemNow('外观同步', (creds, cfg) => syncAppearanceWithBucket(creds, cfg.prefix));
+  if (r === 'busy' && retryIfBusy) scheduleAppearancePush();
 }
 
 /** 桶里的外观更新：先记快照（之后本机看到的就是「没变」，不会当成本机改动再传回去），再写 theme.json、改设置、推给渲染端。 */
@@ -9699,7 +9707,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
     lastSyncSummary = { at: Date.now(), uploaded: 0, skipped: 0, bytes: 0, error: tr('The sync took too long and was abandoned (stuck at: {stage})', { stage: round.currentStage }) };
     mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
     return { ok: false, uploaded: 0, skipped: 0, error: lastSyncSummary.error };
-  });
+  }, { op: '整轮同步' });
   return r ?? { ok: false, uploaded: 0, skipped: 0, error: tr('The previous sync is still running') };
 
   /** 一整轮（锁已经占着）。每个 await 之后、写 state / catalog / 本机文件之前 `round.check()`：被看门狗放弃了就停。 */
@@ -12163,6 +12171,8 @@ app.whenReady().then(async () => {
       ssoLogin: credentialSourceOf(cfg) !== 'keys' ? lastSsoExpired : null,
       encryptionAvailable: safeStorage.isEncryptionAvailable(),
       last: lastSyncSummary,
+      /* 同一个同步操作连续被看门狗放弃：备份状态里显示「备份卡住：<操作> 已 N 分钟」+「重试」（syncRound.ts 的 stuck） */
+      stuck: syncRounds.stuck(),
       /* 云端自动清理（cloudTrash.ts）：开关默认开、活跃设备 90 天、回收站保留 30 天 */
       autoCleanCloud: cleanupSettings(cfg).enabled,
       activeDeviceDays: cleanupSettings(cfg).activeDays,
@@ -12281,6 +12291,23 @@ app.whenReady().then(async () => {
   });
 
   ipcMain.handle('s3:sync-now', async () => runS3Sync('手动'));
+  /*
+    **备份卡住时的「重试」**：卡着的就是那个操作的话先立刻放弃它（放锁，晚到的结果照样丢掉），再重跑那一项。
+    正在跑的是别的、健康的操作就不动它（重跑那一项会因为锁被占着稍后再试 / 被跳过）。
+  */
+  ipcMain.handle('s3:retry-stuck', async () => {
+    const s = syncRounds.stuck();
+    const op = s?.op || '整轮同步';
+    logger.info('s3', `备份卡住，用户点了重试：${op}${s ? `（连续 ${s.count} 次、已 ${s.minutes} 分钟）` : ''}`);
+    if (syncRounds.current?.op === op) {
+      syncRounds.abandonCurrent('用户点了重试');
+      await new Promise<void>((r) => setImmediate(r));   // 等 run 的 finally 把锁放掉
+    }
+    if (op === '定时任务同步') { await syncSchedulesNow(); return { ok: true }; }
+    if (op === '后台任务同步') { await syncBgJobsNow(); return { ok: true }; }
+    if (op === '外观同步') { await syncAppearanceNow(true); return { ok: true }; }
+    return runS3Sync('手动');
+  });
   /*
     **睡眠唤醒后补一轮**（2026-11-26 Mac：睡着期间网断、凭证取不到，醒来后要等下一个 5 分钟甚至退避更久才再试）。
     先按墙上时间看一眼上一轮：Mac 睡眠时单调时钟不走，看门狗的定时器要醒着再过满 15 分钟才到 —— 已经卡够了的现在就放弃。

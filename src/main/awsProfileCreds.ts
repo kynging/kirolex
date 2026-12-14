@@ -197,17 +197,41 @@ function defaultExists(p: string): boolean {
 export interface ExecResult { code: number | null; stdout: string; stderr: string; spawnError?: string }
 export type Runner = (file: string, args: string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<ExecResult>;
 
-/** `execFile`，不经 shell。 */
-export const execRunner: Runner = (file, args, opts) => new Promise((resolve) => {
-  execFile(file, args, { env: opts.env, timeout: opts.timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (err: any, stdout, stderr) => {
-    resolve({
-      code: err ? (typeof err.code === 'number' ? err.code : null) : 0,
-      stdout: String(stdout || ''),
-      stderr: String(stderr || ''),
-      ...(err && typeof err.code === 'string' ? { spawnError: err.code } : null),
+/**
+ * `execFile`，不经 shell，**到点一定结束**。`execFile` 自带的 timeout 只杀 aws 本身；aws 起的子进程（RolesAnywhere 的
+ * aws_signing_helper、credential_process）继承了 stdout，在 macOS / Linux 上 execFile 要等管道关掉才回调 —— 孙进程不退，
+ * 回调永远不来，取凭证就永远挂着（2026-12-14 备份整夜不跑）。所以自己再起一个计时器：timeout + 宽限期还没回调 →
+ * SIGKILL、关掉管道、按「aws 超时」结束（不带 spawnError：那会被当成「没装 aws」、退到静态 key）。
+ */
+export function makeExecRunner(execFileImpl: typeof execFile = execFile, graceMs = 5_000): Runner {
+  return (file, args, opts) => new Promise((resolve) => {
+    let done = false;
+    let hard: ReturnType<typeof setTimeout> | null = null;
+    const finish = (r: ExecResult): void => {
+      if (done) return;
+      done = true;
+      if (hard) clearTimeout(hard);
+      resolve(r);
+    };
+    const child = execFileImpl(file, args, { env: opts.env, timeout: opts.timeoutMs, windowsHide: true, maxBuffer: 1024 * 1024 }, (err: any, stdout, stderr) => {
+      finish({
+        code: err ? (typeof err.code === 'number' ? err.code : null) : 0,
+        stdout: String(stdout || ''),
+        stderr: String(stderr || ''),
+        ...(err && typeof err.code === 'string' ? { spawnError: err.code } : null),
+      });
     });
+    hard = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* 已经退了 */ }
+      try { child.stdout?.destroy(); } catch { /* 没有 */ }
+      try { child.stderr?.destroy(); } catch { /* 没有 */ }
+      finish({ code: null, stdout: '', stderr: `${path.basename(file)} did not finish within ${opts.timeoutMs} ms (killed)` });
+    }, opts.timeoutMs + graceMs);
   });
-});
+}
+
+/** `execFile`，不经 shell，到点一定结束（见 `makeExecRunner`）。 */
+export const execRunner: Runner = makeExecRunner();
 
 export interface ResolverDeps {
   /** 跑 aws 用的环境（主进程传登录 shell 的那份，PATH 才全）。 */
@@ -218,6 +242,8 @@ export interface ResolverDeps {
   readFile?: (p: string) => string | null;
   now?: () => number;
   platform?: NodeJS.Platform;
+  /** 一次取凭证（含合并进来的并发请求）最多等多久 —— 到点抛 AwsCredsError、清掉「进行中」（见 `get`）。 */
+  getTimeoutMs?: number;
 }
 
 const EXPORT_TIMEOUT_MS = 60_000;
@@ -236,6 +262,7 @@ export class AwsCredsResolver {
       readFile: (p) => { try { return fs.readFileSync(p, 'utf-8'); } catch { return null; } },
       now: () => Date.now(),
       platform: process.platform,
+      getTimeoutMs: EXPORT_TIMEOUT_MS + 15_000,
       ...Object.fromEntries(Object.entries(deps).filter(([, v]) => v !== undefined)),
     } as Required<ResolverDeps>;
   }
@@ -269,9 +296,22 @@ export class AwsCredsResolver {
     if (cacheFresh(hit, this.deps.now())) return hit!.keys;
     const running = this.inflight.get(key);
     if (running) return running;
-    const p = this.fetch(profile)
+    /*
+      **到点就放弃这一次**：「进行中」要是永远不结束（aws 或它起的子进程挂住），之后每一次取凭证都合并进来、一起挂着
+      （2026-12-14 备份整夜不跑）。到点抛 AwsCredsError、清掉「进行中」，下一次重新取；晚到的那份不写缓存。
+    */
+    const ms = this.deps.getTimeoutMs;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const fetching = this.fetch(profile);
+    fetching.catch(() => { /* 到点之后才抛的错没人等 */ });
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new AwsCredsError('cli-failed', tr('Getting AWS credentials ({profile}) failed: {error}', {
+        profile: profile || tr('default credential chain'), error: tr('no answer within {sec}s', { sec: ms / 1000 }),
+      }), profile)), ms);
+    });
+    const p = Promise.race([fetching, timeout])
       .then((keys) => { this.cache.set(key, { keys, fetchedAt: this.deps.now() }); return keys; })
-      .finally(() => { this.inflight.delete(key); });
+      .finally(() => { if (timer) clearTimeout(timer); this.inflight.delete(key); });
     this.inflight.set(key, p);
     return p;
   }

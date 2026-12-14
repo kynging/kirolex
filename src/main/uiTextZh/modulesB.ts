@@ -368,6 +368,7 @@ export const ZH_MODULES_B: Record<string, string> = {
   'The SSO login for the default AWS credentials has expired. Run `aws sso login` in a terminal, then click Retry.': '默认 AWS 凭证的 SSO 登录过期了，在终端运行 `aws sso login` 后点重试。',
   'Getting AWS credentials ({profile}) failed: {error}': '取 AWS 凭证（{profile}）失败：{error}',
   'default credential chain': '默认凭证链',
+  'no answer within {sec}s': '{sec} 秒内没有返回',
   'default credential chain ({name})': '默认凭证链（{name}）',
   'AWS profile: {profile}': 'AWS profile：{profile}',
   'Identity (ARN): {arn}': '身份（ARN）：{arn}',

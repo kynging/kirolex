@@ -54,6 +54,8 @@ interface Cfg {
   last?: { at: number; uploaded: number; skipped: number; bytes: number; error?: string; cloudTrashed?: number; cloudPurged?: number;
     /* 云端清理探测出开着版本控制、凭证按版本删不了：不移任何会话，这里说缺哪些 action、给最小策略 */
     cloudCleanupNotice?: { code: string; actions: string[]; why: string; policy: string } } | null;
+  /** 同一个同步操作连续被看门狗放弃（主进程 syncRound.ts 的 stuck）：显示「备份卡住：<操作> 已 N 分钟」+「重试」。 */
+  stuck?: { op: string; count: number; since: number; minutes: number } | null;
   /** 云端自动清理（主进程 cloudTrash.ts）：开关、活跃设备天数、回收站保留天数。 */
   autoCleanCloud: boolean;
   activeDeviceDays: number;
@@ -142,6 +144,29 @@ export const BackupSettings: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
     const off = api()?.onS3SyncDone?.(() => { void load(); void loadDevices(); });
     return () => { try { off?.(); } catch { /* 已经解绑了 */ } };
   }, [load, loadDevices]);
+
+  /* 备份卡住时「已 N 分钟」每分钟刷新一次（卡着的时候不会有 s3:sync-done 推过来） */
+  useEffect(() => {
+    if (!cfg?.stuck) return;
+    const h = setInterval(() => { void load(); }, 60_000);
+    return () => clearInterval(h);
+  }, [!!cfg?.stuck, load]);
+
+  /** 主进程的操作名 → 界面上的说法。 */
+  const stuckOpLabel = (op: string): string => ({
+    整轮同步: t('Full backup sync'), 定时任务同步: t('Scheduled tasks sync'), 后台任务同步: t('Background jobs sync'), 外观同步: t('Appearance sync'),
+  } as Record<string, string>)[op] || op;
+
+  /** 「备份卡住」的「重试」：主进程先放弃卡着的那一次（放锁），再重跑那一项。 */
+  const retryStuck = async (): Promise<void> => {
+    setBusy('retry'); setMsg(null);
+    try {
+      const r = await api()?.retryStuckSync?.();
+      if (r && r.ok === false && r.error) setMsg({ kind: 'bad', text: String(r.error) });
+    } catch (err: any) {
+      setMsg({ kind: 'bad', text: String(err?.message || err) });
+    } finally { setBusy(null); void load(); }
+  };
 
   const patch = (next: Partial<Cfg>): void => setCfg((prev) => (prev ? { ...prev, ...next } : prev));
 
@@ -450,6 +475,12 @@ export const BackupSettings: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
         </div>
       )}
 
+      {cfg.stuck && (
+        <div className="settings-warn backup-note backup-stuck">
+          <span>{t('Backup stuck: {op} for {n} min', { op: stuckOpLabel(cfg.stuck.op), n: cfg.stuck.minutes })}</span>
+          <button className="remote-btn" disabled={!!busy} onClick={() => void retryStuck()}>{t('Retry')}</button>
+        </div>
+      )}
       {cfg.last && (
         <div className="settings-value backup-note">
           {t('Last run: {at} · uploaded {n} / {size}', { at: when(cfg.last.at), n: cfg.last.uploaded, size: kb(cfg.last.bytes) })}
