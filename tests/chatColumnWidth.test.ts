@@ -184,15 +184,103 @@ describe('对话列只有一个宽度变量', () => {
  * 用户反馈（2026-12-15）：后台命令 / 定时 / 启动 / 出错 / 等回复这几条顶部横幅用 `margin: Npx 48px 0`
  * 左右撑满整个会话窗，比下面的消息和输入框宽。现在一律 `width: var(--chat-col-width)` + 左右 auto，
  * 和消息同宽、同中线（窄的一格 / 右侧预览栏打开时跟着变窄）。自动起名通知是居中的短胶囊：
- * 按内容宽度，但最宽不超过对话列。 */
-const TOP_BANNERS = ['startup-banner', 'schedule-banner', 'bg-jobs-banner', 'chat-error-banner', 'reply-wait-banner'];
+ * 按内容宽度，但最宽不超过对话列。
+ * 第 2 轮（同日）：「⚠ 本会话记忆 52 KB」那条 .memory-warn-bar 用的是 `margin: 6px 8px 0`（不是 48px），
+ * 按 margin 数值搜漏掉了。现在按 ChatArea 的 JSX 列清单：.chat-main 里、消息列表上方渲染的每一个元素
+ * 要么在 CHAT_MAIN_TOP_BANNERS 里（和对话列同宽），要么在 CHAT_MAIN_TOP_NOT_COLUMN 里写明为什么不对齐。 */
+const CHAT_MAIN_TOP_BANNERS = [
+  'startup-banner',    // 新建会话的启动阶段
+  'chat-error-banner', // 连接出错
+  'chat-crew-bar',     // 子代理在跑
+  'memory-warn-bar',   // 本会话 / 全局记忆过大
+  'schedule-banner',   // 定时任务
+  'bg-jobs-banner',    // 后台命令 / 监视
+  'reply-wait-banner', // 在等别的会话回复
+];
+/** 也在消息列表上方、但按设计不是对话列宽的元素。 */
+const CHAT_MAIN_TOP_NOT_COLUMN: Record<string, string> = {
+  'auto-title-notice': '自动起名通知：居中短胶囊、按内容宽度，max-width 不超过对话列（下面单独测）',
+  'pane-find': '查找框：浮在这一格右上角（position: absolute），不占对话列',
+  'drop-overlay': '拖文件进来时盖住整格的遮罩',
+  'overlay': '改名弹窗的全屏遮罩',
+  'rename-popup': '改名弹窗本身（居中浮层）',
+};
+
+/** ChatArea 里 `.chat-main` 下面、`.chat-messages` 之前渲染的每一个元素的类（组件就取它最外层元素的类）。 */
+function chatMainTopClasses(text: string): string[][] {
+  const sf = ts.createSourceFile('ChatArea.tsx', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const openOf = (n: ts.Node) => ts.isJsxElement(n) ? n.openingElement : ts.isJsxSelfClosingElement(n) ? n : null;
+  const componentRoot = (name: string): string[] => {
+    let found: string[] | null = null;
+    const visit = (n: ts.Node): void => {
+      if (found) return;
+      const named = (ts.isFunctionDeclaration(n) && n.name?.text === name)
+        || (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === name);
+      if (named) {
+        const first = (m: ts.Node): void => {
+          if (found) return;
+          const o = openOf(m);
+          if (o) { found = elementClasses(o); return; }
+          ts.forEachChild(m, first);
+        };
+        first(n);
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return found ?? [`<${name}>`];
+  };
+  let main: ts.JsxElement | null = null;
+  const findMain = (n: ts.Node): void => {
+    if (main) return;
+    if (ts.isJsxElement(n) && elementClasses(n.openingElement).includes('chat-main')) { main = n; return; }
+    ts.forEachChild(n, findMain);
+  };
+  findMain(sf);
+  assert.ok(main, 'no .chat-main element in ChatArea.tsx');
+  const out: string[][] = [];
+  let reachedMessages = false;
+  const collect = (n: ts.Node): void => {
+    if (reachedMessages) return;
+    const o = openOf(n);
+    if (o) {
+      const tag = o.tagName.getText();
+      const classes = /^[A-Z]/.test(tag) ? componentRoot(tag) : elementClasses(o);
+      if (classes.includes('chat-messages')) { reachedMessages = true; return; }
+      out.push(classes);
+      return; // 只看最外层：里面的子元素跟着它走
+    }
+    ts.forEachChild(n, collect);
+  };
+  for (const child of (main as ts.JsxElement).children) collect(child);
+  assert.ok(reachedMessages, '.chat-messages not found under .chat-main');
+  return out;
+}
 
 /** 以这个类为主体、选择器里没有别的修饰（:hover / .paused 之类）的规则。 */
 const baseRules = (cls: string) => ALL.filter((r) => r.selector.split(',').some((s) => s.trim() === `.${cls}`));
 
 describe('聊天区顶部的横幅和对话列同宽、同中线', () => {
-  for (const cls of TOP_BANNERS) {
-    test(`.${cls} 用 --chat-col-width、左右居中，不再用 48px 撑满`, () => {
+  test('.chat-main 顶部（消息列表之前）渲染的每个元素都在清单里：对齐的进 CHAT_MAIN_TOP_BANNERS，不对齐的写明原因', () => {
+    const top = chatMainTopClasses(SOURCES['ChatArea.tsx']);
+    const known = new Set([...CHAT_MAIN_TOP_BANNERS, ...Object.keys(CHAT_MAIN_TOP_NOT_COLUMN)]);
+    const unknown = top.filter((cs) => !cs.some((c) => known.has(c))).map((cs) => cs.join(' ') || '(no class)');
+    assert.deepEqual(unknown, [], 'new element above the transcript: add it to CHAT_MAIN_TOP_BANNERS (and give it --chat-col-width) or explain it in CHAT_MAIN_TOP_NOT_COLUMN');
+    const rendered = new Set(top.flat());
+    for (const cls of known) assert.ok(rendered.has(cls), `.${cls} is no longer rendered above the transcript — drop it from the list`);
+  });
+
+  test('这条清单检查本身会失败：消息列表上方新加一条没登记的横幅就报出来', () => {
+    const src = SOURCES['ChatArea.tsx'];
+    const at = src.indexOf('className="chat-messages"');
+    const open = src.lastIndexOf('<div', at);
+    const injected = src.slice(0, open) + '{x && <div className="example-banner">x</div>}\n' + src.slice(open);
+    assert.ok(chatMainTopClasses(injected).some((cs) => cs.includes('example-banner')));
+  });
+
+  for (const cls of CHAT_MAIN_TOP_BANNERS) {
+    test(`.${cls} 用 --chat-col-width、左右居中，不再左右撑满`, () => {
       const own = baseRules(cls);
       assert.ok(own.length > 0, `no rule for .${cls}`);
       const body = own.map((r) => r.body).join(';');
@@ -203,12 +291,15 @@ describe('聊天区顶部的横幅和对话列同宽、同中线', () => {
     });
   }
 
-  test('这些横幅（含自动起名通知）的任何规则里都没有 48px 左右边距', () => {
+  test('这些横幅（含自动起名通知）的任何规则里都没有写死 px 的左右外边距（48px / 8px 撑满）', () => {
     const bad: string[] = [];
-    for (const cls of [...TOP_BANNERS, 'auto-title-notice']) {
+    for (const cls of [...CHAT_MAIN_TOP_BANNERS, 'auto-title-notice']) {
       for (const r of ALL.filter((x) => subjects(x.selector).some((s) => hasClass(s, cls)))) {
         for (const m of r.body.matchAll(/(?:^|[;\s])(margin(?:-left|-right|-inline)?)\s*:\s*([^;]+)/g)) {
-          if (/48px/.test(m[2])) bad.push(`${r.selector} { ${m[1]}: ${m[2].trim()} }`);
+          // margin 简写的第二个值 / margin-left / -right / -inline 只能是 auto（或 0）
+          const v = m[2].trim().split(/\s+/);
+          const sides = m[1] === 'margin' ? [v[1] ?? v[0], v[3] ?? v[1] ?? v[0]] : v;
+          if (sides.some((x) => /^-?[1-9][\d.]*px$/.test(x))) bad.push(`${r.selector} { ${m[1]}: ${m[2].trim()} }`);
         }
       }
     }
@@ -253,8 +344,6 @@ const CARD_LIKE = /^[a-z][a-z0-9-]*-(?:card|notice|bar|banner|panel|panels|stack
 /** 不在对话列里、按设计横跨整格的条（在消息列表上方 / 输入框工具栏里），不接对话列宽度。 */
 const PANE_STRIPS: Record<string, string> = {
   'auto-title-notice': '自动起名后的通知胶囊，消息列表上方居中、按内容宽度（max-width 不超过对话列），不是整列宽',
-  'memory-warn-bar': '内存告警，消息列表上方整格横条',
-  'chat-crew-bar': '子代理一览，消息列表上方整格横条',
   'composer-usage-bar': '输入框工具栏里的上下文用量小进度条，不是卡片',
 };
 

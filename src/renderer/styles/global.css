@@ -4367,7 +4367,10 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 6px 8px 0;
+  /* 和对话列同宽、同中线（不再左右 8px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 6px auto 0;
   padding: 5px 9px;
   border: 1px solid rgba(214, 158, 46, .38);
   border-radius: 6px;
@@ -8539,7 +8542,9 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
    `flex: none` 同理：聊天区是 flex 列，不写它会吃掉消息列表的滚动高度。 */
 .chat-crew-bar {
   flex: none; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  margin: 6px 8px 0; padding: 4px 9px;
+  /* 和对话列同宽、同中线（不再左右 8px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width); box-sizing: border-box;
+  margin: 6px auto 0; padding: 4px 9px;
   border: 1px solid var(--border); border-radius: 6px;
   background: var(--bg-secondary); font-size: 10px; color: var(--text-secondary);
 }
