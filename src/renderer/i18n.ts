@@ -57,7 +57,7 @@ const ZH_BASE: Record<string, string> = {
   'Delete': '删除',
   'Rename': '重命名',
   'Rename project': '重命名项目',
-  'Auto-named "{title}"': '已自动命名为「{title}」',
+  'Named:': '已命名：',
   'Delete project': '删除项目',
   'Archive': '归档',
   'Restore to Unassigned': '恢复到未分组',

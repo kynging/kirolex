@@ -6704,12 +6704,13 @@ ${t('Click to see what it is doing')}`}
       {/* 自动起名后的通知条：排在后台命令横幅下面；不自动消失（没有定时器），只有 ✕ / 改名收起（状态在本机 ui-state，见 autoTitleNotice.ts） */}
       {autoTitleNotice && (
         <div className="auto-title-notice" role="status">
-          <span className="auto-title-notice-text">{t('Auto-named "{title}"', { title: autoTitleNotice })}</span>
+          <span className="auto-title-notice-label">{t('Named:')}</span>
+          <strong className="auto-title-notice-title" title={autoTitleNotice}>{autoTitleNotice}</strong>
           {onRenameSession && (
             <button type="button" className="auto-title-notice-btn" onClick={() => setRenameOpen(true)}>{t('Rename')}</button>
           )}
           {onDismissAutoTitleNotice && (
-            <button type="button" className="auto-title-notice-btn" onClick={() => onDismissAutoTitleNotice()} title={t('Close')} aria-label={t('Close')}>✕</button>
+            <button type="button" className="auto-title-notice-btn auto-title-notice-close" onClick={() => onDismissAutoTitleNotice()} title={t('Close')} aria-label={t('Close')}>✕</button>
           )}
         </div>
       )}

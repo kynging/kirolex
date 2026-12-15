@@ -105,4 +105,34 @@ describe('autoTitleNotice 接线（源码扫描）', () => {
     assert.doesNotMatch(chat, /setTimeout\([^)]*onDismissAutoTitleNotice/);
     assert.doesNotMatch(acp, /setTimeout\([^)]*dismissAutoTitleNotice/);
   });
+
+  test('样式：按内容宽度的短胶囊、居中、--info 蓝、入场动画只播一次且尊重「减少动态效果」', () => {
+    const css = src('renderer', 'styles', 'global.css');
+    const m = css.match(/\n\.auto-title-notice \{([^}]*)\}/);
+    assert.ok(m, '.auto-title-notice 规则');
+    const body = m![1];
+    assert.match(body, /width:\s*fit-content/);
+    assert.match(body, /max-width:\s*420px/);
+    assert.match(body, /margin:\s*\S+\s+auto\b/, '水平居中：左右 margin auto');
+    assert.match(body, /border:\s*1px solid var\(--info\)/);
+    assert.match(body, /background:[^;]*var\(--info\)/);
+    assert.match(body, /color:\s*var\(--text-primary\)/);
+    assert.match(body, /font-size:\s*13px/);
+    assert.doesNotMatch(body, /--accent|--error|--warning/);
+    assert.doesNotMatch(body, /infinite/, '动画只播一次');
+    assert.match(body, /animation:[^;]*auto-title-notice-in/);
+    assert.match(css, /@keyframes auto-title-notice-in/);
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.auto-title-notice \{ animation: none; \}/);
+    assert.match(css, /\.auto-title-notice-title \{[^}]*font-weight:\s*600[^}]*text-overflow:\s*ellipsis/);
+  });
+
+  test('文案：「已命名：<标题>」/ "Named: <title>"，标题加粗', () => {
+    const i18n = src('renderer', 'i18n.ts');
+    assert.match(i18n, /'Named:': '已命名：'/);
+    assert.doesNotMatch(i18n, /Auto-named/);
+    const at = chat.indexOf('className="auto-title-notice"');
+    const block = chat.slice(at, chat.indexOf('</div>', at));
+    assert.match(block, /t\('Named:'\)/);
+    assert.match(block, /className="auto-title-notice-title"[^>]*>\{autoTitleNotice\}/);
+  });
 });
