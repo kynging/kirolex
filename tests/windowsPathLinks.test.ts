@@ -239,3 +239,40 @@ describe('接线：FileRef / 主进程 app:path-info', () => {
     assert.match(PRELOAD, /pathInfo: \(filePath: string, sessionId\?: string\) =>\s*ipcRenderer\.invoke\('app:path-info', filePath, sessionId\)/);
   });
 });
+
+describe('带扩展名的路径后面紧跟括号 / 标点：不把括号和后面的中文并进链接（用户 2026-12-15）', () => {
+  const B = String.fromCharCode(92);
+  const CASES: [string, string][] = [
+    ['/Users/keyinan/.kirolex/sessions/s_1796866606806_au27wx/files/Agentic反欺诈Workshop方案解读.pptx（加了演讲稿备注）这个会被识别',
+      '/Users/keyinan/.kirolex/sessions/s_1796866606806_au27wx/files/Agentic反欺诈Workshop方案解读.pptx'],
+    ['/Users/a/x.pptx（备注）', '/Users/a/x.pptx'],
+    ['见 /Users/a/报告（终版）.pptx。', '/Users/a/报告（终版）.pptx'],
+    ['/Users/a/x.md【备注】', '/Users/a/x.md'],
+    ['~/a/b.pdf（见附件）', '~/a/b.pdf'],
+    [`C:${B}a${B}b.docx（备注）`, `C:${B}a${B}b.docx`],
+  ];
+
+  test('用户消息气泡（withPathLinks 直接跑 PATH_RE）', () => {
+    for (const [s, want] of CASES) assert.deepEqual(prosePaths(s), [want], s);
+  });
+
+  test('模型回复（Markdown 渲染 + remarkLinkifyPaths）', () => {
+    for (const [s, want] of CASES) {
+      const { links } = render(s);
+      assert.deepEqual(links, [{ href: want, text: want }], s);
+    }
+  });
+
+  test('其余括号和中英文标点同样截断', () => {
+    for (const tail of ['(备注)', '）', '】', '「x」', '」', '『x』', '』', '《x》', '》', '、下一个', '！', '？', '!', '?', ']']) {
+      assert.deepEqual(prosePaths(`/Users/a/x.md${tail}`), ['/Users/a/x.md'], tail);
+      assert.deepEqual(prosePaths(`~/a/x.md${tail}`), ['~/a/x.md'], tail);
+      assert.deepEqual(prosePaths(`C:${B}a${B}x.md${tail}`), [`C:${B}a${B}x.md`], tail);
+    }
+  });
+
+  test('文件名中间带全角括号仍整条识别（POSIX / ~ / Windows）', () => {
+    assert.deepEqual(prosePaths('见 ~/a/报告（终版）.pptx。'), ['~/a/报告（终版）.pptx']);
+    assert.deepEqual(prosePaths(`见 C:${B}资料${B}报告（终版）.docx。`), [`C:${B}资料${B}报告（终版）.docx`]);
+  });
+});
