@@ -2821,6 +2821,39 @@ button, input, select, textarea {
   opacity: 0.8;
 }
 .bg-job-stop:hover { opacity: 1; color: var(--error); border-color: rgba(239, 83, 80, 0.55); }
+/* 自动起名后的通知条：和后台命令横幅同一套（一行、同样的边距 / 圆角 / 字号），中性色 */
+.auto-title-notice {
+  margin: 6px 48px 0;
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.auto-title-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.auto-title-notice-btn {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  opacity: 0.8;
+}
+.auto-title-notice-btn:hover { opacity: 1; }
 /* 别的电脑上的后台任务（跨电脑同步，只读）：一行 + 在哪台 / 失联 + 可展开的命令和输出末尾 */
 .bg-job-remote {
   display: flex;

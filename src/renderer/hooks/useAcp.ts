@@ -49,6 +49,7 @@ import { needsKiroLoginNotice, withConnectFailureNotice } from '../kiroLoginNoti
 import { withLiveNote, notesAfterReload } from '../noticeMerge.ts';
 import { cleanIpcError } from '../sessionRequestStatus.ts';
 import { firstUserText } from '../titleSource.ts';
+import { AUTO_TITLE_NOTICE_KEY, dismissAutoTitleNotice as dropAutoTitleNotice, parseAutoTitleNotices, recordAutoTitleNotice, serializeAutoTitleNotices, type AutoTitleNotices } from '../autoTitleNotice.ts';
 import { splitNoteDetail } from '../../main/kirolexNote.ts';
 import { chatHistoryBody } from '../historyBlock.ts';
 import { dropGoneSources, isLegacyLink, migrateLegacyLink, migrationSuccessor, normalizeSavedLinks, retargetContextLinks, takeContextDelta, type ContextLink, type SourceMessage } from '../contextLinks.ts';
@@ -691,6 +692,17 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
   const [commands, setCommands] = useState<SlashCommand[]>([]);
   /** 每个会话试过几次自动命名。标题由模型写；连着失败三次才退回「首条消息截断」 */
   const titleTriesRef = useRef<Map<string, number>>(new Map());
+  /** 自动起名后聊天区顶部的通知条（本机 ui-state，不同步；只有 ✕ / 手动改名收起，见 `autoTitleNotice.ts`） */
+  const [autoTitleNotices, setAutoTitleNotices] = useState<AutoTitleNotices>(() => parseAutoTitleNotices(uiGet(AUTO_TITLE_NOTICE_KEY)));
+  const updateAutoTitleNotices = useCallback((fn: (n: AutoTitleNotices) => AutoTitleNotices) => {
+    setAutoTitleNotices((prev) => {
+      const next = fn(prev);
+      if (next !== prev) uiSet(AUTO_TITLE_NOTICE_KEY, serializeAutoTitleNotices(next));
+      return next;
+    });
+  }, []);
+  const noteAutoTitle = (sid: string, title: string) => updateAutoTitleNotices((n) => recordAutoTitleNotice(n, sid, title, Date.now()));
+  const dismissAutoTitleNotice = useCallback((sid: string) => updateAutoTitleNotices((n) => dropAutoTitleNotice(n, sid)), [updateAutoTitleNotices]);
   // Cross-session context sync: the current session's linked sources (0..n).
   // Persistent per-session; each send injects only each source's NEW messages.
   const [contextLinks, setContextLinks] = useState<{ sourceId: string; sourceTitle: string }[]>([]);
@@ -1255,6 +1267,7 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
       setSessions((prev) => prev.map((s) => (s.id === sid ? { ...s, title } : s)));
       /* 自动起的标题：不记「手动改名」的时刻（跨电脑合并时不能盖掉另一台手动改的名字） */
       void window.kiroApi.renameSessionOnDisk?.(sid, title);
+      noteAutoTitle(sid, title);
     };
     const fallBackToTruncation = () => {
       if (tries + 1 < MAX_TITLE_TRIES) return;
@@ -6029,6 +6042,7 @@ ${text}`,
     setSessions((prev) =>
       prev.map((s) => s.id === sessionId ? { ...s, title, titleManual: true } : s)
     );
+    dismissAutoTitleNotice(sessionId);
     /* 还没建后端的分叉会话：主进程那边还没有它的记录 —— 记下来，首条消息建出真 id 时写过去（pendingCarryOver） */
     if (isPendingSessionId(sessionId)) { notePendingRename(sessionId, title); return; }
     /**
@@ -6882,6 +6896,8 @@ ${text}`,
     deleteSession,
     forgetSessions,
     renameSession,
+    autoTitleNotices,
+    dismissAutoTitleNotice,
     markSessionPurpose,
     reorderSessions,
     folders,

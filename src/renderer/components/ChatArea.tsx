@@ -4797,6 +4797,11 @@ interface ChatAreaProps {
   scheduleSummary?: ScheduleSummary | null;
   /** 模型起的、**还在跑**的后台命令 / 监视 + 别的电脑上的（`bannerBgJobs` 过滤好的，后者带 `elsewhere`、只读）。空数组 = 那一行不出现。 */
   bgJobs?: BgJobRow[];
+  /** 自动起名后的新名字（`autoTitleNoticeFor` 算好的）：有就在顶部出一条通知条，只有 ✕ / 改名才收起。null = 不出现 */
+  autoTitleNotice?: string | null;
+  onDismissAutoTitleNotice?: () => void;
+  /** 和侧栏右键「重命名」同一个改名（`renameSession`：记 titleManual、落盘，通知条随之收起） */
+  onRenameSession?: (title: string) => void;
   /** 新建的会话正在启动 / 启动失败 / 刚就绪（`createStages.ts`）—— 没有 = 那一条不出现 */
   startup?: CreateStageInfo | null;
   /** 启动失败时的「重试」/「改成本机运行」（local = true） */
@@ -4965,6 +4970,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onStartSchedule,
   scheduleSummary,
   bgJobs,
+  autoTitleNotice,
+  onDismissAutoTitleNotice,
+  onRenameSession,
   replyWaits,
   onStopReplyWait,
   onStopBgJob,
@@ -5279,6 +5287,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   /** Pending destructive confirmation for this pane. In-app dialog, not
    *  `window.confirm` -- that one blocks the renderer's main thread. */
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  /** 通知条上点了「改名」：和侧栏右键「重命名」同一个弹框 */
+  const [renameOpen, setRenameOpen] = useState(false);
   const agentConfigAgents = useMemo<KiroAgentOption[]>(() => {
     if (kiroAgents.some((agent) => agent.name === kiroAgent)) return kiroAgents;
     return [
@@ -6689,6 +6699,53 @@ ${t('Click to see what it is doing')}`}
             <LocalBgJob key={job.jobId} job={job} now={bgNow} lang={findLang} onStopBgJob={onStopBgJob} />
           ))}
         </div>
+      )}
+
+      {/* 自动起名后的通知条：排在后台命令横幅下面；不自动消失（没有定时器），只有 ✕ / 改名收起（状态在本机 ui-state，见 autoTitleNotice.ts） */}
+      {autoTitleNotice && (
+        <div className="auto-title-notice" role="status">
+          <span className="auto-title-notice-text">{t('Auto-named "{title}"', { title: autoTitleNotice })}</span>
+          {onRenameSession && (
+            <button type="button" className="auto-title-notice-btn" onClick={() => setRenameOpen(true)}>{t('Rename')}</button>
+          )}
+          {onDismissAutoTitleNotice && (
+            <button type="button" className="auto-title-notice-btn" onClick={() => onDismissAutoTitleNotice()} title={t('Close')} aria-label={t('Close')}>✕</button>
+          )}
+        </div>
+      )}
+      {renameOpen && onRenameSession && (
+        <>
+          <div className="overlay" onClick={() => setRenameOpen(false)} />
+          <div className="rename-popup">
+            <h4>{t('Rename')}</h4>
+            <input
+              autoFocus
+              className="rename-popup-input"
+              defaultValue={autoTitleNotice || ''}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const val = (e.target as HTMLInputElement).value.trim();
+                  if (val) onRenameSession(val);
+                  setRenameOpen(false);
+                } else if (e.key === 'Escape') {
+                  setRenameOpen(false);
+                }
+              }}
+            />
+            <div className="rename-popup-actions">
+              <button className="rename-popup-btn cancel" onClick={() => setRenameOpen(false)}>{t('Cancel')}</button>
+              <button
+                className="rename-popup-btn confirm"
+                onClick={(e) => {
+                  const input = (e.currentTarget.closest('.rename-popup') as HTMLElement | null)?.querySelector('.rename-popup-input') as HTMLInputElement | null;
+                  const val = input?.value.trim();
+                  if (val) onRenameSession(val);
+                  setRenameOpen(false);
+                }}
+              >{t('OK')}</button>
+            </div>
+          </div>
+        </>
       )}
 
       {/* 这条会话在等别的会话回复（session_send waitReply）：看得见、点得进去、可以不等了。等待结束就没了。 */}

@@ -12,6 +12,7 @@ import { autoFoldPanels, filePanelMax } from './panelFit';
 // A scheduled chat must SAY it is scheduled, in the transcript header and on its sidebar row.
 // Both lines come from this one pure module so they cannot word the same job differently.
 import { SCHEDULE_DISMISSED_KEY, endedElsewhereSummary, schedulesBySession, sessionScheduleSummary, type ScheduleSummary } from './scheduleView';
+import { autoTitleNoticeFor } from './autoTitleNotice';
 import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobDetailView, type BgJobRow } from './bgJobsView';
 import { startupBlocksSend } from './createStages';
 import { queueUntilConnected, queueUntilAttached, queueableMessage, waitsForConnection, QueuedSendRefused, newComposerMessageId, type ConnectingFacts } from './connectingSend.ts';
@@ -1188,6 +1189,8 @@ const App: React.FC = () => {
     deleteSession,
     forgetSessions,
     renameSession,
+    autoTitleNotices,
+    dismissAutoTitleNotice,
     markSessionPurpose,
     changeSessionModel,
     changeSessionAgent,
@@ -5403,6 +5406,9 @@ const App: React.FC = () => {
         onRunScheduleNow={(id) => runScheduleNow(id)}
         onDismissEndedSchedules={dismissEndedSchedules}
         bgJobs={bgJobsFor(sid)}
+        autoTitleNotice={autoTitleNoticeFor(autoTitleNotices, session)?.title ?? null}
+        onDismissAutoTitleNotice={() => { if (sid) dismissAutoTitleNotice(sid); }}
+        onRenameSession={(title) => { if (sid) renameSession(sid, title); }}
         replyWaits={replyWaitsFor(sid)}
         onStopReplyWait={(id) => { void window.kiroApi.replyWatchCancel?.(id); }}
         startup={sid ? createStages[sid] || null : null}
