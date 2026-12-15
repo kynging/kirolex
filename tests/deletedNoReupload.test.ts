@@ -18,11 +18,14 @@ import {
   sessionIdsFromPrefixes, type CatalogBucket,
 } from '../src/main/catalogStore.ts';
 import { planUpload, keyFor, sessionChangedAt, type SyncState, type CatalogEntry, type Catalog } from '../src/main/s3Sync.ts';
+import { pushSession, materializeCloud, type LogBucket, type LogCtx, type LocalSession } from '../src/main/sessionLogSync.ts';
+import { HlcClock, pointerKey } from '../src/main/sessionLog.ts';
+import { SyncDb } from '../src/main/syncDb.ts';
 
 const P = 'kx';
 
 class FakeS3 implements CatalogBucket {
-  objects = new Map<string, { body: Buffer; etag: string }>();
+  objects = new Map<string, { body: Buffer; etag: string; meta?: Record<string, string> }>();
   n = 0;
   async get(key: string) { const o = this.objects.get(key); return o ? { body: Buffer.from(o.body), etag: o.etag } : null; }
   async put(key: string, body: Buffer, cond: { ifMatch: string } | { ifNoneMatch: '*' } | null) {
@@ -40,6 +43,19 @@ class FakeS3 implements CatalogBucket {
       .map((k) => head + k.slice(head.length).split('/')[0] + '/'))]);
   }
   async deletedAt(id: string) { return (await this.list(`${P}/v1/sessions/${id}/`)).length ? 'live' as const : null; }
+  /** 对话的增量日志（sessionLogSync）用的那几个桶操作 —— 同一个桶 */
+  logBucket(): LogBucket {
+    return {
+      get: async (key) => { const o = this.objects.get(key); return o ? { body: Buffer.from(o.body), etag: o.etag, meta: { ...(o.meta || {}) } } : null; },
+      put: async (key, body, o) => {
+        const r = await this.put(key, body, o.cond || null);
+        if (r === 'ok') this.objects.get(key)!.meta = { ...(o.meta || {}) };
+        return r;
+      },
+      list: async (prefix, after) => (await this.list(prefix)).filter((k) => !after || k > after).sort().map((key) => ({ key, size: this.objects.get(key)!.body.length })),
+      del: async (key) => this.del(key),
+    };
+  }
 }
 
 /** 一台"电脑"：本地 ~/.kirolex（临时目录）+ 它的状态表 + 上次真传完的时刻。 */
@@ -48,7 +64,20 @@ class Machine {
   state: SyncState = {};
   uploadedAt = new Map<string, number>();
   name: string;
+  /** 对话的增量同步状态（index.ts 的 sync.db） */
+  db = new SyncDb(':memory:');
   constructor(name: string) { this.name = name; }
+  local(id: string): LocalSession {
+    const file = path.join(this.home, 'sessions', id, 'transcript.jsonl');
+    return {
+      shared: false,
+      stat: () => { try { const st = fs.statSync(file); return { size: st.size, mtime: Math.floor(st.mtimeMs) }; } catch { return null; } },
+      read: () => { try { return fs.readFileSync(file, 'utf-8'); } catch { return null; } },
+      append: () => { throw new Error('not shared'); },
+      rewrite: () => { throw new Error('not shared'); },
+      isBusy: () => false,
+    };
+  }
   write(id: string, updatedAt: number, transcript: string) {
     const dir = path.join(this.home, 'sessions', id);
     fs.mkdirSync(dir, { recursive: true });
@@ -77,6 +106,7 @@ class Machine {
     const all = this.sessions();
     const plan0 = deletedSessionPlan(all, catalog);
     dropSessionState(this.state, plan0.reupload);
+    for (const id of plan0.reupload) this.db.forgetSession(id);   // index.ts 的 forgetLogState
     const sessions = all.filter((r) => !plan0.skip.has(r.id));
     const plan = planUpload(this.home, sessions.map((r) => r.id), this.state);
     /* 读完目录、做完计划之后，上传之前 —— 测试在这里插一次别处的删除 */
@@ -88,6 +118,12 @@ class Machine {
       this.state[rel] = { size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
       this.uploadedAt.set(rel.split(/[\\/]/)[1], Date.now());
     }
+    /* 对话：增量日志（index.ts 的 syncSessionLogs）—— 只对这一轮要同步的会话 */
+    const ctx: LogCtx = { bucket: s3.logBucket(), db: this.db, prefix: P, device: this.name, clock: new HlcClock(this.name), now: Date.now, log: () => {} };
+    for (const r of sessions) {
+      const up = await pushSession(ctx, r.id, this.local(r.id));
+      if (up.up || up.snapshot) { this.uploadedAt.set(r.id, Date.now()); this.logged.push(r.id); }
+    }
     const fresh: CatalogEntry[] = sessions.map((r) => ({
       id: r.id, title: r.id, updatedAt: r.updatedAt, bytes: 1, from: this.name, syncedAt: Date.now(),
       ...(this.uploadedAt.get(r.id) ? { uploadedAt: this.uploadedAt.get(r.id) } : null),
@@ -96,14 +132,18 @@ class Machine {
     await writeSyncCatalog(s3, P, fresh, Date.now(), undefined, new Map(sessions.map((r) => [r.id, r.changedAt])));
     return plan.upload.map((r) => r.split(path.sep).join('/'));
   }
-  /** 点「删除备份」：和 index.ts 的 deleteBackupsOf 一样，删桶里的、清本机状态表。 */
+  /** 这台传过对话（log / 快照）的会话（按轮累计） */
+  logged: string[] = [];
+  /** 点「删除备份」：和 index.ts 的 deleteBackupsOf 一样，删桶里的、清本机状态表和对话的增量状态。 */
   async deleteBackup(s3: FakeS3, id: string) {
     await deleteSessionBackups(s3, P, [id]);
     dropSessionState(this.state, [id]);
+    this.db.forgetSession(id);
     this.uploadedAt.delete(id);
   }
 }
 
+const logCtxOf = (s3: FakeS3): LogCtx => ({ bucket: s3.logBucket(), db: new SyncDb(':memory:'), prefix: P, device: 'check', clock: new HlcClock('check'), now: Date.now, log: () => {} });
 const restoreList = async (s3: FakeS3): Promise<string[]> => ((await readCatalog(catalogIO(s3, P))) as Catalog).entries.map((e) => e.id).sort();
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
@@ -130,7 +170,7 @@ describe('删除之后没有新改动 → 哪台电脑都不重传', () => {
       assert.deepEqual((await B.sync(s3)).filter((r) => r.includes('/s1/')), [], `B 第 ${round + 1} 轮不该传 s1`);
     }
     assert.deepEqual(await restoreList(s3), ['s2']);
-    assert.deepEqual([...await s3.sessionIds()].sort(), ['s2'], '桶里也没有 s1 的文件');
+    assert.deepEqual([...await s3.sessionIds()].sort(), ['s2'], '桶里也没有 s1 的文件（含对话的 log / 快照）');
     /* 删除记录还在，之后的同步照样认 */
     assert.ok((((await readCatalog(catalogIO(s3, P))) as Catalog).deleted || []).some((t) => t.id === 's1'));
   });
@@ -219,7 +259,10 @@ describe('删除之后有新消息 → 整条重传、重新出现', () => {
     await tick();   // 新消息要晚于删除时刻（同一毫秒算「没有新改动」）
     B.write('s1', Date.now(), '{"id":"m1"}\n{"id":"m2"}\n');
     const sent = (await B.sync(s3)).filter((r) => r.includes('/s1/')).sort();
-    assert.deepEqual(sent, ['sessions/s1/history.md', 'sessions/s1/record.json', 'sessions/s1/transcript.jsonl']);
+    /* 整份上传的只有 record.json（+ files/）；对话（transcript）按增量日志从第一个快照重新传上去，内容完整 */
+    assert.deepEqual(sent, ['sessions/s1/record.json']);
+    assert.ok(s3.objects.has(pointerKey(P, 's1')), '对话的快照重新传上去了');
+    assert.deepEqual((await materializeCloud(logCtxOf(s3), 's1'))!.view.map((r) => r.key), ['m1', 'm2']);
     assert.deepEqual(await restoreList(s3), ['s1', 's2']);
     assert.ok((await s3.sessionIds()).has('s1'));
     /* 重新上传之后删除记录作废 —— 不会再把它挡掉 */
@@ -232,7 +275,10 @@ describe('删除之后有新消息 → 整条重传、重新出现', () => {
     await tick();   // 新消息要晚于删除时刻（同一毫秒算「没有新改动」）
     A.write('s1', Date.now(), '{"id":"m1"}\n{"id":"m2"}\n');
     const sent = (await A.sync(s3)).filter((r) => r.includes('/s1/')).sort();
-    assert.deepEqual(sent, ['sessions/s1/history.md', 'sessions/s1/record.json', 'sessions/s1/transcript.jsonl']);
+    /* 整份上传的只有 record.json（+ files/）；对话（transcript）按增量日志从第一个快照重新传上去，内容完整 */
+    assert.deepEqual(sent, ['sessions/s1/record.json']);
+    assert.ok(s3.objects.has(pointerKey(P, 's1')), '对话的快照重新传上去了');
+    assert.deepEqual((await materializeCloud(logCtxOf(s3), 's1'))!.view.map((r) => r.key), ['m1', 'm2']);
     assert.deepEqual(await restoreList(s3), ['s1', 's2']);
   });
 });

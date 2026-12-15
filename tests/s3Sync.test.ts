@@ -689,11 +689,15 @@ describe('合并：桶里那份并进本地那条', () => {
     const body = M.slice(at, at + 5600);   // 恢复开头多了一行 beginRestore（删过的会话也能恢复）、新会话那份记录要先过 vetRestoredRecord，窗口跟着放宽，断言不变
     /* 合并是个算法，算法会有 bug —— "选了合并"不等于"愿意拿这条会话赌一次" */
     assert.match(body, /backedUp = trashDirFor\(KIROLEX_HOME, sessionId\)/);
-    assert.match(body, /mergeTranscripts\(mine, body\.toString\('utf-8'\)\)/);
+    /* 对话来自快照 + log 重放（format 2），本机有就合并 —— 合并在 writeRestoredTranscript 里，且在挪 trash 之后 */
+    assert.ok(body.indexOf('backedUp = trashDirFor') < body.indexOf('writeRestoredTranscript(creds!, cfg.prefix, sessionId, localDir, existed, cloudText)'), '先挪 trash 再写对话');
+    const helper = M.slice(M.indexOf('function writeRestoredTranscript('), M.indexOf('function writeRestoredTranscript(') + 1500);
+    assert.match(helper, /mergeTranscripts\(mine, ct\.text\)/);
     assert.match(body, /mergeRecords\(mine, theirs\)/);
-    /* history.md 照抄远端那份 = 界面上的历史比 transcript 少一半，而且没有任何报错 */
-    assert.match(body, /if \(existed && base === 'history\.md'\) continue;/);
-    assert.match(body, /if \(merged\) refreshHistoryFile\(sessionId\);/);
+    /* history.md 照抄远端那份 = 界面上的历史比 transcript 少一半，而且没有任何报错 —— 桶里的一律不写，恢复后一律重建 */
+    assert.match(body, /if \(notRestoredAsFile\(cfg\.prefix, sessionId, obj\.key, abs, localDir\)\) continue;/);
+    assert.match(M.slice(M.indexOf('function notRestoredAsFile('), M.indexOf('function notRestoredAsFile(') + 400), /path\.join\(localDir, 'history\.md'\)/);
+    assert.match(body, /restored \+= 1;\n      refreshHistoryFile\(sessionId\);/);
     /* 本地没有这条时是纯恢复，没什么可合的 */
     assert.match(body, /const existed = fs\.existsSync\(localDir\);/);
   });
@@ -1168,5 +1172,29 @@ describe('恢复 ——「我尝试恢复但没有生效」', () => {
     assert.match(HK, /window\.addEventListener\('kirolex:sessions-restored', onRestored\);/);
     assert.match(HK, /await hydrateFromDiskRef\.current\(\);/);
     assert.match(HK, /for \(const id of ids\) void warmSessionRef\.current\(id\);/);
+  });
+});
+
+describe('catalog 的增量日志字段（format 2）', () => {
+  test('mergeCatalog：同一条的新条目盖旧条目时 logHead 每台取大的、format 不降、check 取较新的快照', async () => {
+    const { mergeCatalog } = await import('../src/main/s3Sync.ts');
+    const old = { version: 1 as const, entries: [{ id: 's', title: 't', updatedAt: 1, bytes: 1, syncedAt: 1, format: 2, logHead: { A: 5, B: 2 }, check: { key: 'x/snapshot/20261215-000000-000-A.jsonl.zst', msgs: 3, lastKey: 'm3' } }] };
+    const fresh = [{ id: 's', title: 't2', updatedAt: 2, bytes: 1, syncedAt: 2, logHead: { B: 7 }, check: { key: 'x/snapshot/20261214-000000-000-B.jsonl.zst', msgs: 1, lastKey: 'm1' } }];
+    const e = mergeCatalog(old, fresh).entries[0];
+    assert.equal(e.title, 't2');
+    assert.deepEqual(e.logHead, { A: 5, B: 7 });
+    assert.equal(e.format, 2);
+    assert.equal(e.check?.msgs, 3);
+  });
+  test('planUpload 只整份传 record.json（+ files/）：transcript.jsonl / history.md 不再整份上传', async () => {
+    const os2 = await import('node:os');
+    const root = fs.mkdtempSync(path.join(os2.tmpdir(), 'kx-plan-'));
+    for (const f of ['record.json', 'transcript.jsonl', 'history.md']) {
+      fs.mkdirSync(path.join(root, 'sessions', 's'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'sessions', 's', f), 'x');
+    }
+    const { upload } = planUpload(root, ['s'], {}, { projects: [] });
+    assert.deepEqual(upload, [path.join('sessions', 's', 'record.json')]);
+    fs.rmSync(root, { recursive: true, force: true });
   });
 });

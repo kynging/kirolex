@@ -8,7 +8,8 @@
  * 推了上去 —— 2.6 → 6.1 GB，里面有 `.aws/credentials`、`.aws/sso/cache` 和 17 把 `.pem`。
  * 所以这里**只列白名单**，而且每一项都要能说出"恢复时需要它"：
  *
- *   · `sessions/<id>/{record.json, transcript.jsonl, history.md}` —— 恢复一条会话的最小集合；
+ *   · `sessions/<id>/record.json` 整份 + 对话的增量日志（`log/<设备>/<seq>.jsonl.zst` + `snapshot.json` / `snapshot/`，见 sessionLog.ts）——
+ *     恢复一条会话的最小集合。`transcript.jsonl` / `history.md` 不再整份上传（2026-12-15，format 2）：history.md 由本机从 transcript 重新生成；
  *   · `memory/**` —— 三层记忆，不带的话恢复回来的会话"忘了你教过它的事"；
  *   · `attachments/**`、`pasted/**` —— 会话里引用的图片。
  *   · ~~`mcp-combos.json`~~ —— Claude Code / Codex 的「组合」**只存本机、不再同步**（2026-11-26，每台电脑各配各的；桶里原有的那份不删也不读）。
@@ -38,8 +39,14 @@ import path from 'path';
 /** 对象 key 的版本前缀 —— 布局以后要改时，老的还在，不会被当成损坏的数据读。 */
 export const LAYOUT = 'v1';
 
-/** 一条会话恢复回来必须有的那几个文件。顺序无关，但**只有这几个**。 */
+/** 一条会话在本机的那几个核心文件（大小统计 / 本机备份用）。顺序无关，但**只有这几个**。 */
 export const SESSION_FILES = ['record.json', 'transcript.jsonl', 'history.md'];
+
+/**
+ * **整份上传的会话文件**：只有 record.json（几 KB，字段级「谁后改听谁」）。对话走增量日志（sessionLog.ts / sessionLogSync.ts）——
+ * 每轮只传新增 / 改动的那几行，不再整份传 transcript.jsonl / history.md。
+ */
+export const SESSION_UPLOAD_FILES = ['record.json'];
 
 /**
  * 会话生成的文件放在 `sessions/<id>/<这个目录>/` 下 ——「这样这个文件夹也可以和会话的内容一起被同步、
@@ -191,6 +198,17 @@ export interface CatalogEntry {
    */
   crossDevice?: boolean;
   crossDeviceChangedAt?: number;
+  /**
+   * **对话的存储格式**：2 = 增量日志（log 块 + snapshot，见 sessionLog.ts）。没有 = 老的整文件备份 ——
+   * 恢复页标「待迁移」、拉取不认，「迁移云端备份到新格式」之后才是 2。
+   */
+  format?: number;
+  /** 每台设备的最新 log 块 seq —— 别的电脑据此知道哪条会话有新内容（不用逐条会话 LIST）。合并 catalog 时每台取大的。 */
+  logHead?: Record<string, number>;
+  /** 快照代数：改了内容的快照（不是压实）才加一。别的设备对齐过的比它小 → 按新快照重新对齐（见 sessionLogSync.pullSession）。合并时取大的。 */
+  snapEpoch?: number;
+  /** 最近一个快照的校验信息（恢复时快照里的行数 / 末条要和它对上，见 sessionLogSync.cloudTranscript）。 */
+  check?: { key: string; msgs: number; lastKey: string | null; heads?: Record<string, number>; digest?: string };
 }
 
 /**
@@ -319,7 +337,7 @@ export function planUpload(
   };
 
   for (const id of sessionIds) {
-    for (const f of SESSION_FILES) consider(path.join('sessions', id, f));
+    for (const f of SESSION_UPLOAD_FILES) consider(path.join('sessions', id, f));
     for (const rel of walkSessionFiles(root, path.join('sessions', id, SESSION_FILES_DIR))) consider(rel);
   }
   if (memory) {
@@ -757,11 +775,35 @@ export function backoffMultiplier(consecutiveFailures: number): number {
   return Math.min(MAX_BACKOFF_MULTIPLIER, 2 ** Math.min(consecutiveFailures, 3));
 }
 
-/** 把新的 catalog 条目并进旧的（同 id 用**新的**那条），按更新时间倒序。 */
+/**
+ * 同一条会话的新条目盖掉旧条目时，增量日志那几个字段要**并**：logHead 每台设备取大的（别的设备的头不能被这台的盖掉）、
+ * format 取大的（迁移过的不会被没迁移的旧条目改回去）、check 取快照较新的那个（快照 key 里带时间，字典序就是先后）。
+ */
+export function mergeLogFields(old: CatalogEntry | undefined, fresh: CatalogEntry): CatalogEntry {
+  if (!old) return fresh;
+  const out: CatalogEntry = { ...fresh };
+  if (old.logHead || fresh.logHead) {
+    const h: Record<string, number> = { ...(old.logHead || {}) };
+    for (const [d, n] of Object.entries(fresh.logHead || {})) h[d] = Math.max(h[d] ?? 0, Number(n) || 0);
+    out.logHead = h;
+  }
+  const fmt = Math.max(Number(old.format) || 0, Number(fresh.format) || 0);
+  if (fmt) out.format = fmt;
+  const ep = Math.max(Number(old.snapEpoch) || 0, Number(fresh.snapEpoch) || 0);
+  if (ep) out.snapEpoch = ep;
+  const ck = [old.check, fresh.check].filter((c): c is NonNullable<CatalogEntry['check']> => !!c && typeof c.key === 'string');
+  /* 快照新的优先；同一个快照，log 头走得远的优先（重放到更后面的那份校验） */
+  const stamp = (c: NonNullable<CatalogEntry['check']>): string => c.key.slice(c.key.lastIndexOf('/'));
+  const reach = (c: NonNullable<CatalogEntry['check']>): number => Object.values(c.heads || {}).reduce((x, n) => x + (Number(n) || 0), 0);
+  if (ck.length) out.check = ck.sort((a, b) => (stamp(a) !== stamp(b) ? (stamp(a) < stamp(b) ? 1 : -1) : reach(b) - reach(a)))[0];
+  return out;
+}
+
+/** 把新的 catalog 条目并进旧的（同 id 用**新的**那条，增量日志的字段并起来），按更新时间倒序。 */
 export function mergeCatalog(old: Catalog | null, fresh: CatalogEntry[]): Catalog {
   const byId = new Map<string, CatalogEntry>();
   for (const e of old?.entries || []) byId.set(e.id, e);
-  for (const e of fresh) byId.set(e.id, e);
+  for (const e of fresh) byId.set(e.id, mergeLogFields(byId.get(e.id), e));
   const entries = Array.from(byId.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   /*
     别的字段原样带着：删除记录 deleted（丢了，删掉的条目就会被别的机器的旧条目复活）、
@@ -893,6 +935,50 @@ export function writeState(file: string, state: SyncState): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(state));
   } catch { /* 状态写不进去只是下次多传一遍，不值得报错 */ }
+}
+
+/** 一个备份目标：哪个 endpoint / 区 / 桶 / 前缀。 */
+export interface SyncTarget { endpoint?: string; region?: string; bucket?: string; prefix?: string }
+
+/**
+ * 备份目标的摘要（规整之后：endpoint 去掉末尾 `/`、小写；区小写；前缀去掉首尾 `/`）。
+ * 本机的「传过什么」只对这个目标成立：会话增量状态按它分库（syncDb.ts），整份上传的状态表也按它认（readStateFor）。
+ */
+export function syncTargetId(target: SyncTarget): string {
+  const norm = [
+    String(target.endpoint || '').trim().replace(/\/+$/, '').toLowerCase(),
+    String(target.region || '').trim().toLowerCase(),
+    String(target.bucket || '').trim(),
+    String(target.prefix || '').trim().replace(/^\/+|\/+$/g, ''),
+  ].join('\n');
+  return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 16);
+}
+
+/**
+ * **整份上传的状态表（record.json / files/ / 记忆…）按备份目标认** —— 换了桶或前缀，旧位置「传过了」的记录对新位置不成立：
+ * 沿用的话本机没变的 record.json、附件都被跳过，新位置只有对话、恢复不了完整的会话（审查复现）。
+ * 状态表旁边记一个目标摘要（`<file>.target`）。读写状态表之前先调这个：目标变了 → 现在这份挪到 `<file 去掉 .json>.<旧摘要>.json` 留着，
+ * 新目标以前用过的那份挪回来（没有 = 空表：新位置第一次同步，整份传）—— 切回原来的目标接着用它那份，不白白重传。
+ * 老数据没有目标标记 → 当成就是现在这个目标（升级之后不整份重传）。返回目标有没有变。
+ */
+export function ensureStateTarget(file: string, target: SyncTarget): boolean {
+  const id = syncTargetId(target);
+  const markFile = `${file}.target`;
+  let mark: string | null = null;
+  try { mark = fs.readFileSync(markFile, 'utf-8').trim(); } catch { mark = null; }
+  if (mark === id) return false;
+  const parked = (tid: string): string => `${file.replace(/\.json$/, '')}.${tid}.json`;
+  if (mark !== null) {
+    /* 旧目标那份挪开留着；挪不走就删掉（宁可以后对旧目标多传一遍，也不能拿它去跳过新目标的文件） */
+    if (fs.existsSync(file)) {
+      try { fs.renameSync(file, parked(mark)); } catch { fs.rmSync(file, { force: true }); }
+    }
+    if (fs.existsSync(parked(id))) {
+      try { fs.renameSync(parked(id), file); } catch { /* 挪不回来 = 新目标按空表整份传 */ }
+    }
+  }
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(markFile, id); } catch { /* 写不进去：下次再核 */ }
+  return mark !== null;
 }
 
 /** 给日志用：只露 access key 的后 4 位。 */

@@ -28,7 +28,7 @@ import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
 import { BackupSettings, CrossDeviceList, Field } from './BackupSettings.tsx';
 import { cleanupSentence, backupConfigured } from '../backupGroups.ts';
 import { setSessionSync } from '../../main/syncChoice.ts';
-import { groupBackups, groupSyncProjects, syncRowState, syncSummary, syncSummaryText, includedWhileProjectOff, compareFreshness, freshnessLabel, freshnessClass, groupPickState, groupHeadPick, toggleGroupHeadPick, restoreCounts, restoreCountsText, isPickable } from '../backupGroups.ts';
+import { groupBackups, groupSyncProjects, syncRowState, syncSummary, syncSummaryText, includedWhileProjectOff, compareFreshness, freshnessLabel, freshnessClass, groupPickState, groupHeadPick, toggleGroupHeadPick, restoreCounts, restoreCountsText, isPickable, needsMigration } from '../backupGroups.ts';
 import { uiGet, uiSet } from '../uiStore';
 import { crossDeviceEntryShown } from '../crossDeviceView.ts';
 import { useLang, useT } from '../hooks/useLang';
@@ -59,6 +59,8 @@ interface Backup {
   missing?: boolean;
   /** 文件是什么时候被删的（桶开了版本控制才知道）。 */
   deletedAt?: number;
+  /** 对话的存储格式：2 = 增量日志 + 快照；没有 = 老的整文件备份（待迁移）。 */
+  format?: number;
 }
 
 /** 云端回收站里的一份（主进程 `listCloudTrash`，见 cloudTrash.ts）。 */
@@ -288,6 +290,7 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const groups = useMemo(() => groupBackups(entries || [], lang), [entries, lang]);
 
   const selectable = useMemo(() => (entries || []).filter(isPickable), [entries]);
+  const pendingMigration = useMemo(() => (entries || []).filter(needsMigration).length, [entries]);
   const chosen = useMemo(() => selectable.filter((e) => picked.has(e.id)), [selectable, picked]);
   const merging = useMemo(() => chosen.filter((e) => e.existsLocally), [chosen]);
 
@@ -358,6 +361,24 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
     if (armGroup !== key) { setArmGroup(key); return; }
     setArmGroup(null);
     await deleteBackups(ids, `del:${key}`);
+  };
+  /*
+    **迁移云端备份到新格式**（增量日志 + 快照）：ids 不给 = 桶里所有会话。主进程逐条迁移（先传快照、下载回来比对通过才把老文件移进回收站），
+    可以重复点：已经迁移的跳过，失败的下次继续。
+  */
+  const migrateBackups = async (ids?: string[]): Promise<void> => {
+    setBusy(ids?.length === 1 ? `migrate:${ids[0]}` : 'migrate'); setMsg(null);
+    try {
+      const r = await api()?.migrateS3?.(ids);
+      const failed: Array<{ id: string; why: string }> = Array.isArray(r?.failed) ? r.failed : [];
+      const text = t('Migrated {m}, skipped {s} (already in the new format), failed {f}.', { m: r?.migrated?.length || 0, s: r?.skipped?.length || 0, f: failed.length })
+        + (failed.length ? `\n${failed.map((x) => `${x.id}: ${x.why}`).join('\n')}` : '')
+        + (r?.error ? `\n${r.error}` : '');
+      await loadBackups();   // 先刷新列表（它会清掉提示），再把汇总显示出来
+      setMsg({ kind: r?.ok && !failed.length ? 'ok' : 'bad', text });
+    } catch (x: any) {
+      setMsg({ kind: 'bad', text: String(x?.message || x) });
+    } finally { setBusy(null); }
   };
   /* 「从目录里移除」：只对桶里已经没有文件的条目（主进程会再核对一遍，有文件的不动） */
   const forgetBackups = async (ids: string[]): Promise<void> => {
@@ -708,6 +729,14 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
                       {busy === 'autosync' ? t('Turning on…') : t('Turn on auto-sync for all')}
                     </button>
                   )}
+                  {/* 老格式的备份迁到新格式（增量日志 + 快照）—— 有待迁移的才显眼，没有也能点（顺手清掉桶里残留的老文件） */}
+                  <button className={`remote-btn${pendingMigration ? ' remote-btn-primary' : ''}`} disabled={!!busy}
+                          title={t('Converts every session backup in the bucket to the new format (incremental log + compressed snapshot). Each one is verified by downloading it back before the old files are moved to the cloud trash (kept 365 days). Safe to run again.')}
+                          onClick={() => void migrateBackups()}>
+                    {busy === 'migrate' ? t('Migrating…')
+                      : pendingMigration ? t('Migrate cloud backups to the new format ({n} pending)', { n: pendingMigration })
+                      : t('Migrate cloud backups to the new format')}
+                  </button>
                 </div>
               )}
 
@@ -801,6 +830,16 @@ export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => 
                               <span className="backup-restore-meta">{t('From "{project}"', { project: projectLabel(e.project, t) })}</span>
                             )}
                             {e.busy && <span className="backup-tag warn">{t('Running now')}</span>}
+                            {/* 老格式的备份：恢复之前要先迁移（恢复页、拉取只认新格式） */}
+                            {needsMigration(e) && (
+                              <span className="backup-tag warn" title={t('This backup is still in the old format. Migrate it before restoring.')}>{t('Pending migration')}</span>
+                            )}
+                            {needsMigration(e) && (
+                              <button className="remote-btn backup-forget" disabled={!!busy}
+                                      onClick={(ev) => { ev.preventDefault(); ev.stopPropagation(); void migrateBackups([e.id]); }}>
+                                {busy === `migrate:${e.id}` ? t('Migrating…') : t('Migrate')}
+                              </button>
+                            )}
                             {/*
                               桶里已经没有文件的条目（老版本删除时 catalog 没清干净）：不显示成可恢复，
                               说清「备份文件已删除」，给一颗「从目录里移除」。新旧对比对它没意义，不显示。

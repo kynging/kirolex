@@ -429,14 +429,46 @@ export async function putObjectIfEtag(
   return { ok: true, etag: String(Array.isArray(etag) ? etag[0] : etag || '') };
 }
 
+/**
+ * **带自定义元数据的写**（会话增量同步的 log 块 / 快照：`x-amz-meta-kl-encoding=zstd`、`x-amz-meta-kl-sha256=<原文摘要>`）。
+ * 给了 `cond` 就是条件写（同 `putObjectIf`）：被别人抢先写过 → 'conflict'。
+ */
+export async function putObjectMeta(
+  creds: S3Creds, key: string, body: Buffer, contentType: string, meta: Record<string, string> = {},
+  cond?: { ifMatch: string } | { ifNoneMatch: '*' },
+): Promise<'ok' | 'conflict'> {
+  const h: Record<string, string> = { 'content-type': contentType };
+  for (const [k, v] of Object.entries(meta)) h[`x-amz-meta-${k.toLowerCase()}`] = v;
+  if (cond) { if ('ifMatch' in cond) h['if-match'] = cond.ifMatch; else h['if-none-match'] = '*'; }
+  const r = await request(creds, 'PUT', `/${key}`, {}, body, h);
+  if (cond && (r.status === 412 || r.status === 409)) return 'conflict';
+  check(r, tr('Upload {key}', { key }));
+  return 'ok';
+}
+
+/** 下载并带回 ETag 和自定义元数据（`x-amz-meta-*`，键去掉前缀、小写）。不存在 → null。 */
+export async function getObjectMeta(creds: S3Creds, key: string): Promise<{ body: Buffer; etag: string; meta: Record<string, string> } | null> {
+  const r = await request(creds, 'GET', `/${key}`, {}, Buffer.alloc(0));
+  if (r.status === 404) return null;
+  const ok = check(r, tr('Download {key}', { key }));
+  const meta: Record<string, string> = {};
+  for (const [k, v] of Object.entries(ok.headers)) {
+    if (k.toLowerCase().startsWith('x-amz-meta-')) meta[k.toLowerCase().slice('x-amz-meta-'.length)] = String(Array.isArray(v) ? v[0] : v ?? '');
+  }
+  const etag = ok.headers.etag;
+  return { body: ok.body, etag: String(Array.isArray(etag) ? etag[0] : etag || ''), meta };
+}
+
 export interface S3Entry { key: string; size: number; lastModified: string; /** 对象的 ETag（带引号，和 GET 回的一样）。 */ etag?: string }
 
 /** 列一个前缀下的所有对象（自动翻页 —— 一页 1000 个，超了不翻就是静默少数据）。 */
-export async function listObjects(creds: S3Creds, prefix: string): Promise<S3Entry[]> {
+export async function listObjects(creds: S3Creds, prefix: string, startAfter?: string): Promise<S3Entry[]> {
   const out: S3Entry[] = [];
   let token: string | undefined;
   do {
     const query: Record<string, string> = { 'list-type': '2', prefix };
+    /* 会话增量同步：只列某台设备上次读到的那块之后的（sessionLogSync.pullSession） */
+    if (startAfter && !token) query['start-after'] = startAfter;
     if (token) query['continuation-token'] = token;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix })).body.toString('utf-8');
     for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {

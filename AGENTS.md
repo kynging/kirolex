@@ -189,6 +189,7 @@ docs/            设计文档（§1）
 | 文件 | 关键点 |
 |---|---|
 | `src/main/s3Sync.ts` | **白名单**：`sessions/<id>/{record.json, transcript.jsonl, history.md}` + `sessions/<id>/files/`（跳过依赖目录、仓库、压缩包）、`memory/**`、`attachments/**`、`pasted/**`。**不同步** `mcp-combos.json`（组合只存本机，2026-11-26 起；`mcpCombosSync.ts` 留着不再使用）、`config.json`、`logs/`、`previews/`。变更检测看 size+mtime（`s3-sync-state.json`），key 带版本前缀；记忆文件用 `decideMemory`（谁变了用谁）；`memorySyncStep` 决定：一边空白直接拿另一边，只有一边动过直接拿动过的，第一次同步 / 两边都动过就对着基准（`~/.kirolex/s3-memory-base/`，上次同步成功时的内容，不上传，state 里记 `baseHash`）三方合并；没基准时谁新用谁整份取（旧的进 trash），规范化后只差空行 / 行尾空白算一样、不传。S3 key 做了 `path.sep` ↔ `/` 转换 |
+| `src/main/sessionLog.ts`、`sessionLogSync.ts`、`syncDb.ts` | **对话的增量同步（format 2，2026-12-15）**：桶里每条会话是 `log/<设备ID>/<seq>.jsonl.zst`（每轮新增的 put / cut 操作，hlc 排序）+ `snapshot.json` 指针 + `snapshot/*.jsonl.zst`（zstd 3，元数据带 sha256），不再整份传 `transcript.jsonl` / `history.md`。本机状态在 `~/.kirolex/sync-<备份目标摘要>.db`（`node:sqlite`，每个桶 + 前缀一份，换桶 / 前缀 = 重新整份传）。第一次同步 = 迁移（下载回来比对通过才把老文件移进 `v1/trash-legacy/`，365 天）；`index.ts` 的 `syncSessionLogs`（整轮 + 打开的跨电脑会话每 1 分钟 `pollSharedSessionLogs`）、`migrateCloudBackups`（`s3:migrate` / `POST /s3/migrate`）、恢复 / 移到云端都按「快照 + log 重放」 |
 | `src/main/transcriptMerge.ts` | `mergeTranscripts`（按 `id` 去重、按 `ts` 稳定排序、同 id 内容不同时本地赢）、`mergeRecords`（`cliSessionId` / `executorState` 永远用本地的） |
 | `src/main/s3Client.ts`、`awsSigV4.ts` | 手写 https + SigV4，没有 AWS SDK |
 | `index.ts` | `mergeBucketSession`（桶里有别的机器更新的 → 自动合并，本地旧副本先进回收站）、`s3:restore`（现在是**合并**，先断开空闲执行器，正在跑一轮时拒绝；`s3Sync.ts` 头部"覆盖同 id"那句已过时） |

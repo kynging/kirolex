@@ -225,9 +225,17 @@ describe('filesMatchSyncState：本机文件和同步状态表一致（最后一
       state[r] = { size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
     }
     assert.equal(filesMatchSyncState(home, 's_a', state), true);
-    const missing = { ...state }; delete missing[path.join('sessions', 's_a', 'history.md')];
+    const missing = { ...state }; delete missing[path.join('sessions', 's_a', 'record.json')];
     assert.equal(filesMatchSyncState(home, 's_a', missing), false);
-    fs.appendFileSync(path.join(home, 'sessions', 's_a', 'transcript.jsonl'), '{"id":"m2","ts":1}\n');
+    /*
+      对话走增量日志（format 2）：transcript.jsonl / history.md 不整份上传，不在这张状态表的口径里 ——
+      对话传完没有由 index.ts 的 filesCleanForOffload 按 sync.db 另判。
+    */
+    const noTranscript = { ...state };
+    delete noTranscript[path.join('sessions', 's_a', 'transcript.jsonl')];
+    delete noTranscript[path.join('sessions', 's_a', 'history.md')];
+    assert.equal(filesMatchSyncState(home, 's_a', noTranscript), true);
+    fs.appendFileSync(path.join(home, 'sessions', 's_a', 'files', 'out.txt'), 'more');
     assert.equal(filesMatchSyncState(home, 's_a', state), false);
     assert.equal(filesMatchSyncState(home, 's_none', state), null);
   });

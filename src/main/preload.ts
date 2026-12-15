@@ -109,6 +109,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   listS3Backups: () => ipcRenderer.invoke('s3:list-backups'),
   deleteS3Sessions: (ids: string[]) => ipcRenderer.invoke('s3:delete-sessions', ids),
   forgetS3Backups: (ids: string[]) => ipcRenderer.invoke('s3:forget-backups', ids),
+  /** 把桶里的会话备份迁到新格式（增量日志 + 快照）；ids 不给 = 全部。回 {ok, migrated, skipped, failed:[{id, why}], error?} */
+  migrateS3: (ids?: string[]) => ipcRenderer.invoke('s3:migrate', ids),
   keepLocalS3Sessions: (ids: string[]) => ipcRenderer.invoke('s3:keep-local', ids),
   /** 云端自动清理：参与判定 / 已忽略的设备；云端回收站的列出、恢复到云端备份、立即彻底删除（要把目录名原样传回来） */
   s3CloudDevices: () => ipcRenderer.invoke('s3:cloud-devices'),

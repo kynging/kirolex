@@ -672,4 +672,12 @@ export const ZH_SETTINGS_PANELS: Record<string, string> = {
   'Theme, contrast, accent color, fonts, chat font size and theme.json. Interface zoom stays on this computer.': '同步主题、文字对比度、强调色、字体、聊天字号和 theme.json；界面缩放只留在本机。',
   'Not enabled: set up S3 backup (☁️ in the sidebar) first. Uses the same bucket and credentials.': '未启用：先配好 S3 备份（侧栏 ☁️），用同一个桶和同一套凭证。',
   'Last sync failed: {error}': '上次同步没成功：{error}',
+  'Migrated {m}, skipped {s} (already in the new format), failed {f}.': '迁移了 {m} 条，跳过 {s} 条（已经是新格式），失败 {f} 条。',
+  'Converts every session backup in the bucket to the new format (incremental log + compressed snapshot). Each one is verified by downloading it back before the old files are moved to the cloud trash (kept 365 days). Safe to run again.': '把桶里每条会话的备份转成新格式（增量日志 + 压缩快照）。每条都先下载回来比对一致，才把老文件移进云端回收站（保留 365 天）。可以重复点。',
+  'Migrating…': '迁移中…',
+  'Migrate cloud backups to the new format ({n} pending)': '迁移云端备份到新格式（{n} 条待迁移）',
+  'Migrate cloud backups to the new format': '迁移云端备份到新格式',
+  'This backup is still in the old format. Migrate it before restoring.': '这份备份还是旧格式，恢复前先迁移。',
+  'Pending migration': '待迁移',
+  'Migrate': '迁移',
 };

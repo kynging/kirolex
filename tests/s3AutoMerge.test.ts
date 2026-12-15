@@ -23,7 +23,18 @@ test('冲突先自动合并；只有正在跑的、合并出错的才走旁路',
 test('合并用的是恢复那套函数，而且合并后 updatedAt 取较大者', () => {
   const at = M.indexOf('async function mergeBucketSession(');
   const body = M.slice(at, M.indexOf('\n}\n', at));
-  assert.match(body, /mergeTranscripts\(mine, rt\.toString/);
+  /*
+    对话不在这里合（format 2，2026-12-15）：桶里不再有整份 transcript.jsonl，这里只合 record / files/；
+    对话走增量日志（syncSessionLogs → pullSession，改写前同样断开执行器、本机那份先进 trash）。
+  */
+  assert.doesNotMatch(body, /transcript\.jsonl'\)\);\n\s*const rKey/);
+  assert.doesNotMatch(body, /getObjectIfExists\(creds, tKey\)/);
+  assert.match(body, /return \{ transcript: null, missingFiles: toPull\.length \};/);
+  const logs = M.slice(M.indexOf('async function syncSessionLogs('), M.indexOf('\n}\n', M.indexOf('async function syncSessionLogs(')));
+  assert.match(logs, /await pullSession\(ctx, r\.id, local, theirs\.logHead \|\| \{\}, Number\(theirs\.snapEpoch\) \|\| 0\)/);
+  const local = M.slice(M.indexOf('function logLocal('), M.indexOf('\n}\n', M.indexOf('function logLocal(')));
+  assert.match(local, /if \(sessionClients\.has\(id\)\) detachExecutor\(id\);/);
+  assert.match(local, /before-log-\$\{why\}-transcript\.jsonl/);
   assert.match(body, /mergeRecords\(mine, theirs\)/);
   assert.match(body, /merged\.updatedAt = Math\.max\(/);
   /* 动之前备份 */

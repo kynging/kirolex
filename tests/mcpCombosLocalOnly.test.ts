@@ -175,7 +175,10 @@ describe('一轮同步（假 S3 计数）：mcp-combos.json 上传 / 下载都�
       s3.objects.set(COMBOS_KEY, { body: Buffer.from(bucketCombo), etag: '"old"' });
       await oneRound(home, s3);
       assert.ok(s3.puts.length > 0, '会话等照常上传（证明这一轮真的跑了）');
-      assert.ok(s3.puts.includes(keyFor(P, 'sessions/s1/transcript.jsonl')));
+      assert.ok(s3.puts.includes(keyFor(P, 'sessions/s1/record.json')));
+      /* 对话走增量日志（format 2）：transcript.jsonl / history.md 不再整份上传 */
+      assert.ok(!s3.puts.includes(keyFor(P, 'sessions/s1/transcript.jsonl')));
+      assert.ok(!s3.puts.includes(keyFor(P, 'sessions/s1/history.md')));
       assert.ok(s3.puts.includes(keyFor(P, 'agent-profiles/claude.json')));
       assert.equal(s3.puts.filter((k) => k.includes('mcp-combos')).length, 0, '上传 0 次');
       assert.equal(s3.gets.filter((k) => k.includes('mcp-combos')).length, 0, '下载 0 次');

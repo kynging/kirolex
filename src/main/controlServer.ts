@@ -31,6 +31,11 @@
  *     `role:'question'`、`[question pending]` 的那条），`{ok:true, questionId, status}`；没有挂着的 404 `{error:'no-question'}`，
  *     挂着好几张又没给 questionId 409 `{error:'ambiguous'}`，答案不合要求 400 `{error:'invalid', missing, invalid}`。
  *   会话不存在 / KiroLex Advanced 的会话 → 404。日志只记路由、会话 id、字数，不记正文、不记 token。
+ * - **云端备份**（要 token；没传 `s3` = 404）：
+ *   - `POST /s3/migrate` `{ids?: string[]}` → 把桶里的会话备份迁到新格式（增量日志 + 快照），等跑完回汇总
+ *     `{ok, migrated, skipped, failed:[{id, why}]}`；
+ *   - `GET /s3/sessions/:id/export` → 这条会话云上那份（快照 + log 重放、解压后）的明文 transcript JSONL（`text/plain`）；
+ *     还是老格式 404 `{error:'old-format'}`。
  * - 其它一律 404。
  *
  * **用户正在用的会话不能被打断** —— 所以默认是等，不是退。
@@ -209,6 +214,13 @@ export type ControlNewBackendResult =
   | { ok: true; backendSessionId: string }
   | { ok: false; status: number; error: string };
 
+/** `/s3/…` 那几条路由（index.ts 注入）。 */
+export interface ControlS3Access {
+  migrate: (ids?: string[]) => Promise<unknown>;
+  /** 云上那份的明文 transcript；老格式 / 没有 → null */
+  exportSession: (id: string) => Promise<string | null>;
+}
+
 export interface ControlServerOptions extends QuitCoordinatorOptions {
   /** 写 `{port, token, pid}` 的地方；默认 `~/.kirolex/control.json` */
   file?: string;
@@ -216,6 +228,8 @@ export interface ControlServerOptions extends QuitCoordinatorOptions {
   pid?: number;
   /** 不传 = 没有 `/sessions…` 路由（404） */
   sessions?: ControlSessionAccess;
+  /** 不传 = 没有 `/s3/…` 路由（404） */
+  s3?: ControlS3Access;
 }
 
 export interface ControlServer {
@@ -394,6 +408,13 @@ export function createControlServer(opts: ControlServerOptions): Promise<Control
       // 立即刷新 → 200 {ok:true}；要等 → 202 {reloading:false, waiting}
       return decision.reloading ? send(res, 200, { ok: true }) : send(res, 202, decision);
     }
+    if (opts.s3 && u.pathname.startsWith('/s3/')) {
+      if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
+      void handleS3(req, res, u, opts.s3, opts.log ?? (() => {})).then((handled) => {
+        if (!handled) send(res, 404, { ok: false, error: 'not found' });
+      }).catch((err) => { if (!res.headersSent) send(res, 500, { ok: false, error: String(err?.message || err) }); });
+      return;
+    }
     if (opts.sessions && (u.pathname === '/sessions' || u.pathname.startsWith('/sessions/'))) {
       if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
       void handleSessions(req, res, u, opts.sessions, opts.log ?? (() => {})).then((handled) => {
@@ -427,6 +448,36 @@ export function createControlServer(opts: ControlServerOptions): Promise<Control
       resolve({ port, token, file, quit, close });
     });
   });
+}
+
+async function handleS3(req: http.IncomingMessage, res: http.ServerResponse, u: URL, s3: ControlS3Access, log: (msg: string) => void): Promise<boolean> {
+  if (req.method === 'POST' && u.pathname === '/s3/migrate') {
+    let body = '';
+    for await (const c of req) {
+      body += c;
+      if (body.length > 1_000_000) { send(res, 413, { ok: false, error: 'too large' }); return true; }
+    }
+    let ids: string[] | undefined;
+    if (body.trim()) {
+      try {
+        const j = JSON.parse(body);
+        if (Array.isArray(j?.ids)) ids = j.ids.filter((x: unknown) => typeof x === 'string' && /^[\w.-]{1,120}$/.test(x));
+      } catch { send(res, 400, { ok: false, error: 'invalid json' }); return true; }
+    }
+    log(`POST /s3/migrate ids=${ids ? ids.length : 'all'}`);
+    send(res, 200, await s3.migrate(ids));
+    return true;
+  }
+  const m = /^\/s3\/sessions\/([\w.-]{1,120})\/export$/.exec(u.pathname);
+  if (req.method === 'GET' && m && !/^\.+$/.test(m[1])) {
+    log(`GET /s3/sessions/${m[1]}/export`);
+    const text = await s3.exportSession(m[1]);
+    if (text === null) { send(res, 404, { ok: false, error: 'old-format' }); return true; }
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(text) });
+    res.end(text);
+    return true;
+  }
+  return false;
 }
 
 /** 只删自己写的那份 —— 另一个实例（比如刚起来的新进程）已经覆盖了的话不动它 */

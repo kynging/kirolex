@@ -48,7 +48,7 @@ import { parseAgentList } from './kiroAgentList.ts';
 import { Breaker, BREAKER_MS, PREFLIGHT_ATTEMPTS, backoffMs, worthRetrying } from './reachability.ts';
 import { readMetaCache, writeMetaCache, mergeMeta, enrichModels } from './modelMeta.ts';
 import {
-  SyncConfig, Catalog, CatalogEntry, SESSION_FILES, MAX_FILE_BYTES, DEFAULT_INTERVAL_MINUTES,
+  SyncConfig, Catalog, CatalogEntry, ensureStateTarget, SESSION_FILES, SESSION_UPLOAD_FILES, mergeLogFields, MAX_FILE_BYTES, DEFAULT_INTERVAL_MINUTES,
   planUpload, keyFor, relFor, catalogKey, contentTypeFor, readState, writeState, walk,
   maskKeyId, machineTag, trashDirFor, conflictKeyFor, backoffMultiplier,
   readSessionMarks, writeSessionMarks, sessionSyncState, sessionIdOfRel, sessionChangedAt, mergeMemoryText, SESSION_FILES_DIR, projectMemoryMarkKey, walkSessionFiles, conflictPrefixFor,
@@ -60,7 +60,7 @@ import {
   type OffloadFacts,
 } from './sessionOffload.ts';
 import {
-  planBucketMerges, noteBucketSeen, readBucketSeen, writeBucketSeen, clearRemotePlaceholders, isShared, crossDeviceToFollow, placeholderPlacement, withCrossDeviceOn, runBucketMerge, recordSyncChanges, BUCKET_SEEN_FILE,
+  planBucketMerges, effectiveShared, noteBucketSeen, readBucketSeen, writeBucketSeen, clearRemotePlaceholders, isShared, crossDeviceToFollow, placeholderPlacement, withCrossDeviceOn, runBucketMerge, recordSyncChanges, BUCKET_SEEN_FILE,
   type BucketMergeResult,
 } from './s3Pull.ts';
 import {
@@ -85,7 +85,7 @@ import { syncProfileFiles, listLocalProfileFiles, listConflictCopies, readProfil
 import { syncSkills, skillReportLine, listKirolexSkills, deleteLocalSkill, sourceBrowseUrl, SKILLS_REL } from './skillSync.ts';
 import { AwsCredsResolver, resolveSyncSnapshot, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
 import { SyncRounds, RoundAbandoned, runSyncItem, withDeadline, type SyncRound } from './syncRound.ts';
-import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
+import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectMeta, getObjectMeta, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
 import {
   serialQueue, catalogIO, updateCatalog, readCatalog, deleteSessionBackups, writeSyncCatalog, forgetMissingEntries,
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
@@ -95,6 +95,12 @@ import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
 import * as store from './sessionStore';
 import { shouldSyncSession } from './syncChoice.ts';
+import { openSyncDb, syncDbFileFor, type SyncDb } from './syncDb.ts';
+import { HlcClock, LOG_FORMAT, isLogLayoutKey, transcriptEntries, sameEntries } from './sessionLog.ts';
+import {
+  pushSession, pullSession, localCheck, knownEpoch, runGc, purgeLegacyTrash, migrateSession, cloudTranscript, LEGACY_TRASH_DAYS,
+  type LogBucket, type LocalSession, type LogCtx, type PullResult, type MigrateOne,
+} from './sessionLogSync.ts';
 import { isAdvancedOnly, findAdvancedBackups, vetBackupRecord, refusesProjectChange } from './advancedOnly.ts';
 import { listAttachedSessionIds } from './attachedList.ts';
 import { parseSkillDoc, describeSkill, kiroSkillTarget, backupsToPrune } from './skillDoc.ts';
@@ -7941,6 +7947,12 @@ const KIROLEX_HOME = path.join(os.homedir(), '.kirolex');
 /** 模型元数据缓存（倍率 / 上下文窗口）—— 见 `modelMeta.ts`。 */
 const MODEL_META_PATH = path.join(KIROLEX_HOME, 'model-meta.json');
 const S3_STATE_PATH = path.join(KIROLEX_HOME, 's3-sync-state.json');
+/** 状态表属于哪个备份目标（ensureStateTarget：换了桶 / 前缀就换成那个目标的表，没用过 = 空表，新位置整份传）。creds 给了用它的桶 / 区 / endpoint，否则看配置。 */
+function stateTarget(creds: Pick<S3Creds, 'endpoint' | 'region' | 'bucket'> | null | undefined, prefix: string | undefined) {
+  if (creds) return { endpoint: creds.endpoint, region: creds.region, bucket: creds.bucket, prefix };
+  const cfg = loadSyncConfig();
+  return { endpoint: cfg.endpoint, region: cfg.region, bucket: cfg.bucket, prefix: cfg.prefix };
+}
 /** 每条会话最后一次真的上传是什么时候（见 `readSessionMarks` 那段）。 */
 const S3_MARKS_PATH = path.join(KIROLEX_HOME, 's3-session-sync.json');
 /** agent-profiles 每个文件上次同步完两边的内容摘要（`agentProfileSync.ts` 的 `ProfileMarks`） */
@@ -8479,12 +8491,10 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
   const sdir = getSessionDir(sessionId);
   const tAbs = path.join(sdir, 'transcript.jsonl');
   const rAbs = path.join(sdir, 'record.json');
-  const tKey = keyFor(prefix, path.join('sessions', sessionId, 'transcript.jsonl'));
   const rKey = keyFor(prefix, path.join('sessions', sessionId, 'record.json'));
   const fpfx = `${keyFor(prefix, path.join('sessions', sessionId, SESSION_FILES_DIR))}/`;
   const filesRoot = path.join(sdir, SESSION_FILES_DIR);
   const readMine = (): string => (fs.existsSync(tAbs) ? fs.readFileSync(tAbs, 'utf-8') : '');
-  let rt: Buffer | null = null;
   let rr: Buffer | null = null;
   const toPull: Array<{ key: string; abs: string }> = [];
   /** 完整合并（apply）时记录上变了哪些字段 —— 改名和新消息一起拉回时，标题也要推给侧栏 */
@@ -8500,7 +8510,11 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
   };
   const r = await runBucketMerge({
     fetch: async () => {
-      [rt, rr] = await Promise.all([getObjectIfExists(creds, tKey), getObjectIfExists(creds, rKey)]);
+      /*
+        **对话不在这里合**（format 2，2026-12-15）：transcript 走增量日志（syncSessionLogs / sessionLogSync.pullSession），
+        桶里不再有整份 transcript.jsonl —— 这里只合 record.json 和 files/。rt 恒为 null。
+      */
+      rr = await getObjectIfExists(creds, rKey);
       /* 桶里有、本机没有的 files/ 文件 —— 先列出来，好判断这一次是不是空合并 */
       for (const o of await listObjects(creds, fpfx)) {
         if (!o.key.startsWith(fpfx)) continue;
@@ -8511,7 +8525,7 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
         if (!abs || fs.existsSync(abs)) continue;
         toPull.push({ key: o.key, abs });
       }
-      return { transcript: rt ? rt.toString('utf-8') : null, missingFiles: toPull.length };
+      return { transcript: null, missingFiles: toPull.length };
     },
     countNew: (theirs) => mergeTranscripts(readMine(), theirs).added,
     /* 正在跑一轮 / 后台自主轮 / 正在接上 / 正在换执行器：都不能断开、不能改写 */
@@ -8543,14 +8557,8 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
       const bak = trashDirFor(KIROLEX_HOME, sessionId);
       fs.mkdirSync(bak, { recursive: true });
       for (const f of [tAbs, rAbs]) { try { fs.copyFileSync(f, path.join(bak, `before-merge-${path.basename(f)}`)); } catch { /* 本地没有 */ } }
-      let added = 0;
-      if (rt) {
-        /* 断开执行器之后重读一遍再合（判空合并时读的那份可能已经旧了） */
-        const mine = readMine();
-        const r = mergeTranscripts(mine, rt.toString('utf-8'));
-        if (r.text !== mine) { const tmp = `${tAbs}.kirolex-${process.pid}.tmp`; fs.writeFileSync(tmp, r.text); fs.renameSync(tmp, tAbs); }
-        added = r.added;
-      }
+      /* 对话不在这里合（增量日志那一路，见 fetch 的说明）：这里只有文件 / 记录 */
+      const added = 0;
       if (rr) {
         let mine: any; let theirs: any;
         try { mine = JSON.parse(fs.readFileSync(rAbs, 'utf-8')); } catch { mine = undefined; }
@@ -8586,6 +8594,300 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
   return r;
 }
 
+/* ------------------------------------------------------------------ 会话对话：增量日志（format 2） */
+
+/**
+ * **本机的增量同步状态**（`~/.kirolex/sync-<备份目标摘要>.db`，syncDb.ts）——**每个备份目标（endpoint / 区 / 桶 / 前缀）一份**，
+ * 第一次用时打开：换了桶或前缀就是新的一份（新位置当第一次，整份迁移 / 接上），换回来接着用原来那份。
+ * 打不开（运行时没有 node:sqlite / 文件坏了）→ 这一轮不同步对话（record / 文件 / 记忆照常），记一行日志，下一轮再试。
+ */
+const syncDbCache = new Map<string, SyncDb>();
+let syncDbProblem = '';
+function syncDbNow(creds: Pick<S3Creds, 'endpoint' | 'region' | 'bucket'>, prefix: string | undefined): SyncDb | null {
+  const target = { endpoint: creds.endpoint, region: creds.region, bucket: creds.bucket, prefix };
+  const file = syncDbFileFor(target);
+  const hit = syncDbCache.get(file);
+  if (hit) return hit;
+  try { const db = openSyncDb(KIROLEX_HOME, target); syncDbCache.set(file, db); syncDbProblem = ''; return db; } catch (err: any) {
+    const why = String(err?.message || err);
+    if (why !== syncDbProblem) logger.warn('s3', `sync.db 打不开（对话的增量同步这一轮停用）：${why}`);
+    syncDbProblem = why;
+    return null;
+  }
+}
+let logClock: HlcClock | null = null;
+
+/** 有的 S3 兼容存储不认条件写（回 501）：认出来之后这个进程里先读一次再写（仍按设备分目录，撞 key 的机会很小）。 */
+let logCondUnsupported = false;
+function logBucket(creds: S3Creds): LogBucket {
+  const plain = (key: string, body: Buffer, o: { type: string; meta?: Record<string, string> }) => putObjectMeta(creds, key, body, o.type, o.meta);
+  return {
+    get: (key) => getObjectMeta(creds, key),
+    put: async (key, body, o) => {
+      if (!o.cond) return plain(key, body, o);
+      if (!logCondUnsupported) {
+        try { return await putObjectMeta(creds, key, body, o.type, o.meta, o.cond); } catch (err: any) {
+          if (!(err instanceof S3Error) || err.status !== 501) throw err;
+          logCondUnsupported = true;
+          logger.warn('s3', '这个存储不认条件写，会话 log / 快照改成先读再写');
+        }
+      }
+      const cur = await getObjectWithEtag(creds, key);
+      if ('ifNoneMatch' in o.cond ? !!cur : (!cur || cur.etag !== o.cond.ifMatch)) return 'conflict';
+      return plain(key, body, o);
+    },
+    list: async (p, after) => (await listObjects(creds, p, after)).map((o) => ({ key: o.key, size: o.size })),
+    del: (key) => deleteObject(creds, key),
+    delIf: (key, etag) => deleteObjectIf(creds, key, etag),
+  };
+}
+
+function logCtxFor(creds: S3Creds, prefix: string | undefined): LogCtx | null {
+  const db = syncDbNow(creds, prefix);
+  if (!db) return null;
+  const device = thisDeviceId();
+  if (!logClock) logClock = new HlcClock(device, Date.now, db.getMeta('hlc'));
+  return { bucket: logBucket(creds), db, prefix, device, clock: logClock, now: Date.now, log: (level, msg) => logger[level]('s3', msg) };
+}
+
+/** 这条会话现在忙不忙（同 mergeBucketSession 的 isBusy，再加上定时唤醒 / 重跑在途）—— 忙的不动本机文件。 */
+function sessionBusyForSync(id: string, round?: SyncRound): boolean {
+  const e = sessionClients.get(id);
+  return !!e?.busy || !!e?.autonomous || attachingSessions.has(id) || reconfiguringSessions.has(id)
+    || [...schedulesInFlight.values()].includes(id) || (revisePending.get(id) || 0) > 0
+    || !!round?.abandoned || sessionDeleted(id);
+}
+
+/** 对话被同步改了之后：重建 history.md、按消息时间推最近活跃、让界面扔掉缓存重读。 */
+function afterLogApplied(id: string): void {
+  try { refreshHistoryFile(id); } catch { /* 下次打开时会重建 */ }
+  try { store.noteActivityFromTranscript(id); } catch { /* 不影响同步 */ }
+  mainWindow?.webContents.send('session:history-changed', { sessionId: id });
+}
+
+/**
+ * 增量同步看到的本机这条会话：只读写 transcript.jsonl。**改写**（截断 / 替换 / 插队）前断开执行器、原来那份进本机回收站
+ * （同今天的合并 / 重跑）；**纯追加**不断开执行器。删了的会话一律不写（免得把目录重新建出来）。
+ */
+function logLocal(id: string, shared: boolean, round?: SyncRound): LocalSession {
+  const file = path.join(getSessionDir(id), 'transcript.jsonl');
+  const guard = (): void => { if (sessionDeleted(id)) throw new Error(`session ${id} was deleted`); round?.check(); };
+  return {
+    shared,
+    stat: () => { try { const st = fs.statSync(file); return { size: st.size, mtime: Math.floor(st.mtimeMs) }; } catch { return null; } },
+    read: () => { try { return fs.readFileSync(file, 'utf-8'); } catch { return null; } },
+    isBusy: () => sessionBusyForSync(id, round),
+    append: (lines) => {
+      guard();
+      let tail = '';
+      try {
+        const fd = fs.openSync(file, 'r');
+        try { const st = fs.fstatSync(fd); if (st.size) { const b = Buffer.alloc(1); fs.readSync(fd, b, 0, 1, st.size - 1); tail = b.toString(); } } finally { fs.closeSync(fd); }
+      } catch { /* 没有文件 */ }
+      fs.appendFileSync(file, `${tail && tail !== '\n' ? '\n' : ''}${lines.join('\n')}\n`);
+      afterLogApplied(id);
+    },
+    rewrite: (text, why) => {
+      guard();
+      if (sessionClients.has(id)) detachExecutor(id);
+      const bak = trashDirFor(KIROLEX_HOME, id);
+      fs.mkdirSync(bak, { recursive: true });
+      try { fs.copyFileSync(file, path.join(bak, `before-log-${why}-transcript.jsonl`)); } catch { /* 本地没有 */ }
+      const tmp = `${file}.kirolex-${process.pid}.tmp`;
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, file);
+      afterLogApplied(id);
+    },
+  };
+}
+
+interface LogRoundInfo {
+  /** 这一轮真传了 log 块 / 快照的会话 → 时刻（catalog 的 uploadedAt、marks） */
+  uploadedAt: Map<string, number>;
+  blocks: number;
+  bytes: number;
+  /** 写进 catalog 条目的增量字段 */
+  extra: Map<string, Pick<CatalogEntry, 'format' | 'logHead' | 'check' | 'snapEpoch'>>;
+  pulled: string[];
+}
+
+/**
+ * **这一轮的对话同步**：每条要同步的会话先传本机新增的（第一次 = 迁移 / 接上），开了「在其他电脑上同步」的再拉别的设备的新块
+ * （catalog 的 logHead 说有新的才拉）。每条写一行 `log sid=… up=N条/字节 down=N条 cut=N snapshot=…`。最后跑到期的 gc。
+ */
+async function syncSessionLogs(creds: S3Creds, prefix: string | undefined, sessions: store.SessionRecord[], catalog: Catalog | null, round?: SyncRound): Promise<LogRoundInfo> {
+  const info: LogRoundInfo = { uploadedAt: new Map(), blocks: 0, bytes: 0, extra: new Map(), pulled: [] };
+  const ctx = logCtxFor(creds, prefix);
+  if (!ctx) return info;
+  const byId = new Map((catalog?.entries || []).map((e) => [e.id, e]));
+  for (const r of sessions) {
+    if (sessionDeleted(r.id) || isOffloadedPlaceholder(r.id)) continue;
+    const theirs = byId.get(r.id);
+    const shared = !r.archived && effectiveShared(r, theirs);
+    const local = logLocal(r.id, shared, round);
+    round?.stage(`对话 ${r.id}`);
+    try {
+      const up = await pushSession(ctx, r.id, local);
+      round?.check();
+      let down: PullResult | null = null;
+      if (shared && theirs && (Number(theirs.format) || 0) >= LOG_FORMAT && ctx.db.state(r.id).established) {
+        down = await pullSession(ctx, r.id, local, theirs.logHead || {}, Number(theirs.snapEpoch) || 0);
+        round?.check();
+      }
+      if (up.up || up.snapshot) { info.uploadedAt.set(r.id, Date.now()); info.blocks += up.up ? 1 : 0; info.bytes += up.bytes; }
+      if (down?.applied) info.pulled.push(r.id);
+      const st = ctx.db.state(r.id);
+      if (st.established) info.extra.set(r.id, { format: LOG_FORMAT, ...(knownEpoch(ctx, r.id) ? { snapEpoch: knownEpoch(ctx, r.id) } : null), ...(st.ownSeq ? { logHead: { [ctx.device]: st.ownSeq } } : null), ...((() => { const c = localCheck(ctx, r.id, theirs?.logHead) ?? up.check; return c ? { check: c } : null; })()) });
+      if (up.up || up.snapshot || up.deferred || down?.down || down?.deferred) {
+        logger.info('s3', `log sid=${r.id} up=${up.up}条/${up.bytes}B down=${down?.down ?? 0}块/${down ? down.added + down.replaced : 0}条 cut=${up.cut + (down?.cut ?? 0)}`
+          + ` snapshot=${up.snapshot || '-'}${up.established ? ` ${up.established === 'migrated' ? '迁移' : '接上'}` : ''}`
+          + `${down?.applied ? ` 本机${down.applied === 'append' ? '追加' : '改写'}` : ''}${up.deferred || down?.deferred ? ` 推迟（${up.deferred || down?.deferred}）` : ''}`);
+      }
+    } catch (err: any) {
+      if (err instanceof RoundAbandoned) throw err;
+      logger.warn('s3', `log sid=${r.id} 这一轮没同步成（下轮再试，已生成的操作留在 sync.db 里）：${err?.message || err}`);
+    }
+  }
+  try { const n = await runGc(ctx); if (n) logger.info('s3', `log gc：删掉 ${n} 个已被快照覆盖满 7 天的 log 块 / 旧快照`); } catch (err: any) {
+    if (err instanceof RoundAbandoned) throw err;
+    logger.warn('s3', `log gc 没跑成：${err?.message || err}`);
+  }
+  try { const n = await purgeLegacyTrash(ctx); if (n) logger.info('s3', `老格式回收站：删掉 ${n} 个超过 ${LEGACY_TRASH_DAYS} 天的文件`); } catch (err: any) {
+    if (err instanceof RoundAbandoned) throw err;
+    logger.warn('s3', `老格式回收站清理没跑成：${err?.message || err}`);
+  }
+  return info;
+}
+
+/** 这几条会话的增量同步状态全忘掉（云端那份删了 / 以本机为准重传）—— 下次同步当第一次（重新迁移 / 接上）。 */
+function forgetLogState(ids: Iterable<string>, creds: S3Creds, prefix: string | undefined): void {
+  const db = syncDbNow(creds, prefix);
+  if (!db) return;
+  for (const id of ids) { try { db.forgetSession(id); } catch (err: any) { logger.warn('s3', `sync.db 忘不掉 ${id}：${err?.message || err}`); } }
+}
+
+/**
+ * **正打开、开了跨电脑同步的会话每 1 分钟查一次**（其余仍按设置的间隔整轮同步）：读 catalog → 传本机新增的、拉别的设备的新块 →
+ * 有上传才把 logHead 写回 catalog（另一台下一分钟就能看到）。和整轮同步共用一把锁，整轮在跑就跳过这一次。
+ */
+const LOG_POLL_MS = 60_000;
+let logPollTimer: NodeJS.Timeout | null = null;
+function openSharedSessions(cfg: SyncConfig): store.SessionRecord[] {
+  const ui = uiState();
+  const open = new Set<string>();
+  if (ui['kirolex-last-session']) open.add(ui['kirolex-last-session']);
+  try { const split = JSON.parse(ui['kirolex-split-session'] || '[]'); if (Array.isArray(split)) for (const id of split) if (typeof id === 'string') open.add(id); } catch { /* 读不懂就只看当前那条 */ }
+  for (const id of sessionClients.keys()) open.add(id);
+  return [...open].filter((id) => store.isValidSessionId(id)).map((id) => store.readRecord(id))
+    .filter((r): r is store.SessionRecord => !!r && isShared(r) && !r.archived && syncsSession(cfg, r) && !sessionDeleted(r.id));
+}
+async function pollSharedSessionLogs(): Promise<void> {
+  const cfg0 = loadSyncConfig();
+  if (!cfg0.enabled || syncRunning) return;
+  if (!openSharedSessions(cfg0).length) return;
+  await syncItemNow('增量同步打开的会话', async (creds, cfg) => {
+    const recs = openSharedSessions(cfg);
+    if (!recs.length) return;
+    const raw = await getObjectIfExists(creds, catalogKey(cfg.prefix));
+    let catalog: Catalog | null = null;
+    try { catalog = raw ? JSON.parse(raw.toString('utf-8')) : null; } catch { catalog = null; }
+    const info = await syncSessionLogs(creds, cfg.prefix, recs, catalog);
+    if (!info.uploadedAt.size) return;
+    await catalogQueue(() => updateCatalog(catalogIO(catalogBucket(creds, cfg.prefix), cfg.prefix), (c) => ({
+      ...c,
+      entries: (c.entries || []).map((e) => {
+        const x = info.extra.get(e.id);
+        if (!x) return e;
+        return mergeLogFields(e, { ...e, ...x, uploadedAt: Math.max(Number(e.uploadedAt) || 0, info.uploadedAt.get(e.id) || 0) || undefined });
+      }),
+    })));
+  });
+}
+function rescheduleLogPoll(): void {
+  if (logPollTimer) { clearInterval(logPollTimer); logPollTimer = null; }
+  if (!loadSyncConfig().enabled) return;
+  logPollTimer = setInterval(() => { void pollSharedSessionLogs().catch((err) => logger.warn('s3', `增量同步打开的会话没跑成：${err?.message || err}`)); }, LOG_POLL_MS);
+}
+
+/**
+ * **把桶里现有的会话备份全部迁到新格式**（增量日志 + 快照，format 2）—— 设置 / 备份对话框里的「迁移云端备份到新格式」按钮、
+ * 恢复页「待迁移」那一行的按钮、控制入口 `POST /s3/migrate` 都走这里。
+ *
+ * 遍历 catalog 里**所有**会话（不只本机有的：本地清理「移到云端」的、只在别的电脑上的、已归档的都算）：
+ *   · 本机有、而且在本机侧栏里的 → 和正常同步的第一次一样（本机 + 桶里老文件取全集）；
+ *   · 只在云上的 → 用桶里的 transcript.jsonl 生成快照；
+ *   · 都是先传快照、**下载回来解压逐条比对**通过才写指针，再把老的 transcript.jsonl / history.md 移进 `trash-legacy/`（保留 365 天）。
+ * 可中断、可重跑：已经迁移的跳过（顺手清掉残留的老文件）；中途失败的那条不动老文件，下次继续。
+ * KiroLex Advanced 的会话（flow / skill）不迁移 —— 标准版不碰它们，Advanced 仍按老格式读。
+ * 每条写 `migrate sid=… msgs=N bytes=原→新 ok|fail(原因)`，最后给汇总；成功 / 已迁移的在 catalog 条目上标 `format: 2`。
+ */
+interface MigrateSummary { ok: boolean; migrated: string[]; skipped: string[]; failed: Array<{ id: string; why: string }>; error?: string }
+let migrateInFlight: Promise<MigrateSummary> | null = null;
+function migrateCloudBackups(only?: string[]): Promise<MigrateSummary> {
+  if (migrateInFlight) return migrateInFlight;
+  migrateInFlight = (async (): Promise<MigrateSummary> => {
+    let summary: MigrateSummary = { ok: false, migrated: [], skipped: [], failed: [] };
+    const r = await syncItemNow('迁移云端备份到新格式', async (creds, cfg) => {
+      const ctx = logCtxFor(creds, cfg.prefix);
+      if (!ctx) { summary.error = tr('The local sync state (sync.db) could not be opened; try again later.'); return; }
+      const catalog = await readCatalog(catalogIO(catalogBucket(creds, cfg.prefix), cfg.prefix));
+      if (!catalog) { summary.error = tr('The bucket has no catalog yet (never synced).'); return; }
+      const localRecs = new Map(store.listSessions().map((x) => [x.id, x]));
+      const advanced = await advancedBackupIds(creds, cfg.prefix, catalog, new Set(localRecs.keys()));
+      const want = only?.length ? new Set(only) : null;
+      const done: MigrateOne[] = [];
+      for (const e of catalog.entries || []) {
+        if (want && !want.has(e.id)) continue;
+        if (!store.isValidSessionId(e.id)) continue;
+        if (advanced.has(e.id)) { summary.skipped.push(e.id); logger.info('s3', `migrate sid=${e.id} skipped（KiroLex Advanced 的会话，标准版不迁移）`); continue; }
+        const rec = localRecs.get(e.id);
+        const local = rec && !sessionDeleted(e.id) && !isOffloadedPlaceholder(e.id) ? logLocal(e.id, isShared(rec) && !rec.archived) : null;
+        let one: MigrateOne;
+        try { one = await migrateSession(ctx, e.id, local); } catch (err: any) {
+          if (err instanceof RoundAbandoned) throw err;
+          one = { id: e.id, status: 'fail', why: String(err?.message || err) };
+        }
+        done.push(one);
+        if (one.status === 'ok') summary.migrated.push(e.id);
+        else if (one.status === 'skipped') summary.skipped.push(e.id);
+        else summary.failed.push({ id: e.id, why: one.why || 'unknown' });
+        logger[one.status === 'fail' ? 'warn' : 'info']('s3', `migrate sid=${e.id} msgs=${one.msgs ?? '-'} bytes=${one.bytesFrom ?? '-'}→${one.bytesTo ?? '-'} `
+          + `${one.status === 'fail' ? `fail(${one.why})` : one.status === 'skipped' ? `ok(已经是新格式${one.why && one.why !== 'already format 2' ? `；${one.why}` : ''})` : 'ok'}`);
+      }
+      /* catalog：成功 / 已经是新格式的条目标 format 2，带上快照校验信息（恢复页据此不再显示「待迁移」） */
+      const marks = new Map(done.filter((d) => d.status !== 'fail' && d.ptr).map((d) => [d.id, d]));
+      if (marks.size) {
+        await catalogQueue(() => updateCatalog(catalogIO(catalogBucket(creds, cfg.prefix), cfg.prefix), (c) => ({
+          ...c,
+          entries: (c.entries || []).map((e) => {
+            const d = marks.get(e.id);
+            return d ? mergeLogFields(e, { ...e, format: LOG_FORMAT, ...(d.check ? { check: d.check } : null) }) : e;
+          }),
+        }), { onCorrupt: 'throw' }));
+      }
+      summary.ok = true;
+    });
+    if (r === 'busy') summary = { ...summary, error: tr('The previous sync is still running') };
+    else if (r === 'problem') summary = { ...summary, error: summary.error || tr('S3 backup is not configured or the credentials could not be resolved.') };
+    else if (r === 'abandoned') summary = { ...summary, ok: false, error: tr('The migration took too long and was abandoned; run it again to continue.') };
+    logger.info('s3', `migrate 汇总：迁移 ${summary.migrated.length} 条、跳过 ${summary.skipped.length} 条、失败 ${summary.failed.length} 条`
+      + `${summary.failed.length ? `（${summary.failed.map((f) => f.id).join('、')}）` : ''}${summary.error ? `；${summary.error}` : ''}`);
+    return summary;
+  })().finally(() => { migrateInFlight = null; });
+  return migrateInFlight;
+}
+
+/** 控制入口导出：云上那份（快照 + log 重放）的明文 transcript。老格式 / 没有 → null。 */
+async function exportCloudSession(id: string): Promise<string | null> {
+  if (!store.isValidSessionId(id) || store.isAdvancedOnlySession(id)) return null;
+  const { creds, problem, cfg } = await resolveSyncCredsNow();
+  if (problem || !creds) throw new Error(problem || 'no credentials');
+  const ctx = logCtxFor(creds, cfg.prefix);
+  if (!ctx) throw new Error('sync.db could not be opened');
+  const ct = await cloudTranscript(ctx, id);
+  return ct ? ct.text : null;
+}
+
 /**
  * **以本机为准**：删掉桶里这条会话的全部对象（含 conflicts/ 旁路），再把本机这份整条传上去，
  * catalog 里这一条的来源改成本机 ——「先删掉 windows 那里上传的版本重新弄 mac 版上去」。
@@ -8595,10 +8897,13 @@ async function keepLocalSession(creds: S3Creds, prefix: string | undefined, sess
   for (const pfx of [`${keyFor(prefix, path.join('sessions', sessionId))}/`, conflictPrefixFor(prefix, sessionId)]) {
     for (const o of await listObjects(creds, pfx)) { await deleteObject(creds, o.key); deleted += 1; }
   }
+  /* 桶里这条的 log / 快照也一起删了：对话的增量状态清掉，下面按本机这份重新生成第一个快照 */
+  forgetLogState([sessionId], creds, prefix);
   const rels = [
-    ...SESSION_FILES.map((f) => path.join('sessions', sessionId, f)),
+    ...SESSION_UPLOAD_FILES.map((f) => path.join('sessions', sessionId, f)),
     ...walkSessionFiles(KIROLEX_HOME, path.join('sessions', sessionId, SESSION_FILES_DIR)),
   ].filter((rel) => { try { return fs.statSync(path.join(KIROLEX_HOME, rel)).isFile(); } catch { return false; } });
+  ensureStateTarget(S3_STATE_PATH, stateTarget(creds, prefix));
   const state = readState(S3_STATE_PATH);
   let uploaded = 0;
   /** 最后一个文件真传完的时刻 —— catalog 条目和 marks 的 uploadedAt（和删除记录比谁新） */
@@ -8613,9 +8918,17 @@ async function keepLocalSession(creds: S3Creds, prefix: string | undefined, sess
     uploaded += 1;
   }
   writeState(S3_STATE_PATH, state);
+  /* 对话：以本机这份生成第一个快照（不改本机文件） */
+  let logExtra: Partial<CatalogEntry> = {};
+  const lctx = logCtxFor(creds, prefix);
+  if (lctx && fs.existsSync(path.join(getSessionDir(sessionId), 'transcript.jsonl'))) {
+    const up = await pushSession(lctx, sessionId, logLocal(sessionId, false));
+    if (up.snapshot) { uploaded += 1; lastPutAt = Date.now(); }
+    if (lctx.db.state(sessionId).established) logExtra = { format: LOG_FORMAT, ...(up.check ? { check: up.check } : null) };
+  }
   /* catalog：这一条换成本机的 —— 不换的话下一轮还是"别的机器传的、更新"，又判冲突。排队 + 写前重读，坏了就当空的 */
   const rec = store.readRecord(sessionId);
-  const fresh = rec ? catalogEntriesFor([rec], thisMachine).map((e) => (lastPutAt ? { ...e, uploadedAt: lastPutAt } : e)) : [];
+  const fresh = rec ? catalogEntriesFor([rec], thisMachine).map((e) => ({ ...e, ...logExtra, ...(lastPutAt ? { uploadedAt: lastPutAt } : null) })) : [];
   await catalogQueue(() => updateCatalog(catalogIO(catalogBucket(creds, prefix), prefix),
     (c) => ({ ...c, entries: [...(c.entries || []).filter((e) => e.id !== sessionId), ...fresh] }), { onCorrupt: 'empty' }));
   const marks = readSessionMarks(S3_MARKS_PATH);
@@ -8668,6 +8981,7 @@ async function deleteBackupsOf(
     **本地那张"传过什么"的状态表也要清掉这几条** —— 不清的话下一轮同步会认为
     "这些文件没变、跳过"，于是本地还在的那些**再也不会被重新传上去**。
   */
+  ensureStateTarget(S3_STATE_PATH, stateTarget(creds, prefix));
   const state = readState(S3_STATE_PATH);
   for (const rel of Object.keys(state)) {
     const sid = sessionIdOfRel(rel);
@@ -8677,6 +8991,8 @@ async function deleteBackupsOf(
   const marks = readSessionMarks(S3_MARKS_PATH);
   for (const id of goneIds) delete marks[id];
   writeSessionMarks(S3_MARKS_PATH, marks);
+  /* 桶里的 log / 快照也删了：对话的增量状态清掉（之后有新改动重新传时从第一个快照开始） */
+  forgetLogState(goneIds, creds, prefix);
   return { deleted, failed };
 }
 
@@ -9469,12 +9785,29 @@ async function offloadRestoreImpl(id: string, opts?: { putBack?: boolean }): Pro
     const placeholder = readOffloadState(OFFLOAD_STATE_PATH).offloaded[id];
     if (!placeholder) return { ok: false, error: tr('This session is not in the cloud-only list.') };
     logger.info('offload', `下载回本机 ${id}（先下到暂存目录，全部成功才放进 sessions/）`);
+    let restoredFrom: string | null = null;
     const r = await restoreOffloadedSession(bucketOps(creds!), {
       home: KIROLEX_HOME, id, stateFile: OFFLOAD_STATE_PATH, now: Date.now(),
       /* 按占位记下的云端位置审（移走之后改了前缀也一样）—— 和 s3:restore 同一道 */
       vet: async (objects, cloudKey) => refuseAdvancedBackup(creds!, cloudKey, objects, id),
       deleted: () => restore.cancelled(),
+      /* 对话 = 快照 + log 重放（format 2）；还是老格式 / 校验不一致就不下载回来（占位保留） */
+      transcript: async (cloudPrefix) => {
+        restoredFrom = cloudPrefix;
+        const lctx = logCtxFor(creds!, cloudPrefix);
+        if (!lctx) throw new Error('sync.db could not be opened');
+        /* 和恢复同一道核对：log 头要到 catalog 记的、按同一批头重放出来的行数 / 内容要对上 */
+        const entry = await catalogEntryOf(creds!, cloudPrefix, id);
+        const ct = await cloudTranscript(lctx, id, entry?.check, entry?.logHead);
+        if (!ct) throw new Error('the cloud copy is still in the old format; migrate cloud backups first');
+        if (ct.mismatch) throw new Error(`the cloud copy failed verification (${ct.mismatch})`);
+        return Buffer.from(ct.text, 'utf-8');
+      },
     });
+    if (r.ok) {
+      try { refreshHistoryFile(id); } catch { /* 打开时会重建 */ }
+      if (restoredFrom !== null) forgetLogState([id], creds!, restoredFrom);   // 下一轮同步按云上那份重新接上（那个位置的状态）
+    }
     if (!r.ok && r.deleted) {
       logger.info('delete-session', `late event for deleted session ${id} (offload restore) ignored`);
       return { ok: false, error: tr('This session has been deleted') };
@@ -9620,6 +9953,7 @@ async function runOffloadRound(creds: S3Creds, cfg: SyncConfig, catalog: Catalog
     const off = readOffloadStateStrict(OFFLOAD_STATE_PATH);
     const keep = off ? new Set(off.keepLocal) : null;
     const inCatalog = catalog ? new Set((catalog.entries || []).map((e) => e.id)) : null;
+    ensureStateTarget(S3_STATE_PATH, stateTarget(creds, cfg.prefix));
     const state = readState(S3_STATE_PATH);
     const marks = readSessionMarks(S3_MARKS_PATH);
     const has = (s: Set<string> | null, id: string): boolean | null => (s ? s.has(id) : null);
@@ -9630,7 +9964,7 @@ async function runOffloadRound(creds: S3Creds, cfg: SyncConfig, catalog: Catalog
       lastMessageAt: lastMessageTs(path.join(KIROLEX_HOME, 'sessions', r.id, 'transcript.jsonl')),
       inCatalog: has(inCatalog, r.id),
       mark: marks[r.id],
-      filesClean: filesMatchSyncState(KIROLEX_HOME, r.id, state),
+      filesClean: filesCleanForOffload(r.id, state, creds, cfg.prefix),
       open: openKnown ? opened.has(r.id) : null,
       busy: busy.has(r.id),
       queued: has(queued, r.id),
@@ -9671,6 +10005,8 @@ async function runOffloadRound(creds: S3Creds, cfg: SyncConfig, catalog: Catalog
       refacts: () => factsNow(p.id)[0] ?? null,
       /* 天数按挪目录那一刻的设置现读：核对期间调高了门槛、或者关掉了（= 0），按新的判 */
       idleDays: () => offloadSettings(loadSyncConfig()).days,
+      /* 对话走增量日志：物化云上那份和本机逐行比，一模一样才移 */
+      verifyTranscript: (abs) => transcriptMatchesCloud(creds, cfg.prefix, p.id, abs, (catalog?.entries || []).find((e) => e.id === p.id)),
     });
     if (r.ok) {
       moved.push({ id: p.id, title: r.placeholder.title });
@@ -9685,6 +10021,92 @@ async function runOffloadRound(creds: S3Creds, cfg: SyncConfig, catalog: Catalog
     + `；${plan.skipped.length} 条不移`);
   if (moved.length) mainWindow?.webContents.send('offload:changed', { moved: moved.length, bytes, days });
   return { moved, bytes, days };
+}
+
+/**
+ * **移到云端之前：要备份的文件都传过了**（record.json + files/ 和状态表一致，`filesMatchSyncState`），**并且对话也传完了**：
+ * sync.db 里这条已经建立、transcript 的大小 / 修改时间和上次处理时一样、没有没传上去的操作。判断不了 → null（不移）。
+ */
+function filesCleanForOffload(id: string, state: Record<string, { size: number; mtimeMs: number }>, creds: S3Creds, prefix: string | undefined): boolean | null {
+  const files = filesMatchSyncState(KIROLEX_HOME, id, state);
+  if (files !== true) return files;
+  const db = syncDbNow(creds, prefix);   // 现在这个备份目标的状态（换过桶 / 前缀的，新位置没传完就不移）
+  if (!db) return null;
+  try {
+    const st = db.state(id);
+    if (!st.established || db.pending(id).length) return false;
+    const t = fs.statSync(path.join(KIROLEX_HOME, 'sessions', id, 'transcript.jsonl'));
+    return t.size === st.tSize && Math.floor(t.mtimeMs) === st.tMtime;
+  } catch { return null; }
+}
+
+/**
+ * **恢复用：云上这条会话的对话**（快照 + log 重放）。动本机任何东西之前先拿到、先核对：快照里的行数 / 末条要和 catalog 记的对上，
+ * 对不上就不恢复（恢复页标红），不静默覆盖本机。还没迁移的老格式备份不恢复 —— 恢复页标「待迁移」、给迁移按钮。
+ */
+async function restoreCloudTranscript(creds: S3Creds, prefix: string | undefined, sessionId: string, entry: CatalogEntry | undefined): Promise<
+  { refused: { ok: false; error: string; needsMigration?: true; verifyFailed?: true } } | NonNullable<Awaited<ReturnType<typeof cloudTranscript>>>
+> {
+  const rctx = logCtxFor(creds, prefix);
+  if (!rctx) return { refused: { ok: false, error: tr('The local sync state (sync.db) could not be opened; try again later.') } };
+  const ct = await cloudTranscript(rctx, sessionId, entry?.check, entry?.logHead);
+  if (!ct) {
+    logger.warn('s3', `恢复 ${sessionId}：桶里还是老格式（没有 snapshot.json），先迁移`);
+    return { refused: { ok: false, needsMigration: true, error: tr('This backup is still in the old format. Migrate cloud backups to the new format first, then restore.') } };
+  }
+  if (ct.mismatch) {
+    logger.warn('s3', `恢复 ${sessionId}：云端那份校验不一致（${ct.mismatch}），本机不动`);
+    return { refused: { ok: false, verifyFailed: true, error: tr('The cloud copy of this session failed verification ({why}). Nothing was changed on this computer.', { why: ct.mismatch }) } };
+  }
+  return ct;
+}
+
+/** 恢复时不当成会话目录里的文件写下来的对象：对话的 log / 快照（已经重放成 transcript）、老格式的 transcript.jsonl / history.md。 */
+function notRestoredAsFile(prefix: string | undefined, sessionId: string, key: string, abs: string, localDir: string): boolean {
+  return isLogLayoutKey(prefix, sessionId, key) || abs === path.join(localDir, 'transcript.jsonl') || abs === path.join(localDir, 'history.md');
+}
+
+/**
+ * 恢复的对话写进本机：本机有就合并（mergeTranscripts，同 id 去重、按时间排；本机那份之前已整个进了 trash），没有就直接写。
+ * 写完忘掉这条的增量状态 —— 下一轮同步按云上现在那份重新接上（本机多出来的作为操作传上去）。返回合并结果（纯恢复 = undefined）。
+ */
+function writeRestoredTranscript(creds: S3Creds, prefix: string | undefined, sessionId: string, localDir: string, existed: boolean, ct: { text: string; msgs: number; cloud: { ptr: { key: string }; ops: number } }): { added: number; clashed: number } | undefined {
+  const tAbs = path.join(localDir, 'transcript.jsonl');
+  fs.mkdirSync(localDir, { recursive: true });
+  let merged: { added: number; clashed: number } | undefined;
+  let text = ct.text;
+  if (existed && fs.existsSync(tAbs)) {
+    const mine = fs.readFileSync(tAbs, 'utf-8');
+    const r = mergeTranscripts(mine, ct.text);
+    text = r.text;
+    merged = { added: r.added, clashed: r.clashed };
+  }
+  const tmp = `${tAbs}.kirolex-${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, tAbs);
+  forgetLogState([sessionId], creds, prefix);
+  logger.info('s3', `恢复 ${sessionId}：对话来自快照 ${ct.cloud.ptr.key} + ${ct.cloud.ops} 条操作，${ct.msgs} 条${merged ? `，并进本机 ${merged.added} 条` : ''}`);
+  return merged;
+}
+
+/** 本机 transcript 和云上那份（快照 + log 重放）逐行一致？一致 → null，否则返回原因。 */
+async function transcriptMatchesCloud(creds: S3Creds, prefix: string | undefined, id: string, abs: string, entry: CatalogEntry | undefined): Promise<string | null> {
+  const lctx = logCtxFor(creds, prefix);
+  if (!lctx) return 'sync.db could not be opened';
+  /* 和恢复同一道核对（verifyCloudState）：末尾缺块 / 重放结果和 catalog 记的对不上都不移 */
+  const ct = await cloudTranscript(lctx, id, entry?.check, entry?.logHead);
+  if (!ct) return 'the cloud copy is still in the old format';
+  if (ct.mismatch) return `the cloud copy failed verification (${ct.mismatch})`;
+  const mine = transcriptEntries(fs.readFileSync(abs, 'utf-8')).entries;
+  return sameEntries(transcriptEntries(ct.text).entries, mine) ? null : 'the cloud copy differs from the local transcript';
+}
+
+/** catalog 里这条会话的条目（读不到 / 没有 → undefined）。 */
+async function catalogEntryOf(creds: S3Creds, prefix: string | undefined, id: string): Promise<CatalogEntry | undefined> {
+  try {
+    const raw = await getObjectIfExists(creds, catalogKey(prefix));
+    return raw ? ((JSON.parse(raw.toString('utf-8')) as Catalog).entries || []).find((e) => e.id === id) : undefined;
+  } catch { return undefined; }
 }
 
 /** 「全局记忆不再同步」那一行只在启动后第一次同步时记一次。 */
@@ -9723,6 +10145,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
     */
     const creds = resolved.creds ? { ...resolved.creds, live: () => round.check(), progress: () => round.progress() } : undefined;
     if (problem) return { ok: false, uploaded: 0, skipped: 0, error: problem };
+    if (ensureStateTarget(S3_STATE_PATH, stateTarget(creds, cfg.prefix))) logger.info('s3', `备份位置换了（${cfg.bucket}/${cfg.prefix || ''}）：整份上传的状态表换成这个位置的（没用过 = 空的，record.json / 附件 / 记忆整份传）`);
     const state = readState(S3_STATE_PATH);
     const marks = readSessionMarks(S3_MARKS_PATH);
     /** 这一轮真的传了文件的那些会话 —— 只给它们更新"最后同步时间"。 */
@@ -9763,6 +10186,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
       const changedAtById = new Map(syncable.map((r) => [r.id, sessionChangedAt(KIROLEX_HOME, r.id)]));
       const deletedPlan = deletedSessionPlan(syncable.map((r) => ({ id: r.id, changedAt: changedAtById.get(r.id) })), oldCatalog);
       dropSessionState(state, deletedPlan.reupload);
+      forgetLogState(deletedPlan.reupload, creds!, cfg.prefix);   // 桶里那份（含 log / 快照）已经删了：对话也当第一次重新迁移
       const sessions = syncable.filter((r) => !deletedPlan.skip.has(r.id));
       if (deletedPlan.skip.size) logger.info('s3', `${deletedPlan.skip.size} 条会话的云端备份删掉之后没有新改动，不重新上传：${[...deletedPlan.skip].join('、')}`);
       if (deletedPlan.reupload.size) logger.info('s3', `${deletedPlan.reupload.size} 条会话的云端备份删掉之后又有了新改动，整条重新上传：${[...deletedPlan.reupload].join('、')}`);
@@ -9849,7 +10273,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
       if (mergedIds.length) {
         /* 合并改了本地的 record/transcript：这几条要重新传，catalog 条目也按合并后的记录来 */
         for (const id of mergedIds) {
-          for (const f of SESSION_FILES) {
+          for (const f of SESSION_UPLOAD_FILES) {
             const rel = path.join('sessions', id, f);
             if (!plan.upload.includes(rel) && fs.existsSync(path.join(KIROLEX_HOME, rel))) plan.upload.push(rel);
           }
@@ -9870,6 +10294,16 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
         logger.warn('s3', `${conflictIds.size} 条会话这一轮没合并（${[...conflictIds].join('、')}）—— 本机这份传到 conflicts/，下一轮再合`);
         mainWindow?.webContents.send('s3:conflicts', conflicts.filter((c) => conflictIds.has(c.id)));
       }
+      /*
+        **对话：增量日志**（sessionLogSync.ts）—— 只传新增 / 改动的那几行（第一次 = 迁移到新格式）；开了「在其他电脑上同步」的
+        再拉别的设备的新块（catalog 的 logHead 说有新的才拉）。transcript.jsonl / history.md 不再整份上传。
+      */
+      round.stage('同步会话对话');
+      const logRound = await syncSessionLogs(creds!, cfg.prefix, sessions, oldCatalog, round);
+      round.check();
+      for (const [id, at] of logRound.uploadedAt) { touchedSessions.add(id); uploadedAtBySession.set(id, at); }
+      uploaded += logRound.blocks;
+      bytes += logRound.bytes;
       logger.info('s3', `同步开始（${reason}）：${plan.upload.length} 个要传、${plan.skippedUnchanged} 个没变`
         + `${plan.skippedTooBig.length ? `、${plan.skippedTooBig.length} 个太大跳过` : ''}`
         + ` bucket=${cfg.bucket} ${credsLogLabel(cfg, maskKeyId)}`);
@@ -10105,7 +10539,9 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
       */
       const fresh = freshEntries.filter((e) => !conflictIds.has(e.id)).map((e) => {
         const at = entryUploadedAt(e.id, uploadedAtBySession, marks);
-        return at ? { ...e, uploadedAt: at } : e;
+        /* 增量日志的字段（format / logHead / check）：写 catalog 时和桶里那条并起来（mergeLogFields，别的设备的 logHead 不被盖掉） */
+        const x = logRound.extra.get(e.id);
+        return { ...e, ...(x || null), ...(at ? { uploadedAt: at } : null) };
       });
       /* 本机现存会话清单跟着同一次条件写一起写（云端自动清理的判据，见 cloudTrash.ts）—— 并进的是桶里现在那份 */
       const manifest = thisDeviceManifest(thisDeviceId(), thisMachine, Date.now());
@@ -10130,6 +10566,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
         for (const rel of Object.keys(state)) if (sessionIdOfRel(rel) === id) delete state[rel];
         delete marks[id];
         touchedSessions.delete(id);
+        forgetLogState([id], creds!, cfg.prefix);
       }
       round.check();
       writeState(S3_STATE_PATH, state);
@@ -10228,6 +10665,7 @@ async function runS3Sync(reason: string): Promise<{ ok: boolean; uploaded: numbe
 /** 按配置重排定时器。关掉时清掉 —— 留着一个不干活的定时器只会让人以为它在跑。 */
 function rescheduleS3Sync(): void {
   if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+  rescheduleLogPoll();   // 正打开的跨电脑同步会话每 1 分钟一次（同一把锁）
   const cfg = loadSyncConfig();
   if (!cfg.enabled) { logger.info('s3', '定时同步：关'); return; }
   const minutes = Math.max(5, Number(cfg.intervalMinutes) || DEFAULT_INTERVAL_MINUTES);
@@ -12356,6 +12794,7 @@ app.whenReady().then(async () => {
       以及 mark 表是后加的（存量会话一个都没有）。见 `sessionSyncState` 那段。
     */
     const uploadedIds = new Set<string>();
+    if (!syncRunning) ensureStateTarget(S3_STATE_PATH, stateTarget(null, undefined));
     for (const rel of Object.keys(readState(S3_STATE_PATH))) {
       const sid = sessionIdOfRel(rel);
       if (sid) uploadedIds.add(sid);
@@ -12396,6 +12835,7 @@ app.whenReady().then(async () => {
       判据和会话那一套同一个（`sessionSyncState`）：mark 表里有就用它（精确到哪一刻传的），
       没有但文件状态表里有 = "传过但时间不明"，都没有 = 没传过。本地改动时间取文件 mtime。
     */
+    if (!syncRunning) ensureStateTarget(S3_STATE_PATH, stateTarget(null, undefined));   // 换过桶 / 前缀：显示的是现在这个目标的状态（同步在跑时不换，那一轮自己会换）
     const fileState = readState(S3_STATE_PATH);
     const memoryOf = (project: string) => {
       if (!project) return undefined;           // 未分组没有项目记忆
@@ -12625,6 +13065,14 @@ app.whenReady().then(async () => {
    * **从目录里移除** —— 恢复页里「备份文件已删除」那几条的按钮：catalog 里有、桶里已经没有文件的条目
    * （老版本删除时 catalog 写回出了并发问题留下的）。只移确实没文件的；还有文件的不动（见 `forgetMissingEntries`）。
    */
+  /** **迁移云端备份到新格式**（增量日志 + 快照）：ids 不给 = catalog 里所有会话。等跑完回汇总。 */
+  ipcMain.handle('s3:migrate', async (_event, ids?: string[]) => {
+    const want = Array.isArray(ids) ? ids.filter((id) => typeof id === 'string' && store.isValidSessionId(id)) : undefined;
+    const r = await migrateCloudBackups(want);
+    mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
+    return r;
+  });
+
   ipcMain.handle('s3:forget-backups', async (_event, ids: string[]) => {
     const { creds, problem, cfg } = await resolveSyncCredsNow();
     if (problem) return { ok: false, error: problem };
@@ -12753,6 +13201,10 @@ ${hint}` : ''}` };
           logger.warn('s3', `恢复 ${sessionId}：读不到 catalog（${err?.message || err}），位置保持本机的`);
         }
       }
+      /* 对话 = 快照 + log 重放（format 2）：动本机之前先拿到、先核对；老格式 / 校验不一致不恢复（restoreCloudTranscript） */
+      const cloudText = await restoreCloudTranscript(creds!, cfg.prefix, sessionId, catalogEntry);
+      restore.check();
+      if ('refused' in cloudText) return cloudText.refused;
       /*
         **动手之前先把本地那份挪走** —— 合并也一样：合并是个算法，算法会有 bug，
         而"选了合并"不等于"愿意拿这条会话赌一次"。挪进 trash 的代价只是一点磁盘。
@@ -12778,19 +13230,11 @@ ${hint}` : ''}` };
         if (!rel) continue;
         const abs = path.join(KIROLEX_HOME, rel);
         if (!abs.startsWith(localDir + path.sep)) continue;  // 布局外 / `..` / 越出本会话
+        if (notRestoredAsFile(cfg.prefix, sessionId, obj.key, abs, localDir)) continue;   // 对话的 log / 快照（已重放）、老格式整文件
         const body = await vetted.get(obj.key);
         restore.check();
         const base = path.basename(rel);
 
-        if (existed && base === 'transcript.jsonl') {
-          const mine = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf-8') : '';
-          const r = mergeTranscripts(mine, body.toString('utf-8'));
-          fs.mkdirSync(path.dirname(abs), { recursive: true });
-          fs.writeFileSync(abs, r.text);
-          merged = { added: r.added, clashed: r.clashed };
-          restored += 1;
-          continue;
-        }
         /* 会话记录一律走 sessionStore 写（写盘那道关：不进 advanced 专属项目），不在这里直接写文件 */
         const isRecord = abs === path.join(localDir, 'record.json');
         if (existed && base === 'record.json') {
@@ -12804,13 +13248,6 @@ ${hint}` : ''}` };
           restored += 1;
           continue;
         }
-        /*
-          合并完 `history.md` 是**过期**的（它是 transcript 的渲染产物）。所以合并那条路上
-          不要把远端那份写下来 —— 下面从合并后的 transcript 重建。直接抄过来的表现是
-          "界面上的历史比 transcript 少一半"，而且没有任何报错。
-        */
-        if (existed && base === 'history.md') continue;
-
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         let rec: any;
         if (isRecord) { try { rec = JSON.parse(body.toString('utf-8')); } catch { rec = undefined; } }
@@ -12818,8 +13255,11 @@ ${hint}` : ''}` };
         else fs.writeFileSync(abs, body);   // 读不出来的记录带不了项目（vetBackupRecord 也已拒掉这种备份）
         restored += 1;
       }
-      /* 合并之后重建 history.md —— 它是渲染产物，不是数据 */
-      if (merged) refreshHistoryFile(sessionId);
+      /* 对话：本机有就合并（同 id 去重、按时间排），没有就直接写重放的那份；history.md 是渲染产物，一律从它重建（不抄桶里的） */
+      restore.check();
+      merged = writeRestoredTranscript(creds!, cfg.prefix, sessionId, localDir, existed, cloudText) ?? merged;
+      restored += 1;
+      refreshHistoryFile(sessionId);
       /* 合并进来的消息按它们自己的 ts 推最近活跃（只往后走） */
       if (merged?.added) { try { store.noteActivityFromTranscript(sessionId); } catch { /* 不影响恢复 */ } }
       /* 桶里那份 record.json（合并之前的）：「放回原项目」按它 / catalog 认原项目，不按合并结果（vetted 里有缓存） */
@@ -23369,6 +23809,7 @@ app.whenReady().then(async () => {
       },
       getBusy: getBusySessions,
       sessions: controlSessionAccess,
+      s3: { migrate: (ids) => migrateCloudBackups(ids), exportSession: exportCloudSession },
       onPendingChange: (pending) => {
         quitPending = pending;
         mainWindow?.webContents.send('control:pending-quit', pending);

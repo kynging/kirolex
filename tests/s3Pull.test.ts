@@ -198,7 +198,17 @@ describe('接线（index.ts）', () => {
     assert.ok(merge.includes('await runBucketMerge('));
     const apply = merge.indexOf('apply: () => {');
     assert.ok(apply > 0);
-    for (const k of ['detachExecutor(', 'before-merge-', 'writeRecordKeepUpdatedAt', 'fs.renameSync(tmp, tAbs)']) assert.ok(merge.indexOf(k) > apply, k + ' 要在 apply 里');
+    for (const k of ['detachExecutor(', 'before-merge-', 'writeRecordKeepUpdatedAt']) assert.ok(merge.indexOf(k) > apply, k + ' 要在 apply 里');
+    /*
+      对话不在这里改写了（format 2：增量日志，见 logLocal.rewrite）—— 那边同样是「断开执行器 → 本机那份进 trash → 原子改写」，
+      而且只在 pullSession 紧挨着再问过一次忙不忙之后调。
+    */
+    assert.ok(!merge.includes('fs.renameSync(tmp, tAbs)'), 'mergeBucketSession 不再改写 transcript');
+    const rewrite = M.slice(M.indexOf('function logLocal('), M.indexOf('\n}\n', M.indexOf('function logLocal(')));
+    const rw = rewrite.indexOf('rewrite: (text, why) => {');
+    assert.ok(rw > 0);
+    assert.ok(rewrite.indexOf('detachExecutor(id)', rw) < rewrite.indexOf('fs.renameSync(tmp, file)', rw), '先断开执行器再改写');
+    assert.ok(rewrite.indexOf('before-log-', rw) < rewrite.indexOf('fs.renameSync(tmp, file)', rw), '改写前本机那份先进 trash');
     assert.ok(merge.includes('isBusy: () => !!sessionClients.get(sessionId)?.busy'));
     const loop = body.slice(body.indexOf('planBucketMerges('), body.indexOf('if (mergedIds.length)'));
     assert.ok(loop.indexOf('if (r.deferred)') < loop.indexOf('noteBucketSeen('), '推迟的不记看过了');

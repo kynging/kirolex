@@ -311,4 +311,9 @@ export const ZH_INDEX_B: Record<string, string> = {
   'The backup file is gone.': '备份文件已经不在了。',
   'The image could not be sent to {host}: {why}': '图片没能传到 {host}：{why}',
   'Model "{model}" is unavailable and this machine has no other usable model to switch to; retrying it.': '模型「{model}」不可用，这台机器上也没有别的能换的模型；继续重试它。',
+  'The local sync state (sync.db) could not be opened; try again later.': '本机的同步状态（sync.db）打不开，稍后再试。',
+  'This backup is still in the old format. Migrate cloud backups to the new format first, then restore.': '这份备份还是旧格式：先点「迁移云端备份到新格式」，再恢复。',
+  'The cloud copy of this session failed verification ({why}). Nothing was changed on this computer.': '云端这份会话校验不一致（{why}），本机没有做任何改动。',
+  'S3 backup is not configured or the credentials could not be resolved.': 'S3 备份没配置好，或者取不到凭证。',
+  'The migration took too long and was abandoned; run it again to continue.': '迁移太久没有进展，已放弃；再点一次会接着迁移。',
 };

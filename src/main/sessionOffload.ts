@@ -18,7 +18,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { keyFor, relFor, sessionPrefix, SESSION_FILES, SESSION_FILES_DIR, walkSessionFiles, type SessionSyncMark, type SyncConfig } from './s3Sync.ts';
+import { isLogLayoutKey } from './sessionLog.ts';
+import { keyFor, relFor, sessionPrefix, SESSION_UPLOAD_FILES, SESSION_FILES_DIR, walkSessionFiles, type SessionSyncMark, type SyncConfig } from './s3Sync.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -221,10 +222,13 @@ export function idsWithItems(raw: string | null | undefined): Set<string> | null
   return out;
 }
 
-/** 这条会话**要备份的**那些文件（相对 home）：和 `planUpload` 同一个口径。 */
+/**
+ * 这条会话**整份上传的**那些文件（相对 home）：和 `planUpload` 同一个口径（record.json + files/）。
+ * 对话不在这里（增量日志，同步了没有由 index.ts 按 sync.db 另判）。
+ */
 function syncedRels(home: string, id: string): string[] {
   const out: string[] = [];
-  for (const f of SESSION_FILES) {
+  for (const f of SESSION_UPLOAD_FILES) {
     const rel = path.join('sessions', id, f);
     if (fs.existsSync(path.join(home, rel))) out.push(rel);
   }
@@ -491,7 +495,13 @@ async function md5OfFile(abs: string): Promise<string> {
  * 云上都要有，大小一样、内容摘要一样。ETag 是内容 MD5 时直接比；不是（KMS 加密 / 分段上传）或对不上时下载下来比。
  * 任何一处对不上 / 读不了 → 不 ok（并说出哪一处）。
  */
-export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | undefined, home: string, id: string): Promise<
+export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | undefined, home: string, id: string, opts: {
+  /**
+   * **对话走增量日志时**（format 2）：transcript.jsonl 不和某个对象比，而是交给它（物化云上那份逐行比，返回不一致的原因 / null = 一致）；
+   * history.md 不在云上（恢复时重建），log / 快照对象不算「云上多出来的」。不给 = 老口径（逐个文件比）。
+   */
+  verifyTranscript?: (abs: string) => Promise<string | null>;
+} = {}): Promise<
   { ok: true; files: number; bytes: number } | { ok: false; why: string }
 > {
   try {
@@ -508,6 +518,13 @@ export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | un
       bytes += st.size;
       const inner = path.relative(path.join(home, dirRel), abs);
       if (LOCAL_ONLY_FILES.has(inner)) continue;
+      if (opts.verifyTranscript && inner === 'history.md') continue;
+      if (opts.verifyTranscript && inner === 'transcript.jsonl') {
+        const why = await opts.verifyTranscript(abs);
+        if (why) return { ok: false, why: `transcript.jsonl: ${why}` };
+        files += 1;
+        continue;
+      }
       const key = keyFor(prefix, rel);
       const obj = remote.get(key);
       if (!obj) return { ok: false, why: `${inner} is not in the cloud copy` };
@@ -527,7 +544,7 @@ export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | un
       **两边的文件集合要一样**：云上多出来的（本机后来删掉的旧文件、别的电脑传的）恢复时会被一起带回来，
       和移走之前的本机不是同一份 —— 不移。
     */
-    const extra = [...remote.keys()].filter((k) => !matched.has(k));
+    const extra = [...remote.keys()].filter((k) => !matched.has(k) && !(opts.verifyTranscript && isLogLayoutKey(prefix, id, k)));
     if (extra.length) return { ok: false, why: `the cloud copy has ${extra.length} file(s) that are not on this computer (e.g. ${extra[0]})` };
     return { ok: true, files, bytes };
   } catch (err: any) {
@@ -558,6 +575,8 @@ export async function offloadSession(bucket: OffloadBucket, opts: {
   refacts?: () => OffloadFacts | null;
   /** 重判用的天数门槛 —— 给函数就在挪目录那一刻现读（核对期间用户可能把 30 天改成 180 天，或者关掉了） */
   idleDays?: number | (() => number);
+  /** 对话走增量日志：transcript.jsonl 怎么和云上比（见 verifyCloudCopy） */
+  verifyTranscript?: (abs: string) => Promise<string | null>;
 }): Promise<{ ok: true; placeholder: OffloadPlaceholder } | { ok: false; why: string }> {
   const { home, id } = opts;
   if (!SAFE_ID.test(id)) return { ok: false, why: 'invalid session id' };
@@ -565,7 +584,7 @@ export async function offloadSession(bucket: OffloadBucket, opts: {
   /* 核对之前记下每个文件的大小和修改时间 —— 核对完再比一次，期间有任何改动就不移（核对的已经不是现在的文件了） */
   const before = snapshotFiles(dir);
   if (!before) return { ok: false, why: 'the local folder could not be listed' };
-  const v = await verifyCloudCopy(bucket, opts.prefix, home, id);
+  const v = await verifyCloudCopy(bucket, opts.prefix, home, id, { verifyTranscript: opts.verifyTranscript });
   if (!v.ok) return { ok: false, why: `cloud copy check failed: ${v.why}` };
   const late = opts.recheck();
   if (late) return { ok: false, why: late };
@@ -694,6 +713,11 @@ export function restoreOffloadedSession(bucket: OffloadBucket, opts: {
   home: string; id: string; stateFile: string; now: number;
   vet?: (objects: Array<{ key: string; size?: number }>, cloudKey: string) => Promise<{ refused: string } | { get: (key: string) => Promise<Buffer | null> }>;
   deleted?: () => boolean;
+  /**
+   * 对话走增量日志（format 2）：transcript.jsonl 由它给（快照 + log 重放，云上的前缀由占位记下的位置推出）。
+   * 给了就不下载 log / 快照 / 老格式整文件这些对象；history.md 由调用方从 transcript 重建。
+   */
+  transcript?: (cloudPrefix: string) => Promise<Buffer>;
 }): Promise<RestoreResult> {
   const key = `${path.resolve(opts.home)}|${opts.id}`;
   const running = restoresInFlight.get(key);
@@ -765,6 +789,7 @@ async function restoreOnce(bucket: OffloadBucket, opts: Parameters<typeof restor
       const inner = rel.slice(sessRel.length);
       const abs = path.join(staging, inner);
       if (!abs.startsWith(staging + path.sep) || inner === RESTORE_COMPLETE_MARK) continue;
+      if (opts.transcript && (isLogLayoutKey(cloudPrefix, id, o.key) || inner === 'transcript.jsonl' || inner === 'history.md')) continue;
       const body = await get(o.key);
       if (deleted()) { cleanup(); return DELETED; }
       if (!body) throw new Error(`${inner} could not be downloaded`);
@@ -772,6 +797,14 @@ async function restoreOnce(bucket: OffloadBucket, opts: Parameters<typeof restor
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, body);
       done.push({ rel: inner, size: body.length });
+      bytes += body.length;
+    }
+    if (opts.transcript) {
+      const body = await opts.transcript(cloudPrefix);
+      if (deleted()) { cleanup(); return DELETED; }
+      fs.mkdirSync(staging, { recursive: true });
+      fs.writeFileSync(path.join(staging, 'transcript.jsonl'), body);
+      done.push({ rel: 'transcript.jsonl', size: body.length });
       bytes += body.length;
     }
     try { JSON.parse(fs.readFileSync(path.join(staging, 'record.json'), 'utf-8')); }

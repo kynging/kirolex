@@ -217,6 +217,12 @@ export function includedWhileProjectOff(
   return sessions.filter((x) => x.project === project && shouldSyncSession(lists, x.id, x.project)).length;
 }
 
+/**
+ * **还是老格式的备份**（catalog 条目没有 `format: 2`）：恢复页标「待迁移」、给迁移按钮；迁移之前恢复会被主进程拒（不报错，提示先迁移）。
+ * 桶里已经没有文件的（missing）不算 —— 没东西可迁。
+ */
+export const needsMigration = (e: { format?: number; missing?: boolean }): boolean => !e.missing && (Number(e.format) || 0) < 2;
+
 /** 能勾的行：正在跑的（busy）和桶里已经没有文件的（missing）都不能勾。 */
 export const isPickable = (e: Pickable): boolean => !e.busy && !e.missing;
 

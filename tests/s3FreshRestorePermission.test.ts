@@ -48,7 +48,10 @@ describe('vetRestoredRecord：直接从云上恢复的记录不能带着自动�
 
   test('s3:restore 的「本机没有」那条路写记录前先过 vetRestoredRecord', () => {
     const src = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'main', 'index.ts'), 'utf-8');
-    const start = src.indexOf("if (existed && base === 'history.md') continue;");
+    /* 「本机没有」那条路的开头（history.md 的跳过挪进了 notRestoredAsFile，format 2：桶里的 history.md 一律不写） */
+    const loop = src.indexOf('if (notRestoredAsFile(cfg.prefix, sessionId, obj.key, abs, localDir)) continue;');
+    assert.ok(loop > 0, '找不到 s3:restore 的恢复循环');
+    const start = src.indexOf('let rec: any;\n        if (isRecord)', loop);
     assert.ok(start > 0, '找不到 s3:restore 的恢复循环');
     const slice = src.slice(start, src.indexOf('restored += 1;', start));
     assert.match(slice, /store\.writeRecordKeepUpdatedAt\(\{ \.\.\.vetRestoredRecord\(rec\), id: sessionId \}\)/);
