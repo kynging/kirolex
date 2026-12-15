@@ -56,7 +56,7 @@ import { mcpBadgeVisible } from '../mcpBadge.ts';
 import { dismissNotice, isMuted, isNoticeHidden, muteKeyOf, muteNotice, muteScope, noticeHideStore, CONNECT_FAILURE_GROUP, SESSION_ERROR_GROUP, STARTUP_FAILED_GROUP } from '../noticeDismiss.ts';
 import { usageChip, type UsageView } from '../usageChip.ts';
 import { combineTurnUsage, sessionTurnStats, sessionTurnTotals, turnUsageLabel } from '../turnUsageView.ts';
-import { panelFoldState, pickCurrent, previewLines, segmentFoldState, showsRunningIndicator, toggleSegmentFold, type SegmentFoldOverride } from '../segmentFold.ts';
+import { isLongFoldBlock, panelFoldState, pickCurrent, previewLines, recallFold, rememberFold, segmentFoldState, showsRunningIndicator, toggleSegmentFold, type SegmentFoldOverride } from '../segmentFold.ts';
 
 import { useSessionNotice, noteSessionLocally } from '../hooks/useSessionNotice';
 import 'highlight.js/styles/github-dark.css';
@@ -787,6 +787,101 @@ function revealInContainer(el: HTMLElement | null): void {
   else if (box.top < view.top) container.scrollTop -= view.top - box.top;
 }
 
+/** 用户在块里点了 / 按了回车之后多久内发生的收起，算「用户亲手收起」（拉回视口）；之外的（一轮结束自动折叠）不动视口 */
+const USER_FOLD_WINDOW_MS = 800;
+
+/**
+ * **展开着的块的「就近收起」**（2026-12-15「思考点开了就没有收回的按钮了」）：挂在可展开块的最后（块的根节点带
+ * `data-fold-block`，开着时标题行由 CSS 吸顶）。
+ *   · 展开内容超过约一屏（`isLongFoldBlock`）时在底部给「▴ 收起」；
+ *   · 用户亲手收起（点标题行、点这颗按钮、回车）后，把视口拉回这个块的标题行 —— 不让人停在收起后的空白处；
+ *     一轮结束时的自动折叠不算，不动视口（正在看底部的人不会被拽走）。
+ * `open` 不传 = 挂在 `<details>` 里：开合读 details 自己的，收起就是关掉它。
+ */
+const FoldTail: React.FC<{ open?: boolean; onCollapse?: () => void }> = ({ open, onCollapse }) => {
+  const t = useT();
+  const ref = useRef<HTMLSpanElement>(null);
+  const lastUserAct = useRef(0);
+  const prevOpen = useRef(open);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [long, setLong] = useState(false);
+  const isOpen = open ?? detailsOpen;
+  const host = (): HTMLElement | null => ref.current?.parentElement ?? null;
+  const revealIfUser = (el: HTMLElement | null) => {
+    if (Date.now() - lastUserAct.current > USER_FOLD_WINDOW_MS) return;
+    requestAnimationFrame(() => revealInContainer(el));
+  };
+  /* 记下用户在这个块里的点击 / 回车（自动折叠没有这一步）；<details> 跟着它自己的 toggle 走 */
+  useEffect(() => {
+    const el = host();
+    if (!el) return;
+    const stamp = () => { lastUserAct.current = Date.now(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') stamp(); };
+    el.addEventListener('click', stamp, true);
+    el.addEventListener('keydown', onKey, true);
+    const details = el instanceof HTMLDetailsElement ? el : null;
+    const onToggle = () => {
+      if (!details) return;
+      setDetailsOpen(details.open);
+      if (!details.open) revealIfUser(details);
+    };
+    if (details) { setDetailsOpen(details.open); details.addEventListener('toggle', onToggle); }
+    return () => {
+      el.removeEventListener('click', stamp, true);
+      el.removeEventListener('keydown', onKey, true);
+      if (details) details.removeEventListener('toggle', onToggle);
+    };
+  }, []);
+  /* 受控的块：开 → 关 那一下，是用户点的就拉回标题行 */
+  useLayoutEffect(() => {
+    if (open === undefined) return;
+    if (prevOpen.current && !open) revealIfUser(host());
+    prevOpen.current = open;
+  }, [open]);
+  /* 量块有多高：超过约一屏才给底部按钮（内容流式变长、窗口变高都会重新量） */
+  useEffect(() => {
+    const el = host();
+    if (!el || !isOpen) { setLong(false); return; }
+    const view = el.closest('.chat-messages') as HTMLElement | null;
+    const check = () => setLong(isLongFoldBlock(el.getBoundingClientRect().height, view?.clientHeight || window.innerHeight));
+    check();
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    if (view) ro.observe(view);
+    return () => ro.disconnect();
+  }, [isOpen]);
+  const collapse = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    lastUserAct.current = Date.now();
+    if (onCollapse) onCollapse();
+    else {
+      const el = host();
+      if (el instanceof HTMLDetailsElement) el.open = false;
+    }
+  };
+  return (
+    <span ref={ref} className="fold-tail-anchor">
+      {isOpen && long && (
+        <button type="button" className="fold-tail" onClick={collapse} title={t('Fold')}>{t('▴ Collapse')}</button>
+      )}
+    </span>
+  );
+};
+
+/**
+ * 开合状态记在组件外面（`segmentFold.ts` 的 recallFold / rememberFold），按稳定的 key：一条回复的组件每多一段就重新挂载，
+ * 放在 useState 里的「用户点过」会丢（「点了收起又弹开」）。key 为空（还没有能当 key 的东西）就只在这个组件里记。
+ */
+function useRemembered<T>(key: string, initial: T): [T, (next: T) => void] {
+  const own = useRef('');
+  if (!own.current) own.current = `own:${Math.random().toString(36).slice(2)}`;
+  const k = key || own.current;
+  const [, bump] = useState(0);
+  const stored = recallFold<T>(k);
+  const set = useCallback((next: T) => { rememberFold(k, next); bump((n) => n + 1); }, [k]);
+  return [stored === undefined ? initial : stored, set];
+}
+
 function pastePlaceholder(seq: number, lines: number): string {
   return `[ 粘贴 #${seq} · ${lines} 行 ]`;
 }
@@ -889,7 +984,7 @@ const PastedBlockView = memo<{ block: { seq: number; lines: number; chars: numbe
     window.setTimeout(() => setCopied(false), 1500);
   }, [body, block.path]);
   return (
-    <div className={`user-code-block ${open ? 'open' : ''}`}>
+    <div className={`user-code-block ${open ? 'open' : ''}`} data-fold-block={open ? 'open' : 'closed'}>
       <div
         className="user-code-head"
         onClick={() => setOpen((o) => !o)}
@@ -910,6 +1005,7 @@ const PastedBlockView = memo<{ block: { seq: number; lines: number; chars: numbe
           <code>{missing ? t('(pasted content unavailable: the file was deleted)') : (body ?? t('Reading…'))}</code>
         </pre>
       )}
+      <FoldTail open={open} onCollapse={() => setOpen(false)} />
     </div>
   );
 });
@@ -959,6 +1055,7 @@ function NoticeBody({ text, count, render }: { text: string; count?: number; ren
         <details className="notice-detail">
           <summary>{t('Details')}</summary>
           <div className="notice-detail-body">{render ? render(detail) : detail}</div>
+          <FoldTail />
         </details>
       )}
     </>
@@ -992,6 +1089,7 @@ function AssistantBody({ body, toolTailFrom, realToolAfter }: { body: string; to
             : t('⚠️ Tool call written as text, not executed')}
         </summary>
         <pre className="text-tool-call-body">{textTool.markup}</pre>
+        <FoldTail />
       </details>
       {textTool.after && md(textTool.after)}
     </>
@@ -1003,6 +1101,7 @@ function AssistantBody({ body, toolTailFrom, realToolAfter }: { body: string; to
       <details className="notice-detail">
         <summary>{t('Details')}</summary>
         <div className="notice-detail-body">{detail}</div>
+        <FoldTail />
       </details>
     </>
   );
@@ -1329,6 +1428,7 @@ const ScheduleWakeCard = memo<{ message: Message; card: ScheduleWakeView }>(({ m
             )}
             {d.note && <div className="schedule-card-section"><b>{t('Note to the model')}</b>{'\n'}{d.note}</div>}
           </div>
+          <FoldTail />
         </details>
       </div>
     </div>
@@ -1370,6 +1470,7 @@ const BgWakeCard = memo<{ message: Message; card: BgWakeView }>(({ message, card
           <details className="notice-detail bg-wake-output">
             <summary>{t('Output ({n} lines)', { n: lines })}</summary>
             <pre className="schedule-card-lines">{card.output}</pre>
+            <FoldTail />
           </details>
         ) : null}
         <details className="notice-detail schedule-card-detail">
@@ -1378,6 +1479,7 @@ const BgWakeCard = memo<{ message: Message; card: BgWakeView }>(({ message, card
             <div className="schedule-card-section"><b>{t('Task id')}</b>{'\n'}{card.jobId}</div>
             {card.reason && <div className="schedule-card-section"><b>{t('Reason')}</b>{'\n'}{withPathLinks(card.reason, message.id)}</div>}
           </div>
+          <FoldTail />
         </details>
       </div>
     </div>
@@ -1431,6 +1533,7 @@ const ScheduleEndCard = memo<{ message: Message; end: ScheduleEndView; name?: st
               {end.until && <div className="schedule-card-section"><b>{t('Goal')}</b>{'\n'}{end.until}</div>}
               {end.output && <pre className="schedule-card-lines">{end.output}</pre>}
             </div>
+            <FoldTail />
           </details>
         )}
       </div>
@@ -1499,6 +1602,7 @@ const BedrockDeniedCard = memo<{ message: Message; count?: number; engine?: stri
           <details className="notice-detail schedule-card-detail">
             <summary>{t('Details')}</summary>
             <div className="notice-detail-body">{detail}</div>
+            <FoldTail />
           </details>
         )}
       </div>
@@ -1763,6 +1867,7 @@ export const SafeguardCard = memo<{
           <details className="notice-detail schedule-card-detail">
             <summary>{t('Original error (for troubleshooting)')}</summary>
             <div className="notice-detail-body">{detail}</div>
+            <FoldTail />
           </details>
         )}
       </div>
@@ -1940,9 +2045,12 @@ const MessageItem = memo<{
   // Clicks are remembered per segment together with whether it was running, so
   // a click made while a tool runs expires once it finishes (thinking clicks
   // always stick; `segmentFold.ts`).
-  const [foldOverrides, setFoldOverrides] = useState<Map<string, SegmentFoldOverride>>(new Map());
+  /* 记在组件外面、按段 id（段 id 在流式里不变）：这个组件的 key 是这一轮最后一段的 id，每多一段就重新挂载 ——
+     放在 useState 里的话，你刚收起的思考段下一段一到就又弹开（2026-12-15） */
+  const [, bumpFold] = useState(0);
   const toggleTool = useCallback((segId: string, cur: { open: boolean; live: boolean }) => {
-    setFoldOverrides((prev) => new Map(prev).set(segId, toggleSegmentFold(cur)));
+    rememberFold(`seg:${segId}`, toggleSegmentFold(cur));
+    bumpFold((n) => n + 1);
   }, []);
   const { flow, asks } = useMemo(() => splitTurnAsks(segments), [segments]);
   const turnFileChanges = useMemo(() => {
@@ -1993,7 +2101,7 @@ const MessageItem = memo<{
           const running = isStreaming && isLastAssistant;
           const fold = p.variant === 'thinking' ? foldThinking : p.variant === 'tool' ? foldTools : false;
           const foldInput = { kind: p.variant === 'thinking' ? 'thinking' as const : 'tool' as const, collapsible: isCollapsible, fold, streamThis, running };
-          const foldState = segmentFoldState(foldInput, foldOverrides.get(p.id));
+          const foldState = segmentFoldState(foldInput, recallFold<SegmentFoldOverride>(`seg:${p.id}`));
           const { open } = foldState;
           const firstLine = isCollapsible ? (p.body.split('\n').find((l) => l.trim()) || '').trim() : '';
           const hasMore = isCollapsible && p.body.trim().length > firstLine.length;
@@ -2003,7 +2111,11 @@ const MessageItem = memo<{
           const segCalls = p.variant === 'tool' ? segments[idx]?.toolCalls || [] : [];
           const segCur = segCalls.length ? pickCurrent(segCalls, (c) => commandStillRunning(c.status)) : null;
           return (
-            <div key={p.id} className={`turn-segment${p.variant ? ` variant-${p.variant}` : ''}`}>
+            <div
+              key={p.id}
+              className={`turn-segment${p.variant ? ` variant-${p.variant}` : ''}`}
+              data-fold-block={isCollapsible ? (open ? 'open' : 'closed') : undefined}
+            >
               {isCollapsible ? (
                 <div className={`tool-toggle-row${p.variant === 'tool' && !open ? ' run' : ''}`}>
                   <button
@@ -2049,6 +2161,8 @@ const MessageItem = memo<{
                 /* KiroLex 接在回复末尾的说明（例如超时中断那句）带「详情」时：主句照常渲染，详情折叠（NOTE_DETAIL_SEP） */
                 <AssistantBody body={p.body} toolTailFrom={p.toolTailFrom} realToolAfter={parts.slice(idx + 1).some((q) => q.variant === 'tool')} />
               ))}
+              {/* 展开着往下读到中间 / 末尾也能收起：标题行吸顶（CSS），超过约一屏时底部再给「▴ 收起」 */}
+              {isCollapsible && <FoldTail open={open} onCollapse={() => toggleTool(p.id, foldState)} />}
             </div>
           );
         })}
@@ -2249,7 +2363,7 @@ const CollapsibleUserBlock = memo<{ content: string }>(({ content }) => {
     [body],
   );
   return (
-    <div className={`user-code-block ${open ? 'open' : ''}`}>
+    <div className={`user-code-block ${open ? 'open' : ''}`} data-fold-block={open ? 'open' : 'closed'}>
       <div
         className="user-code-head"
         onClick={() => setOpen((o) => !o)}
@@ -2277,6 +2391,7 @@ const CollapsibleUserBlock = memo<{ content: string }>(({ content }) => {
             : <code>{body}</code>}
         </pre>
       )}
+      <FoldTail open={open} onCollapse={() => setOpen(false)} />
     </div>
   );
 });
@@ -3874,7 +3989,7 @@ const PlanPanel = memo<{ plan: PlanEntry[] }>(({ plan }) => {
   if (!plan.length) return null;
   const done = plan.filter((e) => e.status === 'completed').length;
   return (
-    <div className="turn-panel plan-panel">
+    <div className="turn-panel plan-panel" data-fold-block={collapsed ? 'closed' : 'open'}>
       <button className="turn-panel-head" onClick={() => setCollapsed((c) => !c)}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         {t('📋 Task list')} <span className="turn-panel-count">{done}/{plan.length}</span>
@@ -3901,6 +4016,7 @@ const PlanPanel = memo<{ plan: PlanEntry[] }>(({ plan }) => {
           })}
         </ol>
       )}
+      <FoldTail open={!collapsed} onCollapse={() => setCollapsed(true)} />
     </div>
   );
 });
@@ -3993,19 +4109,21 @@ const CommandsPanel = memo<{ fileChanges: ToolCall[]; live?: boolean; remoteHost
    *  turn's panel starts. A click made while the turn runs expires when it ends
    *  (`panelFoldState`). No effect and no ref: the rule is a pure function of `live`,
    *  so it cannot get out of step with the turn the way a state-syncing effect can. */
-  const [pinned, setPinned] = useState<SegmentFoldOverride | null>(null);
+  /* 子代理（Task）里跑的命令挂在它的 Task 行下面（ToolsPanel），不混进主线；kiro 没有父调用，结果和原来一样 */
+  const cmds = useMemo(() => mainlineCommands(fileChanges), [fileChanges]);
+  /* 点过的开合记在组件外面，按这一轮第一条命令的 id（这条回复每多一段，组件就重新挂载一次） */
+  const cmdKey = cmds[0]?.toolCallId || '';
+  const [pinned, setPinned] = useRemembered<SegmentFoldOverride | null>(cmdKey && `cmds:${cmdKey}`, null);
   const foldState = panelFoldState(autoFold, !!live, pinned ?? undefined);
   const collapsed = !foldState.open;
   /** Multi-line commands the user asked to see in full, by tool-call id. */
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  /* 子代理（Task）里跑的命令挂在它的 Task 行下面（ToolsPanel），不混进主线；kiro 没有父调用，结果和原来一样 */
-  const cmds = useMemo(() => mainlineCommands(fileChanges), [fileChanges]);
+  const [expandedIds, setExpandedIds] = useRemembered<string[]>(cmdKey && `cmds-rows:${cmdKey}`, []);
   if (!cmds.length) return null;
   /* 折叠时预览「正在运行的那一个」：最后一条还在跑的命令，没有就最后一条；跑完的这一轮不带运行指示 */
   const cur = pickCurrent(cmds, (c) => commandStillRunning(c.status));
   const toggle = () => setPinned(toggleSegmentFold(foldState));
   return (
-    <div className="turn-panel commands-panel">
+    <div className="turn-panel commands-panel" data-fold-block={collapsed ? 'closed' : 'open'}>
       <button className="turn-panel-head" onClick={toggle}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         {/* A span, not a bare text node: as an anonymous flex item it competes with the
@@ -4035,31 +4153,24 @@ const CommandsPanel = memo<{ fileChanges: ToolCall[]; live?: boolean; remoteHost
             /* 显示的是命令本身：命令类 MCP 工具（local_bash / bg_run / watch）的标题只是工具名（callPreview） */
             const shown = callPreview(c);
             const { head, more } = commandFirstLine(shown.text);
-            const open = expandedIds.has(c.toolCallId);
+            const open = expandedIds.includes(c.toolCallId);
+            const toggleRow = () => setExpandedIds(open ? expandedIds.filter((id) => id !== c.toolCallId) : [...expandedIds, c.toolCallId]);
             return (
-              <li key={c.toolCallId} className="files-item">
+              <li key={c.toolCallId} className="files-item" data-fold-block={more > 0 ? (open ? 'open' : 'closed') : undefined}>
                 <div className="files-item-row">
                   <span className="files-item-kind">{shown.tag ? commandTagLabel(t, shown.tag) : c.kind}</span>
                   {/* First line by default, whole thing on click -- never only a
                       tooltip: a command is the record of what actually ran, so it has
                       to stay readable and selectable. */}
-                  <span
-                    className={`commands-item-title${open ? ' full' : ''}`}
-                    title={shown.text}
-                  >
-                    {open ? commandLabel(shown.text) : head}
-                  </span>
+                  {/* 这一行只放第一行和控件：展开时它吸顶，整条命令放在下面单独一块（一行里放全文的话，
+                      命令一长这一行自己就比一屏还高，吸顶也留不住「收起」） */}
+                  <span className="commands-item-title" title={shown.text}>{head}</span>
                   {more > 0 && (
                     <button
                       type="button"
                       className="commands-more"
                       title={open ? t('Show the first line only') : t('Show the full command')}
-                      onClick={() => setExpandedIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(c.toolCallId)) next.delete(c.toolCallId);
-                        else next.add(c.toolCallId);
-                        return next;
-                      })}
+                      onClick={toggleRow}
                     >
                       {open ? t('Collapse') : t('+{n} lines', { n: more })}
                     </button>
@@ -4069,11 +4180,14 @@ const CommandsPanel = memo<{ fileChanges: ToolCall[]; live?: boolean; remoteHost
                   {c.status === 'failed' && <span className="stat-del">{t('Failed')}</span>}
                   {commandStillRunning(c.status) && <span className="stat-add">{t('Running')}</span>}
                 </div>
+                {open && <pre className="commands-item-full">{commandLabel(shown.text)}</pre>}
+                {more > 0 && <FoldTail open={open} onCollapse={toggleRow} />}
               </li>
             );
           })}
         </ul>
       )}
+      <FoldTail open={!collapsed} onCollapse={toggle} />
     </div>
   );
 });
@@ -4084,11 +4198,12 @@ const CommandsPanel = memo<{ fileChanges: ToolCall[]; live?: boolean; remoteHost
  *  turn like any other. Collapsed shows the first entry; one line per operation. */
 const BrowserPanel = memo<{ fileChanges: ToolCall[] }>(({ fileChanges }) => {
   const t = useT();
-  const [collapsed, setCollapsed] = useState(false);
+  const memoKey = fileChanges[0]?.toolCallId || '';
+  const [collapsed, setCollapsed] = useRemembered(memoKey && `browser:${memoKey}`, false);
   const actions = useMemo(() => browserActionsOf(fileChanges), [fileChanges]);
   if (!actions.length) return null;
   return (
-    <div className="turn-panel browser-panel">
+    <div className="turn-panel browser-panel" data-fold-block={collapsed ? 'closed' : 'open'}>
       <button className="turn-panel-head" onClick={() => setCollapsed(!collapsed)}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         <span className="turn-panel-label">{t('🌐 Browser actions')}</span>
@@ -4107,6 +4222,7 @@ const BrowserPanel = memo<{ fileChanges: ToolCall[] }>(({ fileChanges }) => {
           ))}
         </ul>
       )}
+      <FoldTail open={!collapsed} onCollapse={() => setCollapsed(true)} />
     </div>
   );
 });
@@ -4232,7 +4348,8 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
   const togglePanel = () => { const next = toggleSegmentFold(foldState); if (memoKey) toolsPanelOpen.set(memoKey, next); setPinnedState(next); };
   const summary = toolsSummaryOf(rows);
   const cur = pickCurrent(rows.flatMap((r) => [r.call, ...r.children]), (c) => toolState(c.status) === 'running');
-  const [openIds, setOpenIds] = useState<Set<string>>(new Set());
+  /* 点开的那几行同样记在组件外面（同上） */
+  const [openIds, setOpenIds] = useRemembered<string[]>(memoKey && `tools-rows:${memoKey}`, []);
   const anyRunning = rows.some((r) => toolState(r.call.status) === 'running' || r.children.some((c) => toolState(c.status) === 'running'));
   const [now, setNow] = useState(() => Date.now());
   /* 还有调用在跑：用时每秒走一下（跑完就停） */
@@ -4243,18 +4360,14 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
   }, [live, anyRunning]);
   if (!rows.length) return null;
   const failed = rows.reduce((n, r) => n + (toolState(r.call.status) === 'failed' ? 1 : 0) + r.children.filter((c) => toolState(c.status) === 'failed').length, 0);
-  const toggle = (id: string) => setOpenIds((prev) => {
-    const next = new Set(prev);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
-  });
+  const toggle = (id: string) => setOpenIds(openIds.includes(id) ? openIds.filter((x) => x !== id) : [...openIds, id]);
   const badge = (c: ToolCall) => {
     const st = toolState(c.status);
     return st === 'failed' ? <span className="stat-del">{t('Failed')}</span>
       : st === 'running' ? <span className="stat-add">{t('Running')}</span> : null;
   };
   return (
-    <div className="turn-panel tools-panel">
+    <div className="turn-panel tools-panel" data-fold-block={collapsed ? 'closed' : 'open'}>
       <button className="turn-panel-head" onClick={togglePanel} aria-expanded={!collapsed}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         <span className="turn-panel-label">
@@ -4277,7 +4390,7 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
       {!collapsed && (
         <ul className="files-list">
           {rows.map(({ call, children }) => {
-            const open = openIds.has(call.toolCallId);
+            const open = openIds.includes(call.toolCallId);
             const title = toolRowTitle(call);
             const showInput = !!call.input && !title.includes(call.input);
             const summary = toolState(call.status) === 'running' ? '' : toolResultSummary(call.content);
@@ -4285,7 +4398,7 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
             const progress = sub ? childProgress(children) : null;
             const took = toolDuration(call, now);
             return (
-              <li key={call.toolCallId} className="files-item tool-row" data-state={toolState(call.status)}>
+              <li key={call.toolCallId} className="files-item tool-row" data-state={toolState(call.status)} data-fold-block={open ? 'open' : 'closed'}>
                 <div className="files-item-row">
                   <span className="files-item-kind">{call.toolName || call.kind || t('tool')}</span>
                   <button type="button" className="tool-row-title" title={call.title} onClick={() => toggle(call.toolCallId)}>
@@ -4328,11 +4441,13 @@ const ToolsPanel = memo<{ calls: ToolCall[]; live?: boolean; autoFold?: boolean 
                     )}
                   </div>
                 )}
+                <FoldTail open={open} onCollapse={() => toggle(call.toolCallId)} />
               </li>
             );
           })}
         </ul>
       )}
+      <FoldTail open={!collapsed} onCollapse={togglePanel} />
     </div>
   );
 });
@@ -4384,7 +4499,7 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
     </span>
   );
   return (
-    <div className="turn-panel subagents-panel" ref={rootRef}>
+    <div className="turn-panel subagents-panel" ref={rootRef} data-fold-block={collapsed ? 'closed' : 'open'}>
       <button className="turn-panel-head" onClick={onTogglePanel} aria-expanded={!collapsed}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         <span className="turn-panel-label">{t('🤖 Subagents')}</span>
@@ -4415,7 +4530,7 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
             const took = toolDuration({ startedAt: g.startedAt, endedAt: g.endedAt }, now);
             const step = g.running ? currentStep(g) : undefined;
             return (
-              <li key={g.sessionId} className="files-item tool-row subagent-row" data-state={g.running ? 'running' : 'completed'} data-subagent-sid={g.sessionId}>
+              <li key={g.sessionId} className="files-item tool-row subagent-row" data-state={g.running ? 'running' : 'completed'} data-subagent-sid={g.sessionId} data-fold-block={open ? 'open' : 'closed'}>
                 <div className="files-item-row">
                   {g.agentName && <span className="files-item-kind">{g.agentName}</span>}
                   <button type="button" className="tool-row-title subagent-title" title={g.sessionId} aria-expanded={open} onClick={() => toggleRow(sids, g.sessionId)}>
@@ -4464,6 +4579,7 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
                       <details className="subagent-output" open={memoState.thinkingOpen.has(g.sessionId)} onToggle={(e) => setThinkingOpen(sids, g.sessionId, (e.currentTarget as HTMLDetailsElement).open)}>
                         <summary>{t('💭 Thinking')}</summary>
                         <pre className="tool-row-output">{g.thinking}</pre>
+                        <FoldTail />
                       </details>
                     )}
                     {/* 它的回复：点开这一行就直接看得到（不再套一层要点开的折叠） */}
@@ -4475,19 +4591,23 @@ const SubagentsPanel = memo<{ calls: ToolCall[]; roster: TurnSubagent[]; live?: 
                     )}
                   </div>
                 )}
+                <FoldTail open={open} onCollapse={() => toggleRow(sids, g.sessionId)} />
               </li>
             );
           })}
         </ul>
       )}
+      <FoldTail open={!collapsed} onCollapse={onTogglePanel} />
     </div>
   );
 });
 
 const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; engine?: string }>(({ fileChanges, remoteHost, engine }) => {
   const t = useT();
-  const [collapsed, setCollapsed] = useState(false);
-  const [openPath, setOpenPath] = useState<string | null>(null);
+  /* 点过的开合记在组件外面，按这一轮第一条调用的 id（这条回复每多一段，组件就重新挂载一次） */
+  const memoKey = fileChanges[0]?.toolCallId || '';
+  const [collapsed, setCollapsed] = useRemembered(memoKey && `files:${memoKey}`, false);
+  const [openPath, setOpenPath] = useRemembered<string | null>(memoKey && `files-open:${memoKey}`, null);
   const files = useMemo(() => {
     // "改动的文件" = files actually MUTATED this turn. ACP tool kinds like
     // 'read'/'search'/'fetch' also carry locations (e.g. a read of the cwd),
@@ -4524,8 +4644,8 @@ const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; en
   const base = (p: string) => p.split(/[/\\]/).pop() || p;
   const nonKiro = !!engine && engine !== 'kiro';
   return (
-    <div className="turn-panel files-panel">
-      <button className="turn-panel-head" onClick={() => setCollapsed((c) => !c)}>
+    <div className="turn-panel files-panel" data-fold-block={collapsed ? 'closed' : 'open'}>
+      <button className="turn-panel-head" onClick={() => setCollapsed(!collapsed)}>
         <span className="turn-panel-caret">{collapsed ? '▸' : '▾'}</span>
         {t('📝 Changed files')} <span className="turn-panel-count">{files.length}</span>
         {/* 远程会话：改是在远端改的，但这里点开的是**本地**那一份（镜像已经同步回来了）。
@@ -4545,7 +4665,7 @@ const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; en
             const stats = lineStats || (f.diff ? diffStats(f.diff) : null);
             const expanded = openPath === f.path;
             return (
-              <li key={f.path} className="files-item">
+              <li key={f.path} className="files-item" data-fold-block={f.diff ? (expanded ? 'open' : 'closed') : undefined}>
                 <div className="files-item-row">
                   {f.kind && <span className="files-item-kind">{f.kind}</span>}
                   <FileChangePath path={f.path} label={base(f.path)} />
@@ -4568,11 +4688,13 @@ const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; en
                   </pre>
                 )}
                 {expanded && lineDiff && f.diffs!.map((d, i) => <DiffLines key={i} diff={d} />)}
+                {f.diff && <FoldTail open={expanded} onCollapse={() => setOpenPath(null)} />}
               </li>
             );
           })}
         </ul>
       )}
+      <FoldTail open={!collapsed} onCollapse={() => setCollapsed(true)} />
     </div>
   );
 });
@@ -6691,6 +6813,7 @@ ${t('Click to see what it is doing')}`}
                   <pre className="bg-job-command">{job.command}</pre>
                   <div className="bg-job-cwd">{t('Working directory on {machine}:', { machine: e.runnerName })} {e.cwd}</div>
                   {!running && <pre className="bg-job-tail">{e.tail || t('(no output)')}</pre>}
+                  <FoldTail />
                 </details>
               </div>
             );

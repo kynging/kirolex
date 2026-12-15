@@ -4,7 +4,7 @@
  */
 import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { panelFoldState, pickCurrent, previewLines, segmentFoldState, showsRunningIndicator, toggleSegmentFold } from '../src/renderer/segmentFold.ts';
+import { FOLD_MEMO_MAX, isLongFoldBlock, panelFoldState, pickCurrent, previewLines, recallFold, rememberFold, segmentFoldState, showsRunningIndicator, toggleSegmentFold } from '../src/renderer/segmentFold.ts';
 
 const base = { kind: 'tool' as const, collapsible: true, fold: true, streamThis: false, running: false };
 
@@ -154,5 +154,60 @@ describe('previewLines', () => {
   });
   test('上限可调', () => {
     assert.deepEqual(previewLines('1\n2\n3', 2), { lines: ['1', '2'], more: 1 });
+  });
+});
+
+// 2026-12-15「思考点开了就没有收回的按钮了」：开合记在组件外面，按段 id；展开超过约一屏时底部再给「▴ 收起」
+describe('开合记在组件外面（recallFold / rememberFold）', () => {
+  test('按 key 记住、取回；没记过是 undefined', () => {
+    rememberFold('t:a', { open: false, live: true });
+    assert.deepEqual(recallFold('t:a'), { open: false, live: true });
+    assert.equal(recallFold('t:never'), undefined);
+    rememberFold('t:a', { open: true, live: false });
+    assert.deepEqual(recallFold('t:a'), { open: true, live: false }, '再点一次覆盖');
+  });
+  test('上限：超过 FOLD_MEMO_MAX 丢最早的，最近用过的留着', () => {
+    rememberFold('t:old', 1);
+    rememberFold('t:keep', 2);
+    for (let i = 0; i < FOLD_MEMO_MAX; i++) {
+      rememberFold(`t:fill${i}`, i);
+      if (i === 5) rememberFold('t:keep', 3);
+    }
+    assert.equal(recallFold('t:old'), undefined);
+    assert.equal(recallFold('t:keep'), 3, '中途又记过一次：算最近用过，留着');
+    assert.equal(recallFold('t:fill0'), undefined, '比它早的被挤掉');
+    assert.equal(recallFold(`t:fill${FOLD_MEMO_MAX - 1}`), FOLD_MEMO_MAX - 1);
+  });
+  test('段 id 不变：流式追加文本、后面又来了新段（消息组件因此重新挂载）后，思考段的「收起」仍生效', () => {
+    const id = 'seg:think_1';
+    const think = { kind: 'thinking' as const, collapsible: true, fold: false };
+    // 正在流式：默认展开，用户点收起
+    const streaming = { ...think, streamThis: true, running: true };
+    rememberFold(id, toggleSegmentFold(segmentFoldState(streaming)));
+    // 追加了文本（同一个 id），组件重新挂载 → 从组件外面取回
+    assert.equal(segmentFoldState(streaming, recallFold(id)).open, false);
+    // 后面来了回复段：这段不再是正在流式的那段，仍收着
+    assert.equal(segmentFoldState({ ...think, streamThis: false, running: true }, recallFold(id)).open, false);
+    // 这一轮结束：仍收着（思考段口径：用户点击一直有效）
+    assert.equal(segmentFoldState({ ...think, streamThis: false, running: false }, recallFold(id)).open, false);
+  });
+  test('工具段：运行中点开，后面又追加输出 / 组件重新挂载 → 仍展开；跑完照旧作废（跑完即折）', () => {
+    const id = 'seg:tool_1';
+    const tool = { kind: 'tool' as const, collapsible: true, fold: true, running: true, streamThis: true };
+    rememberFold(id, toggleSegmentFold(segmentFoldState(tool)));
+    assert.equal(segmentFoldState(tool, recallFold(id)).open, true);
+    assert.equal(segmentFoldState({ ...tool, running: false, streamThis: false }, recallFold(id)).open, false);
+  });
+});
+
+describe('isLongFoldBlock（超过约一屏才给底部的「▴ 收起」）', () => {
+  test('高过视口的 90% 才算长', () => {
+    assert.equal(isLongFoldBlock(1000, 800), true);
+    assert.equal(isLongFoldBlock(721, 800), true);
+    assert.equal(isLongFoldBlock(720, 800), false);
+    assert.equal(isLongFoldBlock(200, 800), false);
+  });
+  test('拿不到视口高度（0）不给', () => {
+    assert.equal(isLongFoldBlock(5000, 0), false);
   });
 });

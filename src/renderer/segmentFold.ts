@@ -82,3 +82,26 @@ export function previewLines(text: string, max = 5): { lines: string[]; more: nu
   while (all.length && !all[all.length - 1].trim()) all.pop();
   return { lines: all.slice(0, max), more: Math.max(0, all.length - max) };
 }
+
+/**
+ * **开合记在组件外面**（2026-12-15「思考点开了就没有收回的按钮了 / 点了收起又弹开」）：
+ * 一条助手回复的组件 key 是这一轮**最后一段**的 id，流式时每多一段就整个重新挂载，放在 useState 里的「用户点过」会丢，
+ * 段又回到默认开合。按稳定的 key（段 id、面板第一条调用的 id）记在这里；最近用过的往后挪，超过上限丢最早的。
+ */
+export const FOLD_MEMO_MAX = 2000;
+const foldMemo = new Map<string, unknown>();
+
+export function recallFold<T>(key: string): T | undefined {
+  return foldMemo.get(key) as T | undefined;
+}
+
+export function rememberFold<T>(key: string, value: T): void {
+  foldMemo.delete(key);
+  foldMemo.set(key, value);
+  while (foldMemo.size > FOLD_MEMO_MAX) foldMemo.delete(foldMemo.keys().next().value as string);
+}
+
+/** 展开的块高过视口约一屏（90%）才在底部再给一个「▴ 收起」；量不到视口高度就不给 */
+export function isLongFoldBlock(blockHeight: number, viewHeight: number): boolean {
+  return viewHeight > 0 && blockHeight > viewHeight * 0.9;
+}

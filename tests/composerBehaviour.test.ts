@@ -23,7 +23,8 @@ describe('the commands panel folds itself when the turn ends', () => {
     // step with the turn it is meant to follow, this cannot. autoFoldTools ON folds it
     // even while running; OFF keeps it open while running (panelFoldState, unit-tested
     // in segmentFold.test.ts).
-    assert.match(body, /const \[pinned, setPinned\] = useState<SegmentFoldOverride \| null>\(null\);/);
+    /* 点过的开合记在组件外面（2026-12-15：这条回复每多一段组件就重新挂载，放 useState 里点了收起又弹开） */
+    assert.match(body, /const \[pinned, setPinned\] = useRemembered<SegmentFoldOverride \| null>\(cmdKey && `cmds:\$\{cmdKey\}`, null\);/);
     assert.match(body, /const foldState = panelFoldState\(autoFold, !!live, pinned \?\? undefined\);/);
     assert.match(body, /const collapsed = !foldState\.open;/);
     // A click pins THIS panel's choice and stops the automatic rule fighting the user.
@@ -52,7 +53,9 @@ describe('the commands panel folds itself when the turn ends', () => {
     // underneath (heredocs), so the old pre-wrap rendering made the panel enormous.
     /* 显示的是命令本身（命令类 MCP 工具的标题只是工具名，2026-11-25 第 6 轮）：callPreview 给出文字 */
     assert.match(body, /const shown = callPreview\(c\);\s*\n\s*const \{ head, more \} = commandFirstLine\(shown\.text\);/);
-    assert.match(body, /\{open \? commandLabel\(shown\.text\) : head\}/);
+    /* 第一行留在那一行里（展开时那一行吸顶，2026-12-15），全文在下面单独一块 */
+    assert.match(body, /<span className="commands-item-title" title=\{shown\.text\}>\{head\}<\/span>/);
+    assert.match(body, /\{open && <pre className="commands-item-full">\{commandLabel\(shown\.text\)\}<\/pre>\}/);
     assert.match(body, /\{open \? t\('Collapse'\) : t\('\+\{n\} lines', \{ n: more \}\)\}/,
       'a multi-line command must offer its remaining lines, not hide them in a tooltip');
     assert.match(src, /function commandFirstLine\(title: string\): \{ head: string; more: number \}/);
@@ -80,7 +83,7 @@ describe('a recorded command does not claim to be running', () => {
     // Reached through commandFirstLine (collapsed / first-line form) and directly in the
     // expanded form -- what matters is that no display path shows the raw title.
     assert.match(src, /function commandFirstLine\(title: string\)[\s\S]*?const text = commandLabel\(title\);/);
-    assert.match(src, /\{open \? commandLabel\(shown\.text\) : head\}/, 'the panel must render the cleaned label');
+    assert.match(src, /\{open && <pre className="commands-item-full">\{commandLabel\(shown\.text\)\}<\/pre>\}/, 'the panel must render the cleaned label');
   });
 
   test('live state comes from the status, not from the title text', () => {

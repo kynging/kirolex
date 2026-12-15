@@ -1570,6 +1570,8 @@ button, input, select, textarea {
   /* 滚动条（6px，见 ::-webkit-scrollbar）的位置一直留着、算进右边留白：内容区始终正好是
      左右各 --chat-col-gutter，对话列的中线和下面输入区的一致，出不出滚动条都不左右跳。 */
   padding: 24px calc(var(--chat-col-gutter) - 6px) 24px var(--chat-col-gutter);
+  /* 展开着的块的标题行吸顶要贴着滚动区的上边，不是贴在上内边距下面（否则上面露一条 24px 的缝，正文从缝里滚过）= -上内边距 */
+  --fold-sticky-top: -24px;
   scrollbar-gutter: stable;
   -webkit-user-drag: none;
 }
@@ -1832,7 +1834,7 @@ button, input, select, textarea {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-secondary);
-  overflow: hidden;
+  overflow: clip;
   text-align: left;
 }
 .user-code-head {
@@ -2053,6 +2055,47 @@ button, input, select, textarea {
   background: color-mix(in srgb, #6cb6ff 5%, transparent);
   border-radius: 0 8px 8px 0;
 }
+/* ── 展开着的块：标题行吸顶 + 超过约一屏时底部「▴ 收起」（2026-12-15「思考点开了就没有收回的按钮了」，ChatArea 的 FoldTail） ── */
+[data-fold-block="open"] > .tool-toggle-row,
+[data-fold-block="open"] > .turn-panel-head,
+[data-fold-block="open"] > .user-code-head,
+[data-fold-block="open"] > .files-item-row,
+details.notice-detail[open] > summary,
+details.text-tool-call[open] > summary,
+details.subagent-output[open] > summary {
+  position: sticky;
+  top: var(--fold-sticky-top, 0px);
+  z-index: 2;
+}
+/* 吸住时正文从底下滚过，不能透上来：给不透明的底（工具 / 思考段的淡色是叠在聊天底色上的半透明，这里同样叠一层） */
+.turn-segment.variant-tool[data-fold-block="open"] > .tool-toggle-row {
+  background: linear-gradient(color-mix(in srgb, #6cb6ff 5%, transparent), color-mix(in srgb, #6cb6ff 5%, transparent)), var(--bg-primary);
+}
+.turn-segment.variant-thinking[data-fold-block="open"] > .tool-toggle-row {
+  background: linear-gradient(color-mix(in srgb, #d4a05a 5%, transparent), color-mix(in srgb, #d4a05a 5%, transparent)), var(--bg-primary);
+}
+[data-fold-block="open"] > .tool-toggle-row { padding: 4px 0; }
+.turn-panel[data-fold-block="open"] > .turn-panel-head { background: var(--bg-tertiary); }
+.user-code-block[data-fold-block="open"] > .user-code-head { background: var(--bg-secondary); }
+details.notice-detail[open] > summary { display: block; background: var(--bg-primary); }
+details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
+/* 面板里展开的那一行（单条命令全文 / 工具输出 / 子代理 / 文件 diff）吸在面板标题行下面，不叠在一起 */
+.turn-panel [data-fold-block="open"] > .files-item-row { top: calc(var(--fold-sticky-top, 0px) + var(--fold-panel-head-h)); background: var(--bg-tertiary); }
+.turn-panel details.subagent-output[open] > summary { top: calc(var(--fold-sticky-top, 0px) + var(--fold-panel-head-h) * 2); background: var(--bg-tertiary); }
+.fold-tail-anchor { display: block; }
+.fold-tail {
+  display: block;
+  margin: 6px auto 2px;
+  padding: 2px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.fold-tail:hover { color: var(--text-primary); border-color: var(--text-secondary); }
+
 .turn-segment.variant-thinking {
   border-left: 2px solid color-mix(in srgb, #d4a05a 50%, transparent);
   padding-left: 12px;
@@ -3005,7 +3048,10 @@ button, input, select, textarea {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg-tertiary);
-  overflow: hidden;
+  /* clip 不是 hidden：hidden 会让面板自己成为滚动容器，展开时标题行的 sticky 就只在面板里面吸、跟着一起滚走 */
+  overflow: clip;
+  /* 面板标题行的高度：里面展开的行吸在它下面（见下面「展开着的块」） */
+  --fold-panel-head-h: 31px;
 }
 .turn-panel-head {
   width: 100%;
@@ -6635,6 +6681,17 @@ button, input, select, textarea {
   white-space: pre-wrap;
   overflow: visible;
   text-overflow: clip;
+}
+/* 单条命令的全文（点「+N 行」展开）：放在那一行下面单独一块，那一行（第一行 + 收起）吸顶 */
+.commands-item-full {
+  margin: 2px 0 4px 8px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--border-strong);
+  font-family: var(--mono-font, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  color: var(--text-secondary, #a8b3c4);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* The one line shown while the panel is collapsed. Sits in the header row, so it must
