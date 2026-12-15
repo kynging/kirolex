@@ -2565,7 +2565,10 @@ button, input, select, textarea {
    is a persistent fact about the chat, not an event. */
 /* 新建会话的启动阶段条（ChatArea 的 StartupBanner）：和定时任务横幅同一个位置、同一套样式 */
 .startup-banner {
-  margin: 10px 48px 0;
+  /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 10px auto 0;
   padding: 6px 12px;
   border-radius: 8px;
   background: rgba(124, 111, 224, 0.10);
@@ -2601,7 +2604,10 @@ button, input, select, textarea {
 }
 .startup-banner-btn:hover { background: rgba(255, 255, 255, 0.06); }
 .schedule-banner {
-  margin: 10px 48px 0;
+  /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 10px auto 0;
   padding: 6px 12px;
   border-radius: 8px;
   background: rgba(124, 111, 224, 0.10);
@@ -2781,7 +2787,10 @@ button, input, select, textarea {
 
 /* 模型起的后台命令 / 监视：和定时任务横幅同样的位置和外观，一行一个 */
 .bg-jobs-banner {
-  margin: 6px 48px 0;
+  /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 6px auto 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2827,7 +2836,7 @@ button, input, select, textarea {
 .auto-title-notice {
   margin: 8px auto 0;
   width: fit-content;
-  max-width: 420px;
+  max-width: min(420px, var(--chat-col-width));
   box-sizing: border-box;
   padding: 3px 6px 3px 14px;
   border-radius: 999px;
@@ -2954,7 +2963,10 @@ button, input, select, textarea {
 /* Chat error banner: surfaces connectionError even when the chat has messages
    (the empty-state placeholder shows it otherwise). */
 .chat-error-banner {
-  margin: 10px 48px 0;
+  /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 10px auto 0;
   padding: 8px 12px;
   border-radius: 8px;
   background: rgba(239, 83, 80, 0.12);
@@ -10858,7 +10870,10 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 
 /* 这条会话在等别的会话回复（session_send waitReply）：顶部一行，点了跳过去；「不等了」结束等待 */
 .reply-wait-banner {
-  margin: 6px 48px 0;
+  /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 6px auto 0;
   display: flex;
   flex-direction: column;
   gap: 4px;

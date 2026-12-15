@@ -112,7 +112,8 @@ describe('autoTitleNotice 接线（源码扫描）', () => {
     assert.ok(m, '.auto-title-notice 规则');
     const body = m![1];
     assert.match(body, /width:\s*fit-content/);
-    assert.match(body, /max-width:\s*420px/);
+    // 最宽 420px，且不超过对话列宽（窄窗口 / 右侧预览栏打开时跟着对话列收窄）
+    assert.match(body, /max-width:\s*min\(420px,\s*var\(--chat-col-width\)\)/);
     assert.match(body, /margin:\s*\S+\s+auto\b/, '水平居中：左右 margin auto');
     assert.match(body, /border:\s*1px solid var\(--info\)/);
     assert.match(body, /background:[^;]*var\(--info\)/);

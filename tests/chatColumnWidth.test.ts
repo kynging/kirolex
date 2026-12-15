@@ -180,6 +180,59 @@ describe('对话列只有一个宽度变量', () => {
   });
 });
 
+/* ───────────── 聊天区顶部的横幅和对话列同宽 ─────────────
+ * 用户反馈（2026-12-15）：后台命令 / 定时 / 启动 / 出错 / 等回复这几条顶部横幅用 `margin: Npx 48px 0`
+ * 左右撑满整个会话窗，比下面的消息和输入框宽。现在一律 `width: var(--chat-col-width)` + 左右 auto，
+ * 和消息同宽、同中线（窄的一格 / 右侧预览栏打开时跟着变窄）。自动起名通知是居中的短胶囊：
+ * 按内容宽度，但最宽不超过对话列。 */
+const TOP_BANNERS = ['startup-banner', 'schedule-banner', 'bg-jobs-banner', 'chat-error-banner', 'reply-wait-banner'];
+
+/** 以这个类为主体、选择器里没有别的修饰（:hover / .paused 之类）的规则。 */
+const baseRules = (cls: string) => ALL.filter((r) => r.selector.split(',').some((s) => s.trim() === `.${cls}`));
+
+describe('聊天区顶部的横幅和对话列同宽、同中线', () => {
+  for (const cls of TOP_BANNERS) {
+    test(`.${cls} 用 --chat-col-width、左右居中，不再用 48px 撑满`, () => {
+      const own = baseRules(cls);
+      assert.ok(own.length > 0, `no rule for .${cls}`);
+      const body = own.map((r) => r.body).join(';');
+      assert.match(body, /(?:^|[;\s])width\s*:\s*var\(--chat-col-width\)/, `.${cls} must set width: var(--chat-col-width)`);
+      assert.match(body, /box-sizing\s*:\s*border-box/, `.${cls} must be border-box`);
+      // 左右 auto：和消息一样按对话列居中（margin 简写的第二个值，或单独写 margin-left / margin-right）
+      assert.match(body, /(?:^|[;\s])margin\s*:\s*\S+\s+auto(?:\s|;|$)|margin-left\s*:\s*auto[\s\S]*margin-right\s*:\s*auto/, `.${cls} must center with margin: N auto`);
+    });
+  }
+
+  test('这些横幅（含自动起名通知）的任何规则里都没有 48px 左右边距', () => {
+    const bad: string[] = [];
+    for (const cls of [...TOP_BANNERS, 'auto-title-notice']) {
+      for (const r of ALL.filter((x) => subjects(x.selector).some((s) => hasClass(s, cls)))) {
+        for (const m of r.body.matchAll(/(?:^|[;\s])(margin(?:-left|-right|-inline)?)\s*:\s*([^;]+)/g)) {
+          if (/48px/.test(m[2])) bad.push(`${r.selector} { ${m[1]}: ${m[2].trim()} }`);
+        }
+      }
+    }
+    assert.deepEqual(bad, []);
+  });
+
+  test('.chat-main 下面不再有用 48px 左右外边距撑满的横幅 / 提示条', () => {
+    const looksLikeStrip = /\.[\w-]+-(?:banner|notice|bar)(?![\w-])/;
+    const bad = ALL.filter((r) => subjects(r.selector).some((s) => looksLikeStrip.test(s))
+      && /(?:^|[;\s])margin\s*:\s*\S+\s+48px/.test(r.body)).map((r) => r.selector);
+    assert.deepEqual(bad, []);
+  });
+
+  test('.auto-title-notice 是居中的短胶囊：按内容宽度，最宽不超过对话列', () => {
+    const own = baseRules('auto-title-notice');
+    assert.ok(own.length > 0, 'no rule for .auto-title-notice');
+    const body = own.map((r) => r.body).join(';');
+    assert.match(body, /(?:^|[;\s])width\s*:\s*fit-content/);
+    assert.match(body, /max-width\s*:\s*[^;]*var\(--chat-col-width\)/, 'max-width must be capped by --chat-col-width');
+    assert.match(body, /(?:^|[;\s])margin\s*:\s*\S+\s+auto/, 'must be centered (margin: N auto …)');
+    assert.match(body, /box-sizing\s*:\s*border-box/);
+  });
+});
+
 /* ───────────── 新加的会话卡片忘了接变量 ─────────────
  * 上面那条只拦「100% 以外的百分比」：`.x-card { width: 420px }`、只写固定 max-width、或者干脆
  * 不写宽度又没放进对话列元素里，都拦不住。这里从会话里渲染的组件（JSX，用 TypeScript 解析）
@@ -199,12 +252,7 @@ const CARD_LIKE = /^[a-z][a-z0-9-]*-(?:card|notice|bar|banner|panel|panels|stack
 
 /** 不在对话列里、按设计横跨整格的条（在消息列表上方 / 输入框工具栏里），不接对话列宽度。 */
 const PANE_STRIPS: Record<string, string> = {
-  'startup-banner': '新建会话的启动阶段，消息列表上方整格横条',
-  'chat-error-banner': '连接出错，消息列表上方整格横条',
-  'schedule-banner': '正在跑的定时任务，消息列表上方整格横条',
-  'bg-jobs-banner': '正在跑的后台命令 / 监视，消息列表上方整格横条',
-  'reply-wait-banner': '在等别的会话回复（session_send waitReply），消息列表上方整格横条',
-  'auto-title-notice': '自动起名后的通知胶囊，消息列表上方居中、按内容宽度，不在对话列里',
+  'auto-title-notice': '自动起名后的通知胶囊，消息列表上方居中、按内容宽度（max-width 不超过对话列），不是整列宽',
   'memory-warn-bar': '内存告警，消息列表上方整格横条',
   'chat-crew-bar': '子代理一览，消息列表上方整格横条',
   'composer-usage-bar': '输入框工具栏里的上下文用量小进度条，不是卡片',
