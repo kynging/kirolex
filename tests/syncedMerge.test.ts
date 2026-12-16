@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import fs from 'node:fs';
 import { transcriptDiff } from '../src/main/syncedDiff.ts';
-import { mergeSyncedIntoLive } from '../src/renderer/syncedMerge.ts';
+import { mergeSyncedIntoLive, mergeSyncedWithTail, displayTurnOrder } from '../src/renderer/syncedMerge.ts';
+import { appendAgentText } from '../src/renderer/liveReply.ts';
 
 /*
   会话正在跑一轮时同步合并进别的设备的消息（2026-12-16）：主进程按改写前后的盘上内容算出哪些消息是新来的 / 没了 / 变了，
@@ -85,7 +86,12 @@ describe('接线（源码）', () => {
     const body = H.slice(at, H.indexOf('return () =>', at));
     const busy = body.slice(body.indexOf('if (d.busy && d.synced)'), body.indexOf('messagesCacheRef.current.delete(d.sessionId)'));
     assert.ok(busy.length > 0, '忙的分支在扔缓存之前 return');
-    assert.match(busy, /mergeSyncedIntoLive\(/);
+    assert.match(busy, /mergeSyncedWithTail\(/);
+    assert.match(busy, /turnTailRef\.current\.set\(sid, r\.tail\)/);
+    /* 给界面的是挪过的那份（内部列表里这一轮仍在最后，流式照样写进它的回答） */
+    assert.match(H, /messages: shownMessages,/);
+    assert.match(H, /paneViews: shownPaneViews,/);
+    assert.match(H, /displayTurnOrder\(messages, messagesOwner \? turnTailRef\.current\.get\(messagesOwner\) : null\)/);
     assert.match(busy, /return;/);
     assert.doesNotMatch(busy, /removeAttached|switchSessionRef/);
   });
@@ -97,5 +103,51 @@ describe('接线（源码）', () => {
     const after = MAIN.slice(MAIN.indexOf('function afterLogApplied('), MAIN.indexOf('\n}\n', MAIN.indexOf('function afterLogApplied(')));
     assert.match(after, /transcriptDiff\(/);
     assert.match(after, /busy: true, synced/);
+  });
+});
+
+describe('mergeSyncedIntoLive：盘上按轮重排后界面跟着排（2026-12-16）', () => {
+  test('正在跑这一轮（q1）时拉到另一台更晚的问答 q2/a2：画出来 q1 和正在生成的回答在 q2 问答前面；后续流式的字仍进 q1 的回答', () => {
+    const streaming = a('s_live', '写到一半…');
+    const live = [u('h'), u('q1'), streaming];
+    const r1 = mergeSyncedWithTail(live, [u('h'), u('q1'), u('q2')], { added: ['q2'], removed: [], changed: [] }, { streaming: true });
+    assert.deepEqual(ids(displayTurnOrder(r1.list, r1.tail)), ['h', 'q1', 's_live', 'q2']);
+    /* 再拉到 q2 的回答 */
+    const r2 = mergeSyncedWithTail(r1.list, [u('h'), u('q1'), u('q2'), a('a2')], { added: ['a2'], removed: [], changed: [] }, { streaming: true });
+    assert.deepEqual(r2.tail, { turn: 'q1', after: ['q2', 'a2'] });
+    assert.deepEqual(ids(displayTurnOrder(r2.list, r2.tail)), ['h', 'q1', 's_live', 'q2', 'a2']);
+    /* 流式继续：用真的 appendAgentText（agent_message_chunk 那条路）往内部列表写 —— 字进 q1 的回答，a2 不变 */
+    const fresh = (content: string) => a('new_seg', content);
+    const more = appendAgentText(appendAgentText(r2.list, '第二段', fresh), '（还在写）', fresh);
+    const shown = displayTurnOrder(more, r2.tail);
+    assert.deepEqual(ids(shown), ['h', 'q1', 's_live', 'q2', 'a2']);
+    assert.equal(shown[2].content, '写到一半…第二段（还在写）');
+    assert.equal(shown[4].content, 'a2');
+    /* 这一轮结束后又发了新问题 q3：q3 排在挪回来的 q2/a2 后面 */
+    const next = [...more, a('a1_final'), u('q3')];
+    assert.deepEqual(ids(displayTurnOrder(next, r2.tail)), ['h', 'q1', 's_live', 'a1_final', 'q2', 'a2', 'q3']);
+    /* 盘上排好（q1 a1 q2 a2）、不再流式：按盘上的顺序，不用再挪 */
+    const done = mergeSyncedWithTail([...more.slice(0, 4), a('a1')], [u('h'), u('q1'), a('a1'), u('q2'), a('a2')], { added: [], removed: [], changed: [] }, { streaming: false });
+    assert.equal(done.tail, null);
+    assert.deepEqual(ids(displayTurnOrder(done.list, done.tail)), ['h', 'q1', 'a1', 'q2', 'a2']);
+  });
+  test('没有要挪的 / 找不到这一轮：原数组原样返回', () => {
+    const list = [u('h'), u('q1'), a('s')];
+    assert.equal(displayTurnOrder(list, null), list);
+    assert.equal(displayTurnOrder(list, { turn: 'q1', after: ['gone'] }), list);
+    assert.equal(displayTurnOrder(list, { turn: 'nope', after: ['h'] }), list);
+  });
+  test('盘上只是换了顺序（没有新来的）：界面按盘上的新顺序排，对象不换', () => {
+    const live = [u('q1'), u('q2'), a('a1'), a('a2')];
+    const out = mergeSyncedIntoLive(live, [u('q1'), a('a1'), u('q2'), a('a2')], { added: [], removed: [], changed: [] }, { streaming: false });
+    assert.deepEqual(ids(out), ['q1', 'a1', 'q2', 'a2']);
+    assert.ok(out.every((m) => live.includes(m)));
+  });
+  test('KiroLex 提示不算问题：它跟着这一轮，画出来在 q2 前面', () => {
+    const note = { id: 'n1', role: 'user', content: '⏳', kirolex: true } as M & { kirolex: true };
+    const live: M[] = [u('q1'), a('s_live')];
+    const r = mergeSyncedWithTail(live, [u('q1'), note, u('q2')], { added: ['n1', 'q2'], removed: [], changed: [] }, { streaming: true });
+    assert.deepEqual(ids(displayTurnOrder(r.list, r.tail)), ['q1', 'n1', 's_live', 'q2']);
+    assert.equal(r.list[r.list.length - 1].id, 's_live', '内部列表里正在跑的回答在末尾（流式按末尾那条写）');
   });
 });

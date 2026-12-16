@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  pushSession, pullSession, materializeCloud, migrateSession, cloudTranscript, runGc, flushPending, compactIfNeeded,
+  pushSession, pullSession, materializeCloud, migrateSession, cloudTranscript, runGc, flushPending, compactIfNeeded, knownEpoch,
   legacyTrashRoot, purgeLegacyTrash, type LogBucket, type LocalSession, type LogCtx,
 } from '../src/main/sessionLogSync.ts';
 import { HlcClock, legacyKeys, logDir, pointerKey, transcriptEntries, entriesText, COMPACT_BLOCKS, GC_DELAY_MS, SHA_META } from '../src/main/sessionLog.ts';
@@ -981,5 +981,93 @@ describe('审查（第 6 轮）：换了备份桶 / 前缀，同步状态按目�
     /* 换桶同理是另一份 */
     assert.notEqual(syncDbFileFor({ ...target('old'), bucket: 'other' }), syncDbFileFor(target('old')));
     for (const db of dbs.values()) db.close();
+  });
+});
+
+describe('合并按消息时间排、一问一答不拆开（2026-12-16 实测 s_1792550941538_1eubnn）', () => {
+  /* 本机 D：17:49:04 问 ystgtc、17:51:18 答；Mac M：17:49:54 问 dlpg1e、17:50:53 答 */
+  const J = (m: object) => JSON.stringify(m);
+  const Q1 = { id: 'user_1797414544849_ystgtc', role: 'user', content: '本机的问题', ts: 1797414544849 };
+  const A1 = { id: 'a_1797414678813', role: 'assistant', content: '本机的回答', ts: 1797414678813, replyTo: Q1.id, replyComplete: true, turnUsage: { in: 10 } };
+  const Q2 = { id: 'user_1797414593955_dlpg1e', role: 'user', content: 'Mac 的问题', ts: 1797414593955 };
+  const A2 = { id: 'a_1797414653081', role: 'assistant', content: 'Mac 的回答', ts: 1797414653081, replyTo: Q2.id, replyComplete: true };
+  const H0 = { id: 'h0', role: 'user', content: '之前的问题', ts: 1797400000000 };
+  const WANT = ['h0', Q1.id, A1.id, Q2.id, A2.id];
+
+  async function twoDevices(dBusy: () => boolean) {
+    const b = new FakeBucket();
+    const D = device(b, 'D'); const Mc = device(b, 'M');
+    const d = D.local('s', { busy: dBusy }); const m = Mc.local('s');
+    write(d, J(H0));
+    await pushSession(D.ctx, 's', d);
+    write(m, J(H0));
+    await pushSession(Mc.ctx, 's', m);
+    return { b, D, Mc, d, m };
+  }
+  /** 按实测的先后：两台交错着问、答、同步 */
+  async function incident(dBusy: () => boolean) {
+    const t = await twoDevices(dBusy);
+    const { b, D, Mc, d, m } = t;
+    add(d, J(Q1)); await pushSession(D.ctx, 's', d);                     // 本机问（这一轮开始）
+    add(m, J(Q2)); await pushSession(Mc.ctx, 's', m);                    // Mac 问
+    await pullSession(D.ctx, 's', d, await headOf(b, 's'));              // 本机拉到 Mac 的问题
+    add(m, J(A2)); await pushSession(Mc.ctx, 's', m);                    // Mac 答
+    await pullSession(Mc.ctx, 's', m, await headOf(b, 's'));             // Mac 拉到本机的问题
+    add(d, J(A1)); await pushSession(D.ctx, 's', d);                     // 本机这一轮完成：回答追加在末尾，上传前按轮排好
+    await pullSession(D.ctx, 's', d, await headOf(b, 's'));              // 本机拉到 Mac 的回答
+    /* 再来两轮：各自把重排传上去 / 拉到对方的 */
+    for (let i = 0; i < 2; i++) {
+      await pushSession(Mc.ctx, 's', m); await pullSession(Mc.ctx, 's', m, await headOf(b, 's'), knownEpoch(D.ctx, 's'));
+      await pushSession(D.ctx, 's', d); await pullSession(D.ctx, 's', d, await headOf(b, 's'), knownEpoch(Mc.ctx, 's'));
+    }
+    return t;
+  }
+  test('两台交错的两组问答：两台各自合并后都是 ystgtc → a_…678813 → dlpg1e → a_…653081，云上一样；标记没丢', async () => {
+    const { b, D, Mc, d, m } = await incident(() => false);
+    assert.deepEqual(keys(d), WANT);
+    assert.deepEqual(keys(m), WANT);
+    assert.deepEqual(await cloudKeys(D, 's'), WANT);
+    const a1 = JSON.parse(fs.readFileSync(d.file, 'utf-8').split(/\r?\n/).find((l) => l.includes(A1.id))!);
+    assert.equal(a1.replyComplete, true);
+    assert.deepEqual(a1.turnUsage, { in: 10 });
+    assert.equal(fs.readFileSync(m.file, 'utf-8'), fs.readFileSync(d.file, 'utf-8'), '两台逐字节一样');
+    /* 稳定：再各来一轮，什么都不传、不改写（不会两台互相改来改去） */
+    const puts = b.puts.length; const rw = d.rewrites.length + m.rewrites.length;
+    for (const [dev, s, other] of [[D, d, Mc], [Mc, m, D]] as const) {
+      await pushSession(dev.ctx, 's', s);
+      await pullSession(dev.ctx, 's', s, await headOf(b, 's'), knownEpoch(other.ctx, 's'));
+    }
+    assert.equal(b.puts.length, puts);
+    assert.equal(d.rewrites.length + m.rewrites.length, rw);
+  });
+  test('本机这一轮正在跑（会话忙）时照样合并，回答完成后仍紧跟它的问题', async () => {
+    let busy = true;
+    const { D, d, m } = await incident(() => busy);
+    busy = false;
+    assert.deepEqual(keys(d), WANT);
+    assert.deepEqual(keys(m), WANT);
+    assert.deepEqual(await cloudKeys(D, 's'), WANT);
+  });
+  test('拉到一条比本机最后一条早的问答（不是纯追加）→ 改写插到正确位置', async () => {
+    const { b, D, Mc, d, m } = await twoDevices(() => false);
+    add(m, J(Q1));
+    add(m, J({ ...A1, replyTo: Q1.id }));
+    await pushSession(Mc.ctx, 's', m);
+    add(d, J(Q2), J(A2));   // 本机后问后答，先传
+    await pushSession(D.ctx, 's', d);
+    const r = await pullSession(D.ctx, 's', d, await headOf(b, 's'));
+    assert.equal(r.applied, 'rewrite');
+    assert.deepEqual(keys(d), WANT);
+    void D;
+  });
+  test('对方的问答都比本机最后一条晚 → 仍是纯追加（不改写）', async () => {
+    const { b, D, Mc, d, m } = await twoDevices(() => false);
+    add(d, J(Q1), J(A1)); await pushSession(D.ctx, 's', d);
+    await pullSession(Mc.ctx, 's', m, await headOf(b, 's'));
+    add(m, J(Q2), J(A2)); await pushSession(Mc.ctx, 's', m);
+    const r = await pullSession(D.ctx, 's', d, await headOf(b, 's'));
+    assert.equal(r.applied, 'append');
+    assert.deepEqual(d.rewrites, []);
+    assert.deepEqual(keys(d), [H0.id, Q1.id, A1.id, Q2.id, A2.id]);
   });
 });

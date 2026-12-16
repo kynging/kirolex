@@ -25,6 +25,7 @@ import {
   type Entry, type IndexRow, type LogOp, type SnapshotPointer, type ViewRow,
 } from './sessionLog.ts';
 import type { SyncDb } from './syncDb.ts';
+import { orderTurns } from './turnOrder.ts';
 
 /* ------------------------------------------------------------------ 注入 */
 
@@ -402,8 +403,21 @@ export async function pushSession(ctx: LogCtx, id: string, local: LocalSession):
     await compactIfNeeded(ctx, id, res);
     return res;
   }
-  const cur = readLocal(local);
+  let cur = readLocal(local);
   if (!cur) return res;
+  /*
+    **开了跨电脑同步的，上传前按轮排好**（turnOrder）：本机这一轮的回答完成时追加在末尾，中间要是已经合并进了另一台的问答，
+    就和它的问题分开了 —— 挪回它的问题后面再传（读和写之间没有 await，不会盖掉这期间写的）。顺序变了下面照常按「顺序变了」传。
+  */
+  if (local.shared && !cur.torn) {
+    const ordered = orderTurns(cur.entries);
+    if (ordered !== cur.entries) {
+      ctx.log('info', `log sid=${id} 按消息时间整理顺序（回答挪回它的问题后面），改写本机后上传`);
+      local.rewrite(entriesText(ordered), 'order');
+      cur = readLocal(local);
+      if (!cur) return res;
+    }
+  }
   const index = ctx.db.index(id);
   const d = diffEntries(index, cur.entries);
   if (d.kind === 'none') {
@@ -767,8 +781,13 @@ export async function pullSession(
     */
     if (!unchangedSince(local, cur.entries)) return { ...res, down: 0, added: 0, replaced: 0, cut: 0, deferred: 'local transcript changed while downloading' };
     noteBusyMerge(ctx, id, local, a.added + a.replaced + a.cut);
-    if (a.appendOnly) { local.append(a.appended.map((r) => r.line)); res.applied = 'append'; }
-    else { local.rewrite(entriesText(a.view), 'pull'); res.applied = 'rewrite'; }
+    /*
+      **按消息时间排、一问一答不拆开**（turnOrder，2026-12-16）：按 hlc 重放出来的是「谁先传上去谁在前」。排出来和它不一样 → 改写
+      （纯追加只在新来的本来就排在最后时用）。索引仍记重放的那份（a.view）：下一轮上传时看到顺序变了，把本机这份传上去，两台一致。
+    */
+    const ordered = orderTurns(a.view);
+    if (a.appendOnly && ordered === a.view) { local.append(a.appended.map((r) => r.line)); res.applied = 'append'; }
+    else { local.rewrite(entriesText(ordered), 'pull'); res.applied = 'rewrite'; }
   }
   /* 写完再读一遍：和预期一致才记下大小 / 时间（这期间本机又写了 → 记 -1，下轮按索引重新比） */
   const after = changed ? readLocal(local) : cur;
@@ -809,14 +828,16 @@ async function rebaseFromCloud(ctx: LogCtx, id: string, local: LocalSession, loc
   let stat: { size: number; mtime: number } | null = null;
   /* 下载期间本机又写了：不对齐（会盖掉刚写的），什么都不记，下一轮先传本机的再来 */
   const same = unchangedSince(local, localEntries);
-  if (!sameEntries(localEntries, cloud.view)) {
+  /* 本机写成按轮排好的那份（turnOrder）；索引记云上那份 —— 两者不同时大小记 -1，下一轮上传把排好的传上去 */
+  const target = orderTurns(cloud.view);
+  if (!sameEntries(localEntries, target)) {
     if (!same) return { ...res, added: 0, replaced: 0, cut: 0, deferred: 'local transcript changed while downloading' };
     noteBusyMerge(ctx, id, local, res.added + res.replaced + res.cut);
-    local.rewrite(entriesText(cloud.view), 'rebase');
+    local.rewrite(entriesText(target), 'rebase');
     res.applied = 'rewrite';
     const after = readLocal(local);
     stat = after && sameEntries(after.entries, cloud.view) ? after.stat : null;
-  } else stat = same ? local.stat() : null;   // 本机这期间多了的行不在索引里，大小记 -1 让下轮按索引比出来传上去
+  } else stat = same && target === cloud.view ? local.stat() : null;   // 本机这期间多了的行不在索引里，大小记 -1 让下轮按索引比出来传上去
   adopt(ctx, id, rowsOf(cloud.view), stat, cloud, true);
   return res;
 }

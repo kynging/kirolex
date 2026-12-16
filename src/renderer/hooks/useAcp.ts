@@ -62,7 +62,7 @@ import { noteSessionLocally, unpinSessionLocally } from './useSessionNotice';
 import { adapterInstallStore, setAdapterInstallRunner, setEngineLoginRunner } from '../adapterInstallState';
 import { visibleProjects, projectMembershipKey } from '../projectVisibility';
 import { reconcileWithStore } from '../messageReconcile';
-import { mergeSyncedIntoLive, type SyncedDiff } from '../syncedMerge';
+import { mergeSyncedWithTail, displayTurnOrder, type SyncedDiff, type TurnTail } from '../syncedMerge';
 import { engineLabel } from '../engineLabel';
 import { looksLikeSessionId } from '../../main/projectSanity.ts';
 import { initialProjects, initialSessions, seedProjectsFromSessions } from '../projectSeed.ts';
@@ -748,6 +748,9 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     });
   }, []);
   const messagesCacheRef = useRef<Map<string, Message[]>>(new Map());
+  /** 正在跑的这一轮之后、画的时候要挪回它后面的那几条（会话忙时同步合并进来的，见 syncedMerge.TurnTail） */
+  const turnTailRef = useRef<Map<string, TurnTail>>(new Map());
+  const [turnTailVer, setTurnTailVer] = useState(0);
   const streamingIdsRef = useRef<Set<string>>(new Set());
   // Identifies the newest prompt for each session. A cancelled older prompt may
   // settle after its replacement starts; its cleanup must not clear the new
@@ -2365,14 +2368,24 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
           try { transcript = await window.kiroApi.readTranscript(sid); } catch { return; }
           if (!Array.isArray(transcript)) return;
           const disk = transcript.map(messageFromStored);
-          /* 读盘期间流式又更新过：updater 拿的是那一刻最新的那份 */
-          mutateSessionMessagesRef.current?.(sid, (prev) => mergeSyncedIntoLive(prev, disk, synced, { streaming: streamingIdsRef.current.has(sid) }));
+          /*
+            读盘期间流式又更新过：updater 拿的是那一刻最新的那份。正在跑的这一轮在内部列表里留在最后（流式按末尾那条写），
+            盘上排在它之后的那几条记进 turnTailRef —— 画的时候挪回它后面（displayTurnOrder），界面按问题的时间显示。
+          */
+          mutateSessionMessagesRef.current?.(sid, (prev) => {
+            const r = mergeSyncedWithTail(prev, disk, synced, { streaming: streamingIdsRef.current.has(sid) });
+            if (r.tail) turnTailRef.current.set(sid, r.tail); else turnTailRef.current.delete(sid);
+            return r.list;
+          });
+          setTurnTailVer((v) => v + 1);
           /* 改动面板：按盘上那份补上同步进来的工具调用（rebuildFileChanges 保留界面上正在跑的那些） */
           rebuildFileChanges(sid, disk, currentSessionRef.current === sid);
         })();
         return;
       }
       messagesCacheRef.current.delete(d.sessionId);
+      /* 整份按盘上重读：盘上的顺序就是要画的顺序，不用再挪 */
+      if (turnTailRef.current.delete(d.sessionId)) setTurnTailVer((v) => v + 1);
       removeAttached(d.sessionId);
       if (currentSessionRef.current === d.sessionId) void switchSessionRef.current?.(d.sessionId);
     });
@@ -6797,6 +6810,32 @@ ${text}`,
   // Derived: current view is streaming if the current session is in the streaming set
   const isStreaming = currentSessionId !== null && streamingIds.includes(currentSessionId);
 
+  /*
+    **画出来的顺序**（会话忙时同步合并进来的另一台更晚的问答）：内部列表里正在跑的这一轮在最后（流式 / 收尾都按末尾那条写），
+    给界面的这份把 turnTailRef 记的那几条挪回这一轮后面 —— 按问题的时间显示。没有要挪的就是原数组（不破坏 memo）。
+  */
+  const shownMessages = useMemo(
+    () => displayTurnOrder(messages, messagesOwner ? turnTailRef.current.get(messagesOwner) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages, messagesOwner, turnTailVer],
+  );
+  const shownPaneViews = useMemo(() => {
+    if (!turnTailRef.current.size) return paneViews;
+    let next: Record<string, PaneView> | null = null;
+    for (const [sid, view] of Object.entries(paneViews)) {
+      const shown = displayTurnOrder(view.messages, turnTailRef.current.get(sid));
+      if (shown !== view.messages) { next = next || { ...paneViews }; next[sid] = { ...view, messages: shown }; }
+    }
+    return next || paneViews;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneViews, turnTailVer]);
+  const shownPaneFallback = useCallback((sid: string): PaneView => {
+    const view = paneFallback(sid);
+    const shown = displayTurnOrder(view.messages, turnTailRef.current.get(sid));
+    return shown === view.messages ? view : { ...view, messages: shown };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneFallback, turnTailVer]);
+
   return {
     status,
     /** 会话列表从磁盘读回来了（窗口刷新后对「已交给主进程、还没确认」的账要等它，见 App 的 outbox 恢复） */
@@ -6813,7 +6852,7 @@ ${text}`,
     clearSessionError: (sid?: string | null) => noteError(sid ?? null, null),
     sessions,
     currentSessionId,
-    messages,
+    messages: shownMessages,
     isStreaming,
     streamingIds,
     attachedSessionIds,
@@ -6888,8 +6927,8 @@ ${text}`,
     connectingSessionIds,
     failedSessionIds,
     historyLoadingIds,
-    paneViews,
-    paneFallback,
+    paneViews: shownPaneViews,
+    paneFallback: shownPaneFallback,
     setPaneSessions,
     activeToolCall,
     subagents,
