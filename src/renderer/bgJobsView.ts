@@ -86,6 +86,33 @@ export function bgDetailMeta(d: Pick<BgJobDetailView, 'jobId' | 'startedAt' | 't
   ].join(' · ');
 }
 
+/**
+ * 卡片左侧那根细竖条的颜色档（只有它区分状态，卡片本身不整块变色）：
+ * 失联 → lost（琥珀）；在跑 → running（绿）；没能运行 / 超时 / 限流停 / 退出码非 0 → failed（红）；其余结束 → ended（灰）。
+ */
+export type BgCardStatus = 'running' | 'ended' | 'failed' | 'lost';
+export function bgCardStatus(row: Pick<BgJobRow, 'state' | 'exitCode' | 'elsewhere'>, now: number): BgCardStatus {
+  if (row.state === 'running') return bgRunnerLost(row as BgJobRow, now) ? 'lost' : 'running';
+  if (row.state === 'failed' || row.state === 'timeout' || row.state === 'rate-limited') return 'failed';
+  if (row.state === 'exited' && row.exitCode !== null && row.exitCode !== 0) return 'failed';
+  return 'ended';
+}
+
+/** 展开区那一行「标签: 值」：工作目录、jobId、状态、已用时间、开始时间、最长运行时间（没有的项不出现）。 */
+export function bgMetaItems(
+  d: { jobId: string; cwd?: string | null; cwdLabel?: string; status: string; startedAt: number; endedAt?: number | null; timeoutMs?: number | null },
+  now: number, lang: Lang = 'zh',
+): Array<{ key: string; label: string; value: string }> {
+  const items: Array<{ key: string; label: string; value: string }> = [];
+  if (d.cwd !== undefined) items.push({ key: 'cwd', label: d.cwdLabel || t(lang, 'Working directory:'), value: d.cwd || '…' });
+  items.push({ key: 'job', label: t(lang, 'Job id:'), value: d.jobId });
+  items.push({ key: 'status', label: t(lang, 'Status:'), value: d.status });
+  items.push({ key: 'elapsed', label: t(lang, 'Elapsed:'), value: bgElapsedText(d.startedAt, d.endedAt ?? now, lang) });
+  items.push({ key: 'started', label: t(lang, 'Started:'), value: new Date(d.startedAt).toLocaleString() });
+  if (d.timeoutMs) items.push({ key: 'limit', label: t(lang, 'Time limit:'), value: t(lang, '{n} min', { n: Math.max(1, Math.round(d.timeoutMs / 60_000)) }) });
+  return items;
+}
+
 export function runningBgJobs(list: BgJobRow[], sessionId: string | null): BgJobRow[] {
   if (!sessionId) return [];
   return list.filter((j) => j.sessionId === sessionId && j.state === 'running').sort((a, b) => a.startedAt - b.startedAt);

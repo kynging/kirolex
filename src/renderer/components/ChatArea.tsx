@@ -73,7 +73,7 @@ import type { SlashCommand, PermissionRequest } from '../hooks/useAcp';
 import { validateSchedule, describeSchedule, DEFAULT_MAX_RUNS, MIN_INTERVAL_SEC, type ScheduleSpec } from '../../main/schedule';
 import { takeOverDetails, type ScheduleSummary } from '../scheduleView';
 import { ScheduleExpiryPopover, type ScheduleExpiryChange } from './ScheduleExpiryPopover';
-import { bgDetailMeta, bgElapsedText, bgEndedText, bgJobTitle, bgRerunDetails, bgRunnerLost, type BgJobDetailView, type BgJobRow } from '../bgJobsView';
+import { bgCardStatus, bgElapsedText, bgEndedText, bgJobTitle, bgMetaItems, bgRerunDetails, bgRunnerLost, type BgJobDetailView, type BgJobRow } from '../bgJobsView';
 import { decidePaste } from '../pasteDecision';
 import { EngineIcon, IconCopy, IconEdit, IconFork, IconPaperclip, IconQueue, IconSteer } from './Icons';
 import { ConfirmDialog, ConfirmRequest } from './ConfirmDialog';
@@ -4702,6 +4702,34 @@ const FileChangesPanel = memo<{ fileChanges: ToolCall[]; remoteHost?: string; en
 /** 展开着的本机后台任务多久刷新一次输出。 */
 const BG_DETAIL_POLL_MS = 2000;
 
+/** 展开区那一行「标签: 值」（工作目录 / jobId / 状态 / 已用时间 …），小号次要文字。 */
+const BgMeta: React.FC<{ items: Array<{ key: string; label: string; value: string }> }> = ({ items }) => (
+  <div className="bg-job-meta">
+    {items.map((it) => (
+      <span key={it.key} className={`bg-job-meta-item ${it.key}`}>
+        <span className="bg-job-meta-k">{it.label}</span> <span className="bg-job-meta-v">{it.value}</span>
+      </span>
+    ))}
+  </div>
+);
+
+/** 输出末尾：等宽代码块，限高约 12 行；内容变了、或者展开的那一刻，滚到最底下（看的是最新的）。 */
+const BgTail: React.FC<{ text: string }> = ({ text }) => {
+  const ref = useRef<HTMLPreElement | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    /* 别的电脑上的那种放在 <details> 里：收着的时候量不出高度，展开那一刻再滚一次 */
+    const box = el.closest('details');
+    if (!box) return;
+    const onToggle = () => { if ((box as HTMLDetailsElement).open) el.scrollTop = el.scrollHeight; };
+    box.addEventListener('toggle', onToggle);
+    return () => box.removeEventListener('toggle', onToggle);
+  }, [text]);
+  return <pre ref={ref} className="bg-job-tail">{text}</pre>;
+};
+
 /**
  * **本机在跑的后台命令 / 监视**（会话顶部那一行）：默认收起、高度和原来一样；点这一行展开，看命令全文（可复制）、
  * 工作目录、jobId / 开始时间 / 超时、实时输出末尾（`bg:detail`，只给这条会话自己的；展开时每 2 秒刷新，收起不刷新）。
@@ -4732,7 +4760,7 @@ const LocalBgJob: React.FC<{ job: BgJobRow; now: number; lang: Lang; onStopBgJob
     }).catch(() => {});
   };
   return (
-    <div className={`bg-job-local${open ? ' open' : ''}`}>
+    <div className={`bg-job-local bg-job-card${open ? ' open' : ''}`} data-status={bgCardStatus(job, now)}>
       <div
         className="bg-job-row expandable"
         title={open ? t('Hide details') : t('Show the full command, working directory and latest output')}
@@ -4763,10 +4791,9 @@ const LocalBgJob: React.FC<{ job: BgJobRow; now: number; lang: Lang; onStopBgJob
             <button className="bg-job-copy" onClick={copy} title={t('Copy the full command')}>{copied ? t('Copied') : t('📋 Copy')}</button>
           </div>
           <pre className="bg-job-command">{command}</pre>
-          <div className="bg-job-cwd">{t('Working directory:')} {detail?.cwd ?? '…'}</div>
-          <div className="bg-job-cwd">{bgDetailMeta({ jobId: job.jobId, startedAt: job.startedAt, timeoutMs: detail?.timeoutMs ?? 0 }, lang)}</div>
+          <BgMeta items={bgMetaItems({ jobId: job.jobId, cwd: detail?.cwd ?? null, status: t('running'), startedAt: job.startedAt, timeoutMs: detail?.timeoutMs }, now, lang)} />
           <div className="bg-job-command-head"><span>{job.kind === 'watch' ? t('Latest events') : t('Latest output (stdout / stderr)')}</span></div>
-          <pre className="bg-job-tail">{detail ? (detail.output || t('(no output yet)')) : '…'}</pre>
+          <BgTail text={detail ? (detail.output || t('(no output yet)')) : '…'} />
         </div>
       )}
     </div>
@@ -6745,7 +6772,7 @@ ${t('Click to see what it is doing')}`}
             const running = job.state === 'running';
             const lost = bgRunnerLost(job, bgNow);
             return (
-              <div key={job.jobId} className={`bg-job-remote${lost ? ' lost' : ''}${running ? '' : ' ended'}`}>
+              <div key={job.jobId} className={`bg-job-remote bg-job-card${lost ? ' lost' : ''}${running ? '' : ' ended'}`} data-status={bgCardStatus(job, bgNow)}>
                 <div className="bg-job-row" title={job.command}>
                   <span className="bg-job-icon">{job.kind === 'watch' ? '👀' : '⚙️'}</span>
                   <span className="bg-job-kind">{job.kind === 'watch' ? t('Watching') : t('Background command')}</span>
@@ -6811,8 +6838,11 @@ ${t('Click to see what it is doing')}`}
                 <details className="bg-job-details">
                   <summary>{running ? t('Command') : t('Command and last output')}</summary>
                   <pre className="bg-job-command">{job.command}</pre>
-                  <div className="bg-job-cwd">{t('Working directory on {machine}:', { machine: e.runnerName })} {e.cwd}</div>
-                  {!running && <pre className="bg-job-tail">{e.tail || t('(no output)')}</pre>}
+                  <BgMeta items={bgMetaItems({
+                    jobId: job.jobId, cwd: e.cwd, cwdLabel: t('Working directory on {machine}:', { machine: e.runnerName }),
+                    status: running ? t('running') : bgEndedText(job, findLang), startedAt: job.startedAt, endedAt: job.endedAt, timeoutMs: e.timeoutMs,
+                  }, bgNow, findLang)} />
+                  {!running && <BgTail text={e.tail || t('(no output)')} />}
                   <FoldTail />
                 </details>
               </div>

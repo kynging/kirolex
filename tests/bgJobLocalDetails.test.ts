@@ -83,10 +83,9 @@ describe('接线', () => {
     assert.ok(details.includes('className="bg-job-details bg-job-local-details"'));
     assert.ok(details.includes('<pre className="bg-job-command">{command}</pre>'), '没有命令全文');
     assert.ok(comp.includes('const command = detail?.command ?? job.command;'), '命令不是 bg:detail 给的全文');
-    assert.ok(details.includes("{t('Working directory:')} {detail?.cwd ?? '…'}"), '没有 cwd');
-    assert.ok(details.includes('bgDetailMeta({ jobId: job.jobId'), '没有 jobId / 开始 / 超时');
+    assert.ok(details.includes('bgMetaItems({ jobId: job.jobId, cwd: detail?.cwd ?? null,'), '没有 cwd / jobId / 开始 / 超时');
     assert.ok(details.includes('className="bg-job-copy" onClick={copy}'), '没有复制按钮');
-    assert.ok(details.includes('<pre className="bg-job-tail">'));
+    assert.ok(details.includes('<BgTail text={detail ? (detail.output'), '没有输出末尾');
     /* 默认收起；只在展开时轮询（约 2 秒），收起就停 */
     assert.ok(comp.includes('const [open, setOpen] = useState(false);'));
     const effect = fnBody(comp, 'useEffect(() => {', '}, [open, job.sessionId, job.jobId]);');

@@ -2919,14 +2919,32 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
 }
 @media (prefers-reduced-motion: reduce) { .auto-title-notice { animation: none; } }
 /* 别的电脑上的后台任务（跨电脑同步，只读）：一行 + 在哪台 / 失联 + 可展开的命令和输出末尾 */
-.bg-job-remote {
+/*
+  **一条后台任务 = 一张卡**（本机的 .bg-job-local、别的电脑上的 .bg-job-remote 同一套）：标题行和展开内容在同一块浮起层底色里、
+  一圈 1px 边框、圆角；展开时标题行底下只有一条分隔线，不再是两块。状态只看左侧细竖条（data-status，沿用状态色），不整块变色。
+*/
+.bg-job-card {
+  --bg-job-card: var(--bg-secondary);
+  --bg-job-code: color-mix(in srgb, var(--bg-secondary), #000 22%);
+  --bg-job-stripe: var(--text-muted);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  background: var(--bg-job-card);
+  /* 左侧细竖条：内阴影画在边框里面，不占宽度 */
+  box-shadow: inset 3px 0 0 var(--bg-job-stripe);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
 }
-.bg-job-remote > .bg-job-row { background: rgba(124, 111, 224, 0.08); border-color: rgba(124, 111, 224, 0.3); }
-.bg-job-remote.ended > .bg-job-row { background: transparent; border-color: var(--border); }
-.bg-job-remote.lost > .bg-job-row { border-color: rgba(255, 167, 38, 0.55); }
+:where([data-theme="light"]) .bg-job-card { --bg-job-code: color-mix(in srgb, var(--bg-secondary), #000 5%); }
+.bg-job-card[data-status="running"] { --bg-job-stripe: var(--success); }
+.bg-job-card[data-status="failed"] { --bg-job-stripe: var(--error); }
+.bg-job-card[data-status="lost"] { --bg-job-stripe: var(--warning); }
+.bg-job-card[data-status="ended"] { --bg-job-stripe: var(--text-muted); }
+.bg-job-card > .bg-job-row { background: transparent; border: 0; border-radius: 0; }
+.bg-job-card.open > .bg-job-row,
+.bg-job-card > .bg-job-details[open] { border-top: 0; }
+.bg-job-local.open > .bg-job-row { border-bottom: 1px solid var(--border); }
 .bg-job-stop:disabled { opacity: 0.5; cursor: default; }
 .bg-job-rerun {
   flex-shrink: 0;
@@ -2939,29 +2957,58 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   cursor: pointer;
 }
 .bg-job-rerun:hover { background: rgba(255, 167, 38, 0.14); }
-.bg-job-runner { padding-left: 34px; font-size: 11px; color: var(--text-secondary); }
+.bg-job-runner { padding: 0 12px 4px 34px; font-size: 11px; color: var(--text-secondary); }
 .bg-job-runner.offline { color: var(--warning, #ffa726); }
-.bg-job-details { padding-left: 34px; font-size: 11px; color: var(--text-muted); }
+.bg-job-details { padding: 0 12px 6px 34px; min-width: 0; font-size: 11px; color: var(--text-muted); }
 .bg-job-details summary { cursor: pointer; }
+.bg-job-details[open] { padding-top: 6px; border-top: 1px solid var(--border); }
+.bg-job-details[open] > summary { margin-bottom: 2px; }
+/* 命令全文 / 输出末尾：等宽，比卡片深一档的代码块底色；可选中复制 */
 .bg-job-command,
 .bg-job-tail {
   margin: 4px 0;
-  padding: 6px 8px;
-  max-height: 180px;
-  overflow: auto;
+  padding: 6px 10px;
   border-radius: 6px;
-  background: var(--bg-secondary, rgba(0, 0, 0, 0.2));
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-all;
-  font-size: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg-job-code, var(--bg-tertiary));
+  color: var(--text-primary);
+  font-family: var(--mono-font);
+  font-size: 11.5px;
+  line-height: 1.5;
+  user-select: text;
 }
+/* 命令：保留换行、不折行，长命令横向滚动，不撑破卡片 */
+.bg-job-command {
+  white-space: pre;
+  overflow: auto;
+  max-height: 220px;
+}
+/* 输出末尾：限高约 12 行，可滚动（BgTail 自动滚到底） */
+.bg-job-tail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  max-height: calc(12 * 1.5em + 12px);
+}
+/* 工作目录 / jobId / 状态 / 已用时间 …：一行小号次要文字的「标签: 值」，放不下就换行 */
+.bg-job-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 2px 0 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.bg-job-meta-item { min-width: 0; overflow-wrap: anywhere; }
+.bg-job-meta-k { color: var(--text-muted); }
+.bg-job-meta-v { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.bg-job-meta-item.cwd .bg-job-meta-v,
+.bg-job-meta-item.job .bg-job-meta-v { font-family: var(--mono-font); }
 .bg-job-cwd { word-break: break-all; }
 /* 本机在跑的那一行：点整行展开（默认收起，高度不变） */
-.bg-job-local { display: flex; flex-direction: column; gap: 2px; }
 .bg-job-row.expandable { cursor: pointer; }
 .bg-job-caret { flex-shrink: 0; width: 10px; color: var(--text-muted); font-size: 10px; }
-.bg-job-local-details { padding: 4px 12px 6px 34px; }
+.bg-job-local-details { padding: 4px 12px 8px 34px; }
 .bg-job-command-head { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .bg-job-copy {
   padding: 1px 6px;
@@ -2974,8 +3021,19 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
 }
 .bg-job-copy:hover { border-color: var(--accent); }
 .commands-item-jobid { flex-shrink: 0; padding: 0 5px; border-radius: 4px; background: var(--bg-tertiary, rgba(0,0,0,0.2)); color: var(--text-muted); font-size: 11px; font-family: var(--font-mono, monospace); user-select: text; }
-.bg-job-local-details .bg-job-command,
-.bg-job-local-details .bg-job-tail { user-select: text; }
+.bg-job-command-head { color: var(--text-secondary); }
+/* 高对比度：边框和竖条更实，次要文字提一档 */
+@media (prefers-contrast: more) {
+  .bg-job-card, .bg-job-command, .bg-job-tail { border-color: var(--border-strong); }
+  .bg-job-card { box-shadow: inset 4px 0 0 var(--bg-job-stripe); }
+  .bg-job-meta-k, .bg-job-details { color: var(--text-secondary); }
+  .bg-job-meta-v { color: var(--text-primary); }
+}
+/* 系统强制配色（Windows 高对比度主题）：用系统色，竖条仍留着 */
+@media (forced-colors: active) {
+  .bg-job-card, .bg-job-command, .bg-job-tail { border-color: CanvasText; background: Canvas; color: CanvasText; }
+  .bg-job-card { border-left: 3px solid Highlight; }
+}
 /* 确认框里要逐字核对的全文（ConfirmDialog 的 detail）：弹窗限高，全文区可滚动、会换行，按钮始终在下面看得见 */
 .permission-dialog.has-detail {
   display: flex;
