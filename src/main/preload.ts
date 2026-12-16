@@ -118,7 +118,7 @@ contextBridge.exposeInMainWorld('kiroApi', {
   restoreS3CloudTrash: (dir: string) => ipcRenderer.invoke('s3:restore-cloud-trash', dir),
   purgeS3CloudTrash: (dir: string, confirm: string) => ipcRenderer.invoke('s3:purge-cloud-trash', dir, confirm),
   /** 同步时自动合并改了这条会话的 transcript —— 界面缓存要扔掉重读 */
-  onSessionHistoryChanged: (callback: (d: { sessionId: string }) => void) => {
+  onSessionHistoryChanged: (callback: (d: { sessionId: string; busy?: boolean; synced?: { added: string[]; removed: string[]; changed: string[] } }) => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('session:history-changed', handler);
     return () => ipcRenderer.removeListener('session:history-changed', handler);

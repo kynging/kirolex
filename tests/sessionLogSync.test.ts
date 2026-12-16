@@ -278,23 +278,96 @@ describe('增量上传 / 拉取', () => {
     assert.deepEqual(keys(bb), cloud);
     assert.deepEqual([...cloud].sort(), ['a2', 'b2', 'm1']);
   });
-  test('会话正忙 → 推迟（游标不动），空闲后再应用', async () => {
+  /*
+    「同步和会话应该是两回事，消息都有时间戳，不应该相互影响」（2026-12-16）：会话正在跑一轮也照常合并别的设备的消息，
+    只有「下载期间本机又写了」（unchangedSince）才推迟。
+  */
+  test('会话忙 + 云上有 3 条本机没有的旧消息（早于这一轮）→ 立刻插进本机；这一轮的用户消息和随后完成的回复都在、顺序对、不重复', async () => {
     const b = new FakeBucket();
     const A = device(b, 'A'); const B = device(b, 'B');
-    let busy = true;
+    let busy = false;
     const a = A.local('s'); const bb = B.local('s', { busy: () => busy });
     write(a, M('m1'));
     await pushSession(A.ctx, 's', a);
     write(bb, M('m1'));
-    busy = false; await pushSession(B.ctx, 's', bb); busy = true;
+    await pushSession(B.ctx, 's', bb);
+    /* A（Mac）这几天写的三条，先传上去 —— hlc 比 B 这一轮的用户消息早 */
+    add(a, M('o1'), M('o2'), M('o3'));
+    await pushSession(A.ctx, 's', a);
+    /* B 开始跑一轮：用户消息落盘、传上去，回复还没完成 */
+    busy = true;
+    add(bb, M('u', 'q', { role: 'user' }));
+    await pushSession(B.ctx, 's', bb);
+    const r = await pullSession(B.ctx, 's', bb, await headOf(b, 's'));
+    assert.equal(r.deferred, undefined);
+    assert.equal(r.applied, 'rewrite');
+    assert.deepEqual(keys(bb), ['m1', 'o1', 'o2', 'o3', 'u']);
+    assert.ok(B.logs.some((l) => l.includes('log sid=s 应用 3 条（会话忙，照常合并）')), B.logs.join(' | '));
+    /* 这一轮完成：主进程照常 appendMessage 回复 */
+    add(bb, M('r', 'answer', { replyTo: 'u' }));
+    busy = false;
+    await pushSession(B.ctx, 's', bb);
+    await pullSession(A.ctx, 's', a, await headOf(b, 's'));
+    assert.deepEqual(keys(bb), ['m1', 'o1', 'o2', 'o3', 'u', 'r']);
+    assert.deepEqual(keys(a), keys(bb));
+    assert.deepEqual(await cloudKeys(A, 's'), ['m1', 'o1', 'o2', 'o3', 'u', 'r']);
+    const reply = fs.readFileSync(bb.file, 'utf-8').split(/\r?\n/).filter((l) => l.includes('"id":"r"'));
+    assert.equal(reply.length, 1);
+    assert.equal(JSON.parse(reply[0]).replyTo, 'u', '回复的 replyTo 还指着这一轮的用户消息');
+  });
+  test('会话忙 + 纯追加 → 直接追加（不改写）', async () => {
+    const b = new FakeBucket();
+    const A = device(b, 'A'); const B = device(b, 'B');
+    let busy = false;
+    const a = A.local('s'); const bb = B.local('s', { busy: () => busy });
+    write(a, M('m1'));
+    await pushSession(A.ctx, 's', a);
+    write(bb, M('m1'));
+    await pushSession(B.ctx, 's', bb);
     add(a, M('a2'));
     await pushSession(A.ctx, 's', a);
+    busy = true;
     const r = await pullSession(B.ctx, 's', bb, await headOf(b, 's'));
-    assert.ok(r.deferred);
-    assert.deepEqual(keys(bb), ['m1']);
-    busy = false;
-    await pullSession(B.ctx, 's', bb, await headOf(b, 's'));
+    assert.equal(r.deferred, undefined);
+    assert.equal(r.applied, 'append');
+    assert.deepEqual(bb.rewrites, []);
     assert.deepEqual(keys(bb), ['m1', 'a2']);
+    assert.ok(B.logs.some((l) => l.includes('log sid=s 应用 1 条（会话忙，照常合并）')));
+  });
+  test('会话忙 + 第一次接上（云上有本机没有的行）→ 照常接上，不推迟', async () => {
+    const b = new FakeBucket();
+    const A = device(b, 'A'); const B = device(b, 'B');
+    const a = A.local('s'); const bb = B.local('s', { busy: () => true });
+    write(a, M('m1'), M('o1'), M('o2'), M('o3'));
+    await pushSession(A.ctx, 's', a);
+    write(bb, M('m1'), M('u', 'q', { role: 'user' }));
+    const r = await pushSession(B.ctx, 's', bb);
+    assert.equal(r.deferred, undefined);
+    assert.equal(r.established, 'joined');
+    assert.deepEqual([...keys(bb)].sort(), ['m1', 'o1', 'o2', 'o3', 'u']);
+    assert.equal(keys(bb).filter((k) => k === 'u').length, 1);
+  });
+  test('会话忙 + 下载期间本机写了新消息 → 仍然推迟（游标不动），下一轮都在', async () => {
+    const b = new FakeBucket();
+    const A = device(b, 'A'); const B = device(b, 'B');
+    const a = A.local('s'); const bb = B.local('s', { busy: () => true });
+    write(a, M('m1'));
+    await pushSession(A.ctx, 's', a);
+    write(bb, M('m1'));
+    await pushSession(B.ctx, 's', bb);
+    add(a, M('a2'));
+    await pushSession(A.ctx, 's', a);
+    const orig = b.get.bind(b);
+    let fired = false;
+    b.get = async (k: string) => { if (!fired && k.includes('/log/A/')) { fired = true; add(bb, M('b-new')); } return orig(k); };
+    const r = await pullSession(B.ctx, 's', bb, await headOf(b, 's'));
+    b.get = orig;
+    assert.match(r.deferred || '', /changed while downloading/);
+    assert.deepEqual(keys(bb), ['m1', 'b-new']);
+    assert.equal(B.db.cursors('s').get('A'), undefined, '游标没推进');
+    await pushSession(B.ctx, 's', bb);
+    await pullSession(B.ctx, 's', bb, await headOf(b, 's'));
+    assert.deepEqual([...keys(bb)].sort(), ['a2', 'b-new', 'm1']);
   });
   test('上传失败后 pending_ops 下轮补传，且不重复', async () => {
     const b = new FakeBucket();

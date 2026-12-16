@@ -101,6 +101,7 @@ import {
   pushSession, pullSession, localCheck, knownEpoch, runGc, purgeLegacyTrash, migrateSession, cloudTranscript, LEGACY_TRASH_DAYS,
   type LogBucket, type LocalSession, type LogCtx, type PullResult, type MigrateOne,
 } from './sessionLogSync.ts';
+import { transcriptDiff, type SyncedDiff } from './syncedDiff.ts';
 import { isAdvancedOnly, findAdvancedBackups, vetBackupRecord, refusesProjectChange } from './advancedOnly.ts';
 import { listAttachedSessionIds } from './attachedList.ts';
 import { parseSkillDoc, describeSkill, kiroSkillTarget, backupsToPrune } from './skillDoc.ts';
@@ -8658,20 +8659,34 @@ function sessionBusyForSync(id: string, round?: SyncRound): boolean {
     || !!round?.abandoned || sessionDeleted(id);
 }
 
-/** 对话被同步改了之后：重建 history.md、按消息时间推最近活跃、让界面扔掉缓存重读。 */
-function afterLogApplied(id: string): void {
+/**
+ * 对话被同步改了之后：重建 history.md、按消息时间推最近活跃、让界面扔掉缓存重读。
+ * 会话忙（`before` = 写之前盘上那份）：执行器没断开，界面只把同步改到的那几条并进视图（`busy + synced`，见 renderer/syncedMerge.ts），
+ * 不整页重读、不动正在流式显示的回复；这一轮的后端上下文不追加这些消息。
+ */
+function afterLogApplied(id: string, before: string | null): void {
   try { refreshHistoryFile(id); } catch { /* 下次打开时会重建 */ }
   try { store.noteActivityFromTranscript(id); } catch { /* 不影响同步 */ }
-  mainWindow?.webContents.send('session:history-changed', { sessionId: id });
+  let synced: SyncedDiff | null = null;
+  if (before !== null) {
+    try { synced = transcriptDiff(before, fs.readFileSync(path.join(getSessionDir(id), 'transcript.jsonl'), 'utf-8')); } catch { /* 读不到：按原来的整份重读 */ }
+    if (synced) logger.info('s3', `log sid=${id} 会话忙：同步进来 ${synced.added.length} 条、改 ${synced.changed.length} 条、去掉 ${synced.removed.length} 条，这一轮的后端上下文不追加（下次重建历史时带上），界面只并进这几条`);
+  }
+  mainWindow?.webContents.send('session:history-changed', synced ? { sessionId: id, busy: true, synced } : { sessionId: id });
 }
 
 /**
- * 增量同步看到的本机这条会话：只读写 transcript.jsonl。**改写**（截断 / 替换 / 插队）前断开执行器、原来那份进本机回收站
+ * 增量同步看到的本机这条会话：只读写 transcript.jsonl。**改写**（截断 / 替换 / 插队）前断开执行器（会话忙的不断开）、原来那份进本机回收站
  * （同今天的合并 / 重跑）；**纯追加**不断开执行器。删了的会话一律不写（免得把目录重新建出来）。
  */
 function logLocal(id: string, shared: boolean, round?: SyncRound): LocalSession {
   const file = path.join(getSessionDir(id), 'transcript.jsonl');
   const guard = (): void => { if (sessionDeleted(id)) throw new Error(`session ${id} was deleted`); round?.check(); };
+  /* 会话忙 → 写之前盘上那份（没有文件 = ''），给 afterLogApplied 算同步改到了哪几条；不忙 → null */
+  const busyBefore = (): string | null => {
+    if (!sessionBusyForSync(id)) return null;
+    try { return fs.readFileSync(file, 'utf-8'); } catch { return ''; }
+  };
   return {
     shared,
     stat: () => { try { const st = fs.statSync(file); return { size: st.size, mtime: Math.floor(st.mtimeMs) }; } catch { return null; } },
@@ -8679,24 +8694,31 @@ function logLocal(id: string, shared: boolean, round?: SyncRound): LocalSession 
     isBusy: () => sessionBusyForSync(id, round),
     append: (lines) => {
       guard();
+      const before = busyBefore();
       let tail = '';
       try {
         const fd = fs.openSync(file, 'r');
         try { const st = fs.fstatSync(fd); if (st.size) { const b = Buffer.alloc(1); fs.readSync(fd, b, 0, 1, st.size - 1); tail = b.toString(); } } finally { fs.closeSync(fd); }
       } catch { /* 没有文件 */ }
       fs.appendFileSync(file, `${tail && tail !== '\n' ? '\n' : ''}${lines.join('\n')}\n`);
-      afterLogApplied(id);
+      afterLogApplied(id, before);
     },
     rewrite: (text, why) => {
       guard();
-      if (sessionClients.has(id)) detachExecutor(id);
+      /*
+        **正在跑一轮的不断开执行器**（照常合并，2026-12-16）：断开会把这一轮掐掉。这一轮的后端上下文不追加拉进来的消息，
+        下次重建历史时自然带上；这一轮的回复完成时照常追加在末尾。
+      */
+      const before = busyBefore();
+      if (before !== null) logger.info('s3', `log sid=${id} 会话忙（正在跑一轮 / 接上 / 换执行器）：改写本机 transcript，不断开执行器`);
+      else if (sessionClients.has(id)) detachExecutor(id);
       const bak = trashDirFor(KIROLEX_HOME, id);
       fs.mkdirSync(bak, { recursive: true });
       try { fs.copyFileSync(file, path.join(bak, `before-log-${why}-transcript.jsonl`)); } catch { /* 本地没有 */ }
       const tmp = `${file}.kirolex-${process.pid}.tmp`;
       fs.writeFileSync(tmp, text);
       fs.renameSync(tmp, file);
-      afterLogApplied(id);
+      afterLogApplied(id, before);
     },
   };
 }

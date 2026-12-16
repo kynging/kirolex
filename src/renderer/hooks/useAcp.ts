@@ -62,6 +62,7 @@ import { noteSessionLocally, unpinSessionLocally } from './useSessionNotice';
 import { adapterInstallStore, setAdapterInstallRunner, setEngineLoginRunner } from '../adapterInstallState';
 import { visibleProjects, projectMembershipKey } from '../projectVisibility';
 import { reconcileWithStore } from '../messageReconcile';
+import { mergeSyncedIntoLive, type SyncedDiff } from '../syncedMerge';
 import { engineLabel } from '../engineLabel';
 import { looksLikeSessionId } from '../../main/projectSanity.ts';
 import { initialProjects, initialSessions, seedProjectsFromSessions } from '../projectSeed.ts';
@@ -2348,8 +2349,29 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
     扔掉缓存；正在看的那条立刻按磁盘重读（switchSession 在没缓存时就是从 transcript 读）。
   */
   useEffect(() => {
-    const off = (window as any).kiroApi?.onSessionHistoryChanged?.((d: { sessionId: string }) => {
+    const off = (window as any).kiroApi?.onSessionHistoryChanged?.((d: { sessionId: string; busy?: boolean; synced?: SyncedDiff }) => {
       if (!d?.sessionId) return;
+      /*
+        **会话正在跑一轮时同步照常合并**（2026-12-16）：主进程没断开执行器，这里也不扔缓存、不重新 attach、不 switchSession
+        （那会清掉正在流式显示的回复和工具指示）—— 只把同步改到的那几条并进正在显示的那份（`syncedMerge.ts`）。
+        没加载过的（没缓存）不用管：打开时本来就从盘上读。
+      */
+      if (d.busy && d.synced) {
+        const sid = d.sessionId;
+        const synced = d.synced;
+        if (!messagesCacheRef.current.has(sid)) return;
+        void (async () => {
+          let transcript: unknown;
+          try { transcript = await window.kiroApi.readTranscript(sid); } catch { return; }
+          if (!Array.isArray(transcript)) return;
+          const disk = transcript.map(messageFromStored);
+          /* 读盘期间流式又更新过：updater 拿的是那一刻最新的那份 */
+          mutateSessionMessagesRef.current?.(sid, (prev) => mergeSyncedIntoLive(prev, disk, synced, { streaming: streamingIdsRef.current.has(sid) }));
+          /* 改动面板：按盘上那份补上同步进来的工具调用（rebuildFileChanges 保留界面上正在跑的那些） */
+          rebuildFileChanges(sid, disk, currentSessionRef.current === sid);
+        })();
+        return;
+      }
       messagesCacheRef.current.delete(d.sessionId);
       removeAttached(d.sessionId);
       if (currentSessionRef.current === d.sessionId) void switchSessionRef.current?.(d.sessionId);

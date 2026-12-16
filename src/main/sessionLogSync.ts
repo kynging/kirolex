@@ -48,7 +48,10 @@ export interface LocalSession {
   append(lines: string[]): void;
   /** 整份改写（调用方：断开执行器、原来那份先进本机回收站） */
   rewrite(text: string, why: string): void;
-  /** 正在跑一轮 / 正在接上 / 正在换执行器 —— 不动本机文件 */
+  /**
+   * 正在跑一轮 / 正在接上 / 正在换执行器。**不是推迟同步的理由**（2026-12-16「同步和会话应该是两回事」）：
+   * 忙的时候照常合并（只写一行日志）；真正防覆盖的是写入前紧挨着的 unchangedSince。改写时忙的会话不断开执行器（见 index.ts 的 logLocal）。
+   */
   isBusy(): boolean;
   /** 开了「在其他电脑上同步」：别的设备的改动要写进本机 */
   shared: boolean;
@@ -352,6 +355,11 @@ function unchangedSince(local: LocalSession, before: Entry[]): boolean {
   return !now.torn && sameEntries(now.entries, before);
 }
 
+/** 会话正在跑一轮时照常写本机（不推迟）：记一行，以后好确认。紧挨着写入之前调。 */
+function noteBusyMerge(ctx: LogCtx, id: string, local: LocalSession, n: number): void {
+  if (local.isBusy()) ctx.log('info', `log sid=${id} 应用 ${n} 条（会话忙，照常合并）`);
+}
+
 /** 把 pending_ops 作为本机下一块传上去。没有就什么都不做。返回传了几条 / 多少字节。 */
 export async function flushPending(ctx: LogCtx, id: string): Promise<{ ops: number; bytes: number; cut: number }> {
   const ops = ctx.db.pending(id);
@@ -602,7 +610,7 @@ function adopt(
 /**
  * **本机第一次在新格式下同步这条会话**：
  *   · 桶里没有快照指针 → 迁移：本机 + 桶里老的 transcript.jsonl 取全集生成第一个快照（下载回来比对通过才写指针），老文件移进回收站；
- *   · 有指针 → 接上：物化云上那份；开了跨电脑同步的，云上有、本机没有的行写进本机（空闲时，改写；忙就下轮）；
+ *   · 有指针 → 接上：物化云上那份；开了跨电脑同步的，云上有、本机没有的行写进本机（改写；会话忙也照常，下载期间本机又写了才下轮）；
  *     本机多出来的行留给下面的普通上传（作为操作传上去）。
  */
 export async function establish(ctx: LogCtx, id: string, local: LocalSession): Promise<PushResult> {
@@ -616,7 +624,6 @@ export async function establish(ctx: LogCtx, id: string, local: LocalSession): P
     const legacy = await ctx.bucket.get(lk.transcript);
     const legacyEntries = legacy ? transcriptEntries(legacy.body.toString('utf-8')).entries : null;
     const src = chooseMigrationSource(cur.entries, legacyEntries);
-    if (src.from !== 'local' && local.shared && local.isBusy()) return { ...res, deferred: 'busy (bucket has lines this device lacks)' };
     const w = await writeSnapshot(ctx, id, src.entries, {}, { ifNoneMatch: '*' }, null);
     if (!w.ok) {
       if (w.conflict) return establish(ctx, id, local);   // 别的设备刚迁移了：接上它的
@@ -628,10 +635,11 @@ export async function establish(ctx: LogCtx, id: string, local: LocalSession): P
     let caughtUp = true;
     if (src.from !== 'local' && local.shared) {
       /*
-        桶里有本机没有的行、又开了跨电脑同步：本机也补上（本机那份先进回收站）。等网络期间本机又写了 / 开始忙了 →
+        桶里有本机没有的行、又开了跨电脑同步：本机也补上（本机那份先进回收站；会话忙也照常补）。等网络期间本机又写了 →
         这次不改写（那样会盖掉刚写的），按本机现在这份建立，标成「还没对齐快照」，下一轮把本机的传上去之后再按云上那份对齐。
       */
-      if (!local.isBusy() && unchangedSince(local, cur.entries)) {
+      if (unchangedSince(local, cur.entries)) {
+        noteBusyMerge(ctx, id, local, w.entries.length - cur.entries.length);
         local.rewrite(entriesText(w.entries), 'migrate');
         stat = local.stat();
         rows = rowsOf(viewFromEntries(w.entries));
@@ -658,10 +666,10 @@ export async function establish(ctx: LogCtx, id: string, local: LocalSession): P
   const cutHere = (e: Entry): boolean => !cloudByKey.has(e.key) && !!cloud.cuts[e.key];
   const missingHere = cloud.view.filter((r) => !entries.some((e) => e.key === r.key));
   if (local.shared && (missingHere.length || entries.some(cutHere))) {
-    if (local.isBusy()) return { ...res, deferred: 'busy (cloud differs from this device)' };
-    /* 下载期间本机又写了：按旧那份算出来的合集会盖掉刚写的 —— 这次不接上，下一轮重来 */
+    /* 会话忙也照常接上；下载期间本机又写了：按旧那份算出来的合集会盖掉刚写的 —— 这次不接上，下一轮重来 */
     if (!unchangedSince(local, cur.entries)) return { ...res, deferred: 'local transcript changed while downloading' };
     entries = unionForSnapshot(entries.filter((e) => !cutHere(e)), cloud.view, new Set());
+    noteBusyMerge(ctx, id, local, missingHere.length);
     local.rewrite(entriesText(entries), 'join');
     stat = local.stat();
     entries = transcriptEntries(entriesText(entries)).entries;
@@ -751,12 +759,14 @@ export async function pullSession(
   res.added = a.added; res.replaced = a.replaced; res.cut = a.cut;
   const changed = a.added + a.replaced + a.cut > 0;
   if (changed) {
-    if (local.isBusy()) return { ...res, down: 0, added: 0, replaced: 0, cut: 0, deferred: 'session is busy' };
     /*
+      **会话忙也照常合并**（纯追加直接追加，要插到前面的整份改写）——这一轮的用户消息已经在盘上、传上去了（上面 sameEntries 核过），
+      回复完成时照常追加在末尾。
       **下载期间本机又写了**（这一轮结束了、新消息落了盘）：按下载前那份算出来的结果会把它盖掉 ——
       这次不应用、游标不动；下一轮先把本机新写的传上去，再拉。紧挨着写入核对（中间没有 await）。
     */
     if (!unchangedSince(local, cur.entries)) return { ...res, down: 0, added: 0, replaced: 0, cut: 0, deferred: 'local transcript changed while downloading' };
+    noteBusyMerge(ctx, id, local, a.added + a.replaced + a.cut);
     if (a.appendOnly) { local.append(a.appended.map((r) => r.line)); res.applied = 'append'; }
     else { local.rewrite(entriesText(a.view), 'pull'); res.applied = 'rewrite'; }
   }
@@ -800,8 +810,8 @@ async function rebaseFromCloud(ctx: LogCtx, id: string, local: LocalSession, loc
   /* 下载期间本机又写了：不对齐（会盖掉刚写的），什么都不记，下一轮先传本机的再来 */
   const same = unchangedSince(local, localEntries);
   if (!sameEntries(localEntries, cloud.view)) {
-    if (local.isBusy()) return { ...res, added: 0, replaced: 0, cut: 0, deferred: 'session is busy' };
     if (!same) return { ...res, added: 0, replaced: 0, cut: 0, deferred: 'local transcript changed while downloading' };
+    noteBusyMerge(ctx, id, local, res.added + res.replaced + res.cut);
     local.rewrite(entriesText(cloud.view), 'rebase');
     res.applied = 'rewrite';
     const after = readLocal(local);
