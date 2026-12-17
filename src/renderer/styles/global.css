@@ -11126,3 +11126,104 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .backup-enc-fail code, .backup-enc-alert code { overflow-wrap: anywhere; }
 .backup-enc-have-code summary { cursor: pointer; }
 .backup-enc-have-code .backup-enc-import { margin-top: 6px; }
+
+/*
+  ── 右侧预览：模型改文件时标出改了哪里（PreviewChangeLayer）+ 外部修改的提示条 ──
+  颜色全用主题变量（深色 / 浅色 / 高对比都跟着变）：新增 --success、修改 --warning、移动 --accent、删除 --error。
+  标记是叠在正文上的一层，不挡鼠标（只有删除那道红线能点开看原文）。系统「减少动态效果」时只高亮不做动画。
+*/
+.rv-toggle-bar:has(.pv-change-bar),
+.rv-toggle-bar:has(.pv-ext-banner) { flex-wrap: wrap; }
+.pv-change-slot { margin-left: auto; display: flex; align-items: center; min-width: 0; }
+.pv-change-slot:empty { display: none; }
+.pv-change-bar { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--text-secondary); }
+.pv-change-bar.pv-inline {
+  position: sticky; top: -10px; z-index: 6;
+  margin: -4px -14px 6px; padding: 4px 14px;
+  background: var(--bg-secondary); border-bottom: 1px solid var(--border);
+}
+.pv-change-text { color: var(--accent); font-weight: 600; white-space: nowrap; }
+.pv-change-pos { color: var(--text-muted); font-weight: 400; }
+.pv-change-held { color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-change-btn {
+  font: inherit; font-size: 11px; line-height: 1; padding: 2px 6px; border-radius: 4px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary);
+}
+.pv-change-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.pv-change-btn:disabled { opacity: .5; cursor: default; }
+.pv-change-host { position: relative; }
+.pv-marks { position: absolute; top: 0; left: 0; right: 0; height: 0; pointer-events: none; z-index: 2; }
+.pv-mark {
+  position: absolute; left: -8px; right: -4px; border-left: 3px solid var(--success); border-radius: 2px;
+  --pv-tint: color-mix(in srgb, var(--success) 24%, transparent);
+}
+/* 底色渐隐动的是 background-color（不是 opacity）：合成层上的 opacity 动画在截图 / 软件渲染下会直接跳到终点 */
+.pv-mark::after {
+  content: ''; position: absolute; inset: 0;
+  background-color: var(--pv-tint);
+  animation: pv-tint 2.1s ease-out forwards;
+}
+.pv-mark.pv-mod { border-left-color: var(--warning); --pv-tint: color-mix(in srgb, var(--warning) 28%, transparent); }
+.pv-mark.pv-move { border-left-style: dashed; border-left-color: var(--accent); --pv-tint: color-mix(in srgb, var(--accent) 22%, transparent); }
+.pv-mark.current { outline: 1px solid color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: 1px; }
+/* 新增那一段「淡入」：先盖一层和面板同色的底，再把它淡掉 */
+.pv-reveal { position: absolute; top: 0; bottom: 0; left: 0; right: 0; background: var(--bg-secondary); animation: pv-reveal .45s ease-out forwards; }
+@keyframes pv-tint { 0%, 70% { background-color: var(--pv-tint); } 100% { background-color: transparent; } }
+@keyframes pv-reveal { from { opacity: 1; } to { opacity: 0; } }
+.pv-del { position: absolute; left: -8px; right: -4px; height: 0; }
+.pv-del-line {
+  position: absolute; left: 0; right: 0; top: -4px; height: 8px; padding: 0; border: 0;
+  background: transparent; cursor: pointer; pointer-events: auto; transition: right .4s ease;
+}
+.pv-del-line::before { content: ''; position: absolute; left: 0; right: 0; top: 3px; height: 2px; border-radius: 1px; background: var(--error); }
+.pv-del.shrunk .pv-del-line { right: calc(100% - 28px); }
+.pv-del.current .pv-del-line::before { height: 3px; }
+.pv-del-pop {
+  position: absolute; top: 6px; left: 8px; right: 8px; z-index: 3; pointer-events: auto;
+  max-height: 240px; overflow: auto; border-radius: 6px;
+  border: 1px solid var(--error); background: var(--bg-primary); box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+}
+.pv-del-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px;
+  font-size: 11px; color: var(--error); border-bottom: 1px solid var(--border);
+}
+.pv-del-pop pre {
+  margin: 0; padding: 6px 8px; font-family: var(--mono-font, monospace); font-size: 11px;
+  white-space: pre-wrap; word-break: break-word; color: var(--text-secondary);
+}
+.pv-move-from { position: absolute; left: -8px; width: 40px; height: 0; border-top: 2px dashed var(--accent); }
+@media (prefers-reduced-motion: reduce) {
+  .pv-reveal { display: none; }
+  /* 只高亮不做动画：底色原样停一会儿，然后直接撤掉（step-end，中间没有渐变） */
+  .pv-mark::after { animation: pv-tint-hold 1.6s step-end forwards; }
+  .pv-del-line { transition: none; }
+}
+@keyframes pv-tint-hold { from { background-color: var(--pv-tint); } to { background-color: transparent; } }
+.pv-ext-banner {
+  flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin: 2px 0; padding: 5px 8px; border-radius: 6px; font-size: 11px; color: var(--text-primary);
+  border: 1px solid color-mix(in srgb, var(--warning) 60%, transparent);
+  background: color-mix(in srgb, var(--warning) 14%, var(--bg-secondary));
+}
+.pv-ext-text { font-weight: 600; }
+.pv-ext-btn {
+  font: inherit; font-size: 11px; padding: 2px 9px; border-radius: 5px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-primary);
+}
+.pv-ext-btn.primary { border-color: var(--accent); color: var(--accent); }
+.pv-ext-btn:hover { border-color: var(--accent); }
+.pv-ext-drafts { flex-basis: 100%; color: var(--text-secondary); line-height: 1.45; }
+/* PPT / PDF：变了的页 —— 角标 + 闪一下（两个同样的动画名按批次交替，同一页再变也会再闪）；顶部条列页号 */
+.pv-page-bar { flex: none; flex-wrap: wrap; padding: 4px 2px 6px; max-height: 76px; overflow-y: auto; }
+.pv-page-badge {
+  position: absolute; top: 6px; left: 6px; z-index: 2; pointer-events: none;
+  font-size: 10px; font-weight: 600; line-height: 1; padding: 3px 6px; border-radius: 4px;
+  color: var(--bg-primary); background: var(--accent);
+}
+.rv-pdf-cell.pv-flash-0 { animation: pv-page-flash-0 1.4s ease-out 1; }
+.rv-pdf-cell.pv-flash-1 { animation: pv-page-flash-1 1.4s ease-out 1; }
+@keyframes pv-page-flash-0 { 0%, 30% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes pv-page-flash-1 { 0%, 30% { box-shadow: 0 0 0 3px var(--accent); } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .rv-pdf-cell.pv-flash-0, .rv-pdf-cell.pv-flash-1 { animation: none; box-shadow: 0 0 0 2px var(--accent); }
+}

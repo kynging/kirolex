@@ -37,6 +37,9 @@ import { MODEL_LIST_WARMUP_DELAY_MS, AGENTS_CACHE_KEY, shouldReplaceModelCache }
 import { SkillDialog } from './components/SkillDialog';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ReviewPane, isDeckPath, moveReviewMarks } from './components/ReviewPane';
+import { PreviewChangeLayer } from './components/PreviewChangeLayer';
+import { previewTooLarge } from './previewChanges';
+import { FileEventCoalescer, fileChangeAction, loadedVersionAction, normalizeExternalMode, pendingMarksIn, REVIEW_MARKS_KEY, type ExternalChangeMode, type FileChangeOrigin } from './externalChange';
 import { PreviewFind } from './components/PreviewFind';
 import { findOwner, isInPreview, previewSearchable } from './previewFind';
 import { scrollHostOf, restoreScroll } from './tabScroll';
@@ -416,6 +419,13 @@ declare global {
         /** 远程会话那台机器上的文件（本机没有，经 ssh 读的） */
         remote?: boolean;
         remoteHost?: string;
+        /** 原文件的大小和修改时间（预览可能只读了前 512KB）—— 判断要不要逐处标改动（`previewTooLarge`） */
+        size?: number;
+        mtimeMs?: number;
+        /** 读进来的正是哪一版（整份文件的内容哈希）—— 和「KiroLex 写的那一版」核对（`loadedVersionAction`） */
+        versionHash?: string | null;
+        /** 截断了的预览（512KB～2MB）的整份正文，给 diff 用 */
+        fullText?: string | null;
       }>;
       /** 远程会话落在远端的文件 → 复制进这条会话的本机文件夹，回本机路径 */
       copyRemoteToLocal?: (sessionId: string, remotePath: string) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>;
@@ -495,7 +505,7 @@ declare global {
       loopHoldForSwitch?: (sessionId: string) => Promise<{ ok: boolean }>;
       /** Watch exactly these files for on-disk edits, replacing the previous set. */
       workspaceWatchFiles?: (sessionId: string | null | undefined, paths: string[]) => Promise<{ ok: boolean; watching: number; dirs: number }>;
-      onWorkspaceFileChanged?: (callback: (data: { path: string; exists: boolean; mtimeMs: number }) => void) => () => void;
+      onWorkspaceFileChanged?: (callback: (data: { path: string; exists: boolean; mtimeMs: number; origin?: 'kirolex' | 'external'; hash?: string }) => void) => () => void;
       pathExists: (filePath: string, sessionId?: string) => Promise<boolean>;
       pathInfo?: (filePath: string, sessionId?: string) => Promise<{ exists: boolean; isDir?: boolean; remoteHost?: string }>;
       /** Session-independent image read for attachment thumbnails; null when the
@@ -830,6 +840,11 @@ export interface Settings {
    * 现成的（settings 是 React state，一变整棵树重渲染），而语言正是渲染输入。
    */
   language: Lang;
+  /**
+   * 右侧预览里的文件**在 KiroLex 外**被改了（别的编辑器、外部程序、git 切换）怎么办：`prompt`（默认）= 标签顶上出提示条让你选；
+   * `reload` = 自动重新加载 —— 这份文件上有没提交的批注 / 草稿时仍然先问。KiroLex 自己的写入不看这一项，总是直接更新。
+   */
+  externalFileChange?: ExternalChangeMode;
 }
 
 export type SplitGrid = '1x1' | '1x2' | '2x1' | '2x2';
@@ -846,7 +861,7 @@ export const SPLIT_GRIDS: Record<SplitGrid, { rows: number; cols: number; capaci
   // grids fall back to 2x2 (see loadSettings).
 };
 
-const DEFAULT_SETTINGS: Settings = { fontSize: 12, uiZoom: UI_ZOOM_DEFAULT, fontFamily: '', monoFontFamily: '', theme: 'dark', contrast: 'standard', accentColor: '', themeDark: 'kirolex-dark', themeLight: 'kirolex-light', syncAppearance: true, mergeQueuedMessages: false, autoCompactContext: false, autoCompactPct: AUTO_COMPACT_DEFAULT_PCT, toolOutputKb: TOOL_OUTPUT_DEFAULT_KB, memoryFullEveryTurn: false, memoryFullInterval: MEMORY_FULL_INTERVAL_DEFAULT, autoFoldThinking: false, autoFoldTools: true, recoverInterruptedTurns: true, autoRetryMax: 10, restoreUiState: true, engineAccents: true, splitGrid: '1x2', language: 'zh' };
+const DEFAULT_SETTINGS: Settings = { fontSize: 12, uiZoom: UI_ZOOM_DEFAULT, fontFamily: '', monoFontFamily: '', theme: 'dark', contrast: 'standard', accentColor: '', themeDark: 'kirolex-dark', themeLight: 'kirolex-light', syncAppearance: true, mergeQueuedMessages: false, autoCompactContext: false, autoCompactPct: AUTO_COMPACT_DEFAULT_PCT, toolOutputKb: TOOL_OUTPUT_DEFAULT_KB, memoryFullEveryTurn: false, memoryFullInterval: MEMORY_FULL_INTERVAL_DEFAULT, autoFoldThinking: false, autoFoldTools: true, recoverInterruptedTurns: true, autoRetryMax: 10, restoreUiState: true, engineAccents: true, splitGrid: '1x2', externalFileChange: 'prompt', language: 'zh' };
 
 /** One open file in the viewer. Content and view state live PER TAB so switching
  *  back restores exactly what you were looking at. */
@@ -892,6 +907,16 @@ export interface FileTab {
   changedAt?: number;
   /** 重启后开回来、还没读过盘的标签（内容空着）—— 切到它时才读（见 `restoreSessionTabs`） */
   unread?: boolean;
+  /**
+   * 文件在 **KiroLex 外**被改了、还没重新加载（什么时候发现的）—— 标签顶上出提示条「重新加载 / 忽略」，正文先留着旧的。
+   * KiroLex 自己的写入不走这里（直接更新 + 标改动，见 `externalChange.ts` / `main/writeOrigin.ts`）。重新读一次就清掉。
+   */
+  external?: number;
+  /** 原文件多大 / 最后修改时间（`workspace:read` 给的；预览只读了前 512KB 时靠它们判断大文件变没变） */
+  size?: number;
+  mtimeMs?: number;
+  /** 预览被截断（>512KB）但原文件不超过 2MB 时的整份正文 —— 只给「改了哪里」做 diff 用，显示的仍是 `content` */
+  fullText?: string | null;
 }
 /** Cap: an image tab holds a base64 data URL (up to 25 MB each), so unbounded tabs
  *  would balloon renderer memory. Oldest non-active tab is evicted first. **每条会话各算各的**（见 `addSessionTab`）。 */
@@ -1056,6 +1081,7 @@ function loadSettings(): Settings {
       merged.toolOutputKb = normalizeToolOutputKb(merged.toolOutputKb);
       merged.memoryFullEveryTurn = merged.memoryFullEveryTurn === true;
       merged.memoryFullInterval = normalizeMemoryFullInterval(merged.memoryFullInterval);
+      merged.externalFileChange = normalizeExternalMode(merged.externalFileChange);
       return merged;
     }
   } catch {}
@@ -1663,6 +1689,8 @@ const App: React.FC = () => {
   const fileScrollRef = useRef<Record<string, number>>({});   // tabId -> scrollTop
   /** 正在把某个标签滚回原处（见 `restoreScroll`）—— 那期间程序自己滚出来的位置不算数，别记进 `fileScrollRef`。 */
   const scrollRestoreStopRef = useRef<(() => void) | null>(null);
+  /** 标签 id → 主进程判成 KiroLex 写的那一版的内容哈希；下一次读这个标签时核对（`refreshFileTab`），读完就清掉 */
+  const verifyHashRef = useRef<Record<string, string>>({});
   /** 开回上次的标签之后推一下：当前标签可能没变（id 一样），但它的位置刚从存档里填进来，得再滚一次。 */
   const [scrollRestoreTick, setScrollRestoreTick] = useState(0);
   /** 滚动停下几百毫秒才写盘（见 `persistOpenTabs`）—— 每滚一下都写 ui-state 是白花的磁盘。 */
@@ -1736,6 +1764,9 @@ const App: React.FC = () => {
     };
   }, []);
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  /** 文件变化的监听只挂一次（见 `onWorkspaceFileChanged` 那段），从 ref 读此刻的设置 */
+  const externalModeRef = useRef<ExternalChangeMode>('prompt');
+  externalModeRef.current = normalizeExternalMode(settings.externalFileChange);
   // App 自己在 <LangProvider> 外面（它就是那个 Provider 的父组件），useT() 在这里只会拿到默认的中文 ——
   // 所以 App 里的文案直接按 settings.language 取。身份随语言变，进了 useMemo/useCallback 依赖也会跟着重算。
   const t = useMemo(
@@ -2774,15 +2805,27 @@ const App: React.FC = () => {
    *  was out of date. `raw` and the scroll position are preserved deliberately -- a
    *  refresh must not throw away the rendered/source choice or jump to the top. */
   const refreshFileTab = useCallback(async (tabId: string, filePath: string) => {
+    /* 这次读是「KiroLex 写了这一版」触发的：读回来的必须正是那一版，否则留着旧预览、按外部修改提示（见 loadedVersionAction） */
+    const expectVersion = verifyHashRef.current[tabId];
+    delete verifyHashRef.current[tabId];
     try {
       /* 以这个标签页的主人会话去读 —— 和打开时同一个身份（review 写回的白名单按它记，见 `ownerSessionId`） */
       const owner = fileTabsRef.current.find((t) => t.id === tabId)?.ownerSessionId;
       const result = await window.kiroApi.workspaceRead(owner || currentSessionId, filePath);
+      if (loadedVersionAction({
+        expected: expectVersion, loaded: result?.versionHash, mode: externalModeRef.current,
+        pendingMarks: pendingMarksIn(restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY), owner, filePath),
+      }) === 'prompt') {
+        setFileTabs((prev) => prev.map((x) => (x.id === tabId ? { ...x, external: Date.now(), stale: false } : x)));
+        return;
+      }
       setFileTabs((prev) => prev.map((t) => (t.id === tabId
         ? { ...t, ...result, raw: t.raw, stale: false, gone: false, unread: false }
         : t)));
       /* 再推一下 `changedAt`：deck 的预览靠它重取 PDF 和讲稿（文本那侧用的是 content，这一项对它无害） */
       setFileTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, changedAt: Date.now() } : t)));
+      /* 「在 KiroLex 外被修改了」的提示条也一并收起：读进来的就是盘上此刻的那一份 */
+      setFileTabs((prev) => prev.map((t) => (t.id === tabId && t.external ? { ...t, external: undefined } : t)));
     } catch (err: any) {
       // Do NOT wipe the content: an unreadable file (mid-write, permissions) is a
       // reason to flag the tab, not to lose what the user was reading.
@@ -2804,7 +2847,7 @@ const App: React.FC = () => {
 
   // Apply a disk change: refresh the visible tab immediately, mark the others stale.
   useEffect(() => {
-    const off = window.kiroApi.onWorkspaceFileChanged?.(({ path: changed, exists }) => {
+    const apply = ({ path: changed, exists, origin, hash }: { path: string; exists: boolean; origin?: FileChangeOrigin; hash?: string }) => {
       /* 同一个文件可能在好几条会话里各开着一个标签：都要标 */
       const hits = fileTabsRef.current.filter((t) => t.path === changed);
       if (!hits.length) return;
@@ -2813,12 +2856,31 @@ const App: React.FC = () => {
         setFileTabs((prev) => prev.map((t) => (ids.has(t.id) ? { ...t, gone: true } : t)));
         return;
       }
+      /*
+        **外部改的不自动重载**（主进程按内容哈希判的来源，见 main/writeOrigin.ts）：标签顶上出提示条，正文先留着旧的。
+        设置成自动重新加载时照样直接读 —— 但这份文件上有没提交的批注 / 草稿时总是先问（`fileChangeAction`）。
+      */
+      const marks = restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY);
+      const held = new Set(hits.filter((hit) => fileChangeAction({
+        origin, mode: externalModeRef.current, pendingMarks: pendingMarksIn(marks, hit.ownerSessionId, hit.path),
+      }) === 'prompt').map((hit) => hit.id));
+      if (held.size) {
+        const at = Date.now();
+        setFileTabs((prev) => prev.map((t) => (held.has(t.id) ? { ...t, external: at, stale: false } : t)));
+      }
       for (const hit of hits) {
+        /* 判成 KiroLex 写的：记下那一版的哈希，真读盘时核对（这中间被外面又改了就不换上，见 refreshFileTab） */
+        if (!held.has(hit.id) && origin === 'kirolex' && hash) verifyHashRef.current[hit.id] = hash;
+        else delete verifyHashRef.current[hit.id];
+        if (held.has(hit.id)) continue;
         if (hit.id === activeFileTabIdRef.current) void refreshFileTab(hit.id, hit.path);
         else setFileTabs((prev) => prev.map((t) => (t.id === hit.id ? { ...t, stale: true } : t)));
       }
-    });
-    return () => { off?.(); };
+    };
+    /* 模型连着写几次（流式）：~500ms 内的变化合成一次，最后一次说了算 —— 每次都重读、重标改动会一直闪 */
+    const coalesce = new FileEventCoalescer<{ path: string; exists: boolean; origin?: FileChangeOrigin; hash?: string }>((_key, ev) => apply(ev));
+    const off = window.kiroApi.onWorkspaceFileChanged?.((ev) => coalesce.push(ev.path, ev));
+    return () => { off?.(); coalesce.dispose(); };
   }, [refreshFileTab]);
 
   // A tab that changed while hidden is re-read the moment it becomes visible.
@@ -5118,6 +5180,27 @@ const App: React.FC = () => {
   });
   const sidebarHidden = sidebarCollapsed || autoFold.sidebar;
   const previewHidden = fileViewerHidden || autoFold.preview;
+  /** 「在 KiroLex 外被修改了」提示条：重新加载 / 忽略；这份文件上有没提交的批注 / 草稿时写明重新加载会怎样（不静默动草稿） */
+  const externalBanner = fileViewer?.external ? (() => {
+    const tab = fileViewer;
+    const drafts = pendingMarksIn(restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY), tab.ownerSessionId, tab.path);
+    return (
+      <div className="pv-ext-banner" role="alert">
+        <span className="pv-ext-text">{t('This file was changed outside KiroLex')}</span>
+        <button type="button" className="pv-ext-btn primary" onClick={() => void refreshFileTab(tab.id, tab.path)}>{t('Reload')}</button>
+        <button type="button" className="pv-ext-btn" onClick={() => setFileTabs((prev) => prev.map((x) => (x.id === tab.id ? { ...x, external: undefined } : x)))}>{t('Ignore')}</button>
+        {drafts > 0 && (
+          <div className="pv-ext-drafts">
+            {t('This file still has {n} unsubmitted comments / drafts. Reloading does not delete them, but they are attached by line number: if the outside change edited or moved those lines, a draft can end up on a different line, or be dropped the next time comments are opened because its line no longer matches. Ignore keeps the old text and the drafts as they are.', { n: drafts })}
+          </div>
+        )}
+      </div>
+    );
+  })() : null;
+  /** 「本次改了 N 处」顶部条挂在 💬 / 原文 那一行里（那一行不在时 PreviewChangeLayer 自己钉在正文上方） */
+  const [changeSlot, setChangeSlot] = useState<HTMLDivElement | null>(null);
+  /** 改动落地自动跳过去之前，停掉还在进行的「滚回上次位置」（见 `restoreScroll`），免得两边抢 */
+  const stopScrollRestore = useCallback(() => { scrollRestoreStopRef.current?.(); }, []);
   const previewOwnsFind = findOwner({ previewShown: !!fileViewer && !previewHidden, focusInPreview }) === 'preview';
   const fileViewerMax = filePanelMax({ winWidth, sidebarShownWidth: sidebarHidden ? 0 : sidebarWidth, chatMin: CHAT_MIN_WIDTH, panelMin: FILE_PANEL_MIN });
   const fileViewerShown = Math.min(fileViewerWidth, fileViewerMax);
@@ -5890,6 +5973,8 @@ const App: React.FC = () => {
                        切到原文时批注按钮收起，原文按钮还在，好切回去。 */
                     const canComment = isReviewableText(fileViewer.path) && !fileViewerRaw && !fileViewer.truncated;
                     const canRaw = isMarkdownPath(fileViewer.path) || !!viewerLangFor(fileViewer.path);
+                    /* 这一行没有按钮时，外部修改的提示条自己占一行 */
+                    if (!canComment && !canRaw && externalBanner) return <div className="rv-toggle-bar pv-ext-only">{externalBanner}</div>;
                     if (!canComment && !canRaw) return null;
                     return (
                       <div className="rv-toggle-bar">
@@ -5913,9 +5998,14 @@ const App: React.FC = () => {
                             onClick={() => setActiveTabRaw(!fileViewerRaw)}
                           >{fileViewerRaw ? t('◉ Rendered') : t('◎ Raw')}</button>
                         )}
+                        <div className="pv-change-slot" ref={setChangeSlot} />
+                        {externalBanner}
                       </div>
                     );
                   })()}
+                  {(isDeckPath(fileViewer.path) || fileViewer.image || fileViewer.binary) && externalBanner && (
+                    <div className="rv-toggle-bar pv-ext-only">{externalBanner}</div>
+                  )}
                   <div className="workspace-viewer-path" title={fileViewer.path}>{fileViewer.path}</div>
                   {/*
                     **远端的文件不是交付位置** ——「远程会话里，用户需要的文件一律落在本机」。
@@ -6000,25 +6090,45 @@ const App: React.FC = () => {
                           onSubmit={fileViewer.ownerSessionId ? (prompt: string) => {
                             void handleSendMessage(prompt, undefined, fileViewer.ownerSessionId);
                           } : undefined}
+                          /* 批注模式也标出这次改了哪里（按每块的行号定位）；写批注时不自动跳，只在顶部提示 */
+                          changeLayer={(list) => (
+                            <PreviewChangeLayer tabId={fileViewer.id} text={fileViewer.content} mode="md" variant="review"
+                              changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                              {list}
+                            </PreviewChangeLayer>
+                          )}
                         />
                       ) : isMarkdownPath(fileViewer.path) && !fileViewerRaw ? (
                         <div className="workspace-viewer-md">
-                          <MarkdownView content={fileViewer.content} />
+                          {/* 模型改了这份文件：标出改了哪里（按块上的源文件行号定位，见 PreviewChangeLayer） */}
+                          <PreviewChangeLayer tabId={fileViewer.id} text={fileViewer.content} mode="md" variant="md"
+                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                            <MarkdownView content={fileViewer.content} sourceLines />
+                          </PreviewChangeLayer>
                         </div>
                       ) : (() => {
                         const hl = fileViewerRaw ? null : highlightForViewer(fileViewer.path, fileViewer.content);
-                        if (!hl) return <pre className="workspace-viewer-content">{fileViewer.content}</pre>;
+                        /* 代码 / 纯文本同样标改动；按显示出来的那份正文比（美化过的 JSON 比美化后的） */
+                        const layered = (variant: string, text: string, node: React.ReactNode) => (
+                          <PreviewChangeLayer tabId={fileViewer.id} text={text} mode="text" variant={variant}
+                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                            {node}
+                          </PreviewChangeLayer>
+                        );
+                        if (!hl) return layered('plain', fileViewer.content, <pre className="workspace-viewer-content">{fileViewer.content}</pre>);
                         return (
                           <>
                             {hl.prettified && (
                               <div className="workspace-hint">{t('Formatted for display (the file itself is minified JSON). Click “Raw” to see it unformatted.')}</div>
                             )}
-                            <pre className="workspace-viewer-content hljs">
-                              <code
-                                className={`language-${hl.lang}`}
-                                dangerouslySetInnerHTML={{ __html: hl.html }}
-                              />
-                            </pre>
+                            {layered(hl.prettified ? 'pretty' : 'code', hl.prettified ? (prettyJson(fileViewer.content) ?? fileViewer.content) : fileViewer.content, (
+                              <pre className="workspace-viewer-content hljs">
+                                <code
+                                  className={`language-${hl.lang}`}
+                                  dangerouslySetInnerHTML={{ __html: hl.html }}
+                                />
+                              </pre>
+                            ))}
                           </>
                         );
                       })()}

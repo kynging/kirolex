@@ -165,6 +165,8 @@ import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayW
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
 import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
 import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
+import { OriginTextCache, WriteLedger, contentHash, editCandidates, hashAndReadStreaming, pathKey, toolEdits } from './writeOrigin.ts';
+import { writeViaCopy } from './scriptedWrite.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
 import { createControlServer, type ControlServer, type ControlSessionAccess, type ControlSendResult } from './controlServer.ts';
@@ -254,6 +256,88 @@ process.env.ELECTRON_DISABLE_SECURITY_WARNINGS = 'true';
 if (process.platform === 'win32') app.setAppUserModelId('com.kirolex.app');
 
 let mainWindow: BrowserWindow | null = null;
+
+/**
+ * **右侧预览里文件变了 —— 是 KiroLex 写的还是外面改的**（判据在 `writeOrigin.ts`，只看内容哈希）。
+ * KiroLex 自己写盘前记下要写的内容的哈希（`noteKirolexWrite`）；模型的写文件工具按工具调用里带的改动、
+ * 对着写之前那一版正文算出写完的样子再记哈希（`noteToolWriteOrigin`）。预览的 watcher（`viewerChanged`）
+ * 读出盘上内容一比：对得上 = KiroLex（直接更新 + 标改动），对不上 = 外部修改（出提示条）。
+ */
+const writeLedger = new WriteLedger();
+/** 不超过这么大的同步读完算哈希；更大的流式异步算（`originHashOf`）—— 来源判断不看文件大小 */
+const ORIGIN_HASH_MAX_BYTES = 8 * 1024 * 1024;
+/**
+ * 预览盯着的文件最近两版正文 —— 模型的 Edit 只给「哪段换成哪段」，要对着写之前那一版算。**大文件也留**（单份 64MB 以内，
+ * 总量 256MB，见 `OriginTextCache`）：大文件只是不做逐行 diff，模型改它照样要认得出来、直接更新。
+ */
+const ORIGIN_TEXT_MAX_BYTES = 64 * 1024 * 1024;
+const originTexts = new OriginTextCache({ perFileMax: ORIGIN_TEXT_MAX_BYTES });
+function rememberOriginText(file: string, text: string): void { originTexts.remember(file, text); }
+/** 读出这份文件算哈希（顺手记下正文）；读不到 / 超过同步上限给 null（大文件走 `originHashOf`） */
+function hashFileForOrigin(file: string): string | null {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > ORIGIN_HASH_MAX_BYTES) return null;
+    const buf = fs.readFileSync(file);
+    if (buf.length <= ORIGIN_TEXT_MAX_BYTES) rememberOriginText(file, buf.toString('utf-8'));
+    return contentHash(buf);
+  } catch { return null; }
+}
+/** KiroLex 要把这份内容写进这份文件（写之前调） */
+function noteKirolexWrite(file: string, content: string | Buffer): void {
+  try { writeLedger.expect(file, contentHash(content)); } catch { /* 记不上只是少一次动画，不挡写盘 */ }
+}
+/** watcher 用的哈希：多大的文件都算（大的流式读，不卡主进程）；读不到给 null */
+function originHashOf(file: string): Promise<string | null> {
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return Promise.resolve(null);
+    if (st.size <= ORIGIN_HASH_MAX_BYTES) return Promise.resolve(hashFileForOrigin(file));
+  } catch { return Promise.resolve(null); }
+  /* 大文件：流式算哈希，顺手留下正文（模型下一次局部修改要对着它算） */
+  return hashAndReadStreaming(file, ORIGIN_TEXT_MAX_BYTES).then((r) => {
+    if (r?.text !== null && r?.text !== undefined) rememberOriginText(file, r.text);
+    return r ? r.hash : null;
+  });
+}
+/**
+ * KiroLex 自己跑一段改这份文件的脚本（python-pptx 改讲稿 / 版面）：脚本改的是**工作副本**，跑完先登记副本内容的哈希、
+ * 再把副本内容原地写回目标（链接照旧，`scriptedWrite.ts`）—— 脚本跑着的时候别人存的那一版不会被当成 KiroLex 写的。
+ */
+function kirolexWriting<T>(file: string, run: (workPath: string) => Promise<T>): Promise<T> {
+  return writeViaCopy(file, run, (target, hash) => writeLedger.expect(target, hash));
+}
+/**
+ * 一次工具调用的更新：认出它要写的内容（diff / rawInput，见 `toolEdits`），对着写之前的正文
+ * （此刻盘上的、预览最近读到的两版 —— 工具更新和 watcher 谁先到不一定）算出写完的样子，记下哈希。
+ * 跑命令（execute）认不出写了什么，不记 —— 它造成的变化按外部修改提示。
+ */
+/** 每次工具调用第一条更新什么时候到的 —— 这次写入从那时开始（`WriteLedger.expect` 的 `since`：晚到的完成通知说的是哪一次写） */
+const toolCallFirstSeen = new Map<string, number>();
+function noteToolWriteOrigin(callKey: string, call: { diffs?: Array<{ path?: string; oldText?: string | null; newText?: string }> }, rawInput: unknown, cwd: string): void {
+  try {
+    /* 每条更新都记（不只是带着改动内容的）：内容可能只在晚到的完成通知里，那时这次写入早就开始了 */
+    if (!toolCallFirstSeen.has(callKey)) {
+      toolCallFirstSeen.set(callKey, Date.now());
+      while (toolCallFirstSeen.size > 500) toolCallFirstSeen.delete(toolCallFirstSeen.keys().next().value as string);
+    }
+    /* 一次调用对同一份文件只登记一张凭证（diff 和 rawInput 说的是同一次写；后面几条更新合进来，消费过就不再登记，见 WriteLedger） */
+    const byPath = new Map<string, { path: string; hashes: Set<string> }>();
+    for (const edit of toolEdits({ diffs: call.diffs, rawInput, cwd })) {
+      const pres: string[] = originTexts.get(edit.path);
+      try {
+        const st = fs.statSync(edit.path);
+        if (st.isFile() && st.size <= ORIGIN_TEXT_MAX_BYTES) pres.unshift(fs.readFileSync(edit.path, 'utf-8'));
+      } catch { pres.unshift(''); /* 还没有这份文件：新建 */ }
+      const slot = byPath.get(pathKey(edit.path)) || { path: edit.path, hashes: new Set<string>() };
+      for (const text of editCandidates(pres, edit)) slot.hashes.add(contentHash(text));
+      byPath.set(pathKey(edit.path), slot);
+    }
+    if (!byPath.size) return;
+    const since = toolCallFirstSeen.get(callKey);
+    for (const [k, slot] of byPath) writeLedger.expect(slot.path, [...slot.hashes], `${callKey}|${k}`, since);
+  } catch { /* 认不出就当外部修改提示，不影响工具调用本身 */ }
+}
 let splashWindow: BrowserWindow | null = null;
 // True only once the renderer has completed its gated reveal (hydration + eager
 // attach) via acp:reveal -> showMainWindow(). Until then, OS-driven show paths
@@ -3594,6 +3678,7 @@ function ensureLocalMcpServer(): Promise<LocalMcpServer> {
   localMcpStarting = startLocalMcp({
     log: (level, message) => logger[level]('localmcp', message),
     notice: (sid, text) => sessionNotice(sid, text),
+    willWrite: (file, content) => noteKirolexWrite(file, content),
     browser: {
       enabled: () => localBrowser().enabled(),
       call: (name, args, sid) => localBrowser().tools.call(name, args, sid),
@@ -11332,6 +11417,8 @@ function wireSession(sessionId: string, entry: SessionEntry) {
         }
         /* kiro 原生子代理的调用多记：谁做的（childSessionId）、工具名 + 主要参数、起止时间（`subagentCallFields`） */
         Object.assign(next, subagentCallFields(entry, data, previous, status));
+        /* 右侧预览：记下这次调用写完之后文件应有内容的哈希（对得上才算 KiroLex 写的）；远程会话的工作目录不在本机，只认绝对路径 */
+        noteToolWriteOrigin(`${sessionId}:${toolCallId}`, { diffs }, u?.rawInput, remoteHost ? '' : String(entry.cwd || ''));
         // Outstanding-tool bookkeeping for wedge detection (see openToolCalls).
         // `lastUpdate` is rewritten on every update, so it measures STALENESS, not
         // age: a tool that keeps reporting keeps its session protected. `startedAt`
@@ -19618,6 +19705,8 @@ ${hint}` : ''}` };
   });
 
   const WORKSPACE_PREVIEW_MAX_BYTES = 512 * 1024;
+  /** 截断了的预览，原文件不超过这么大时整份读出来给「改了哪里」做 diff（和 renderer/previewChanges.ts 的 DIFF_MAX_CHARS 同一个上限） */
+  const PREVIEW_DIFF_MAX_BYTES = 2 * 1024 * 1024;
 
   // Open a URL in the default browser, or a file/folder path in the OS. Used by
   // clickable links/paths rendered in chat messages.
@@ -19873,6 +19962,7 @@ ${hint}` : ''}` };
           content: tr('Image too large ({mb} MB); download it to view.', { mb: (stats.size / 1048576).toFixed(1) }),
           binary: true,
           truncated: false,
+          versionHash: await originHashOf(filePath),
         };
       }
       const data = fs.readFileSync(filePath);
@@ -19881,6 +19971,9 @@ ${hint}` : ''}` };
         image: true,
         dataUrl: `data:${IMG_MIME[ext]};base64,${data.toString('base64')}`,
         content: '',
+        /* 读进来的是哪一版（见下面文本那一支的 versionHash） */
+        versionHash: contentHash(data),
+        fullText: null,
       };
     }
 
@@ -19889,18 +19982,47 @@ ${hint}` : ''}` };
       const previewSize = Math.min(stats.size, WORKSPACE_PREVIEW_MAX_BYTES);
       const buffer = Buffer.alloc(previewSize);
       fs.readSync(descriptor, buffer, 0, previewSize, 0);
+      /*
+        **读进来的正是哪一版**（整份文件的内容哈希）—— 渲染端拿它和「KiroLex 写的那一版」比，对不上（读之前又被外面改了）
+        就不换上这份、按外部修改提示（`refreshFileTab` 的 `verifyHashRef`）。没截断时就是读出来的这些字节的哈希；
+        截断了的流式算整份，算的前后文件大小 / 修改时间变了就给一个对不上任何东西的值。
+      */
+      let versionHash: string | null;
+      /*
+        **512KB～2MB 的文件**：预览照旧只显示前 512KB，但「改了哪里」要按整份比 —— 整份读出来给渲染端做 diff 用（`fullText`），
+        截断之后的改动不会漏（顶部条上说有几处在截断之后）。版本哈希就是这整份的哈希，并且核对前 512KB 和上面读到的一样。
+      */
+      let fullText: string | undefined;
+      if (stats.size <= WORKSPACE_PREVIEW_MAX_BYTES) versionHash = contentHash(buffer);
+      else if (stats.size <= PREVIEW_DIFF_MAX_BYTES) {
+        const full = fs.readFileSync(filePath);
+        versionHash = full.length === stats.size && full.subarray(0, previewSize).equals(buffer) ? contentHash(full) : 'changed-while-reading';
+        if (!full.includes(0)) fullText = full.toString('utf-8');
+      } else {
+        versionHash = await originHashOf(filePath);
+        const now = fs.fstatSync(descriptor);
+        if (now.size !== stats.size || now.mtimeMs !== stats.mtimeMs) versionHash = 'changed-while-reading';
+      }
       if (buffer.includes(0)) {
         return {
           path: filePath,
           content: '(binary file — preview unavailable)',
           binary: true,
           truncated: false,
+          versionHash,
+          fullText: null,
         };
       }
       return {
         path: filePath,
         content: buffer.toString('utf-8'),
         truncated: stats.size > WORKSPACE_PREVIEW_MAX_BYTES,
+        /* 原文件多大 —— 预览只拿到前 512KB，「改了哪里」要知道整份文件是不是超过了逐处比对的上限（见 previewChanges.ts） */
+        size: stats.size,
+        mtimeMs: stats.mtimeMs,
+        versionHash,
+        /* 总是带上（不需要时是 null）：渲染端是把结果并进旧标签的，不带的话文件变小以后旧的整份正文会留在标签上 */
+        fullText: fullText ?? null,
       };
     } finally {
       fs.closeSync(descriptor);
@@ -19957,6 +20079,8 @@ ${hint}` : ''}` };
   const viewerSeen = new Map<string, string>();             // full path -> `mtimeMs|size`
   let viewerPoll: NodeJS.Timeout | null = null;
   const VIEWER_POLL_MS = 2000;
+  /** 哈希对不上时等多久复核一次（见 `viewerChanged`） */
+  const ORIGIN_RECHECK_MS = 1200;
 
   function stopViewerWatch(): void {
     for (const w of viewerWatchers.values()) { try { w.close(); } catch { /* already closed */ } }
@@ -19979,10 +20103,29 @@ ${hint}` : ''}` };
     const stamp = viewerStamp(full);
     if (viewerSeen.get(full) === stamp) return;   // unchanged, or already reported by the other path
     viewerSeen.set(full, stamp);
-    mainWindow?.webContents.send('workspace:file-changed', {
+    /* 谁写的：盘上内容的哈希对得上记下的 = KiroLex（预览直接更新）；否则外部修改（预览出提示条，见 writeOrigin.ts） */
+    /* `hash`：判成 KiroLex 写的那一版的内容哈希 —— 渲染端重新读盘时核对读进来的是不是这一版（见 refreshFileTab） */
+    const report = (origin: 'kirolex' | 'external', hash?: string | null) => mainWindow?.webContents.send('workspace:file-changed', {
       path: full,
       exists: stamp !== 'gone',
       mtimeMs: stamp === 'gone' ? 0 : Number(stamp.split('|')[0]),
+      origin,
+      ...(origin === 'kirolex' && hash ? { hash } : {}),
+    });
+    if (stamp === 'gone') { report('external'); return; }
+    /* 大文件流式算哈希（异步）：算的期间文件又变了就不报这一次（新的那次自己会报） */
+    void originHashOf(full).then((hash) => {
+      if (viewerSeen.get(full) !== stamp) return;
+      const origin = writeLedger.classify(full, hash);
+      if (origin === 'kirolex' || !hash) { report(origin, hash); return; }
+      /*
+        对不上时再等一小会儿复核一次：模型的工具可能先写盘、后发带着改动内容的那条更新（哈希是那时才记下的）。
+        这期间文件又变了就不报这一次（新的那次自己会报）。
+      */
+      setTimeout(() => {
+        if (viewerSeen.get(full) !== stamp) return;
+        report(writeLedger.classify(full, hash), hash);
+      }, ORIGIN_RECHECK_MS);
     });
   }
 
@@ -20000,6 +20143,8 @@ ${hint}` : ''}` };
       viewerFiles.set(dir, names);
       // Seed the fingerprint, or the first poll would report every open file as changed.
       viewerSeen.set(full, viewerStamp(full));
+      /* 记下此刻的正文：模型的 Edit 只给「哪段换成哪段」，要对着写之前那一版算出写完的样子（见 noteToolWriteOrigin） */
+      if (!originTexts.has(full)) void originHashOf(full);
       if (viewerWatchers.has(dir)) continue;
       try {
         const watcher = fs.watch(dir, (_type, changed) => {
@@ -21358,6 +21503,7 @@ ${hint}` : ''}` };
       if (!saveReviewBackup(want, previous)) {
         return { ok: false, error: tr('Backup before writing failed: there is no copy to roll back to, so nothing was changed. Check that ~/.kirolex/backups is writable.') };
       }
+      noteKirolexWrite(want, text);
       fs.writeFileSync(want, text, 'utf-8');
       logger.info('review', `wrote ${want} (${text.length} chars, was ${previous.length}) session=${sessionId || '(none)'}`);
       return { ok: true, path: want, bytes: text.length, was: previous.length };
@@ -22028,7 +22174,7 @@ ${hint}` : ''}` };
       }
       const bad = backupDeck(want);
       if (bad) return { ok: false, error: bad };
-      const parsed = parseWriteNote(await runPy(WRITE_NOTE_SCRIPT, [want, String(at)], String(text ?? '')));
+      const parsed = parseWriteNote(await kirolexWriting(want, (work) => runPy(WRITE_NOTE_SCRIPT, [work, String(at)], String(text ?? ''))));
       if (!parsed.ok) {
         logger.warn('deck', `note write failed: ${parsed.error}`);
         return { ok: false, error: parsed.error };
@@ -22072,7 +22218,7 @@ ${hint}` : ''}` };
     try {
       const bad = backupDeck(want);
       if (bad) return { ok: false, error: bad };
-      const parsed = parseSlideRuns(await runPy(WRITE_SLIDE_TEXT_SCRIPT, [want, String(at)], payload));
+      const parsed = parseSlideRuns(await kirolexWriting(want, (work) => runPy(WRITE_SLIDE_TEXT_SCRIPT, [work, String(at)], payload)));
       if (!parsed.ok) {
         logger.warn('deck', `slide text write failed: ${parsed.error}`);
         return { ok: false, error: parsed.error };
@@ -22094,7 +22240,7 @@ ${hint}` : ''}` };
     try {
       const bad = backupDeck(want);
       if (bad) return { ok: false, error: bad };
-      const parsed = parseSlideRuns(await runPy(SLIDE_OPS_SCRIPT, [want, String(at)], rows.map((o) => JSON.stringify(o)).join('\n')));
+      const parsed = parseSlideRuns(await kirolexWriting(want, (work) => runPy(SLIDE_OPS_SCRIPT, [work, String(at)], rows.map((o) => JSON.stringify(o)).join('\n'))));
       if (!parsed.ok) {
         logger.warn('deck', `slide ops failed: ${parsed.error}`);
         return { ok: false, error: parsed.error };

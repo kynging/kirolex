@@ -3,6 +3,7 @@ import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
+import { PrintBaseline, printAllPages } from '../previewChanges';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -313,6 +314,41 @@ const PdfZoom: React.FC<{
  */
 const lastZoom = new Map<string, number>();
 
+/** 指纹小图多宽（CSS 像素）—— 够看出版面 / 字变没变，画起来又快 */
+const PRINT_WIDTH = 96;
+/** 每画这么多页歇一下，把主线程让给滚动和看得见的页 —— 长文档的每一页都比，只是分批在后台算 */
+const PRINT_BATCH = 20;
+
+/**
+ * **每一页的指纹** —— 文件被改过之后标出「变了的页」用（PPT / PDF 做不到逐字定位）。
+ * 每页画一张很小的图，对像素算个哈希（低 3 位抹掉，抗一点抗锯齿的噪声）。同一台机器上同一份 PDF 画出来是一样的，
+ * 所以指纹一样 = 这一页看起来没变。**所有页都算**（`printAllPages` 分批、批间让出主线程）；`stop()` 为真就放弃（换了文档）。
+ */
+async function pagePrints(doc: any, stop: () => boolean): Promise<string[] | null> {
+  /* 先让看得见的那几页画完 —— 指纹是后台活，不跟它们抢 */
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  return printAllPages(Number(doc?.numPages) || 0, async (i) => {
+    try {
+      const page = await doc.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: PRINT_WIDTH / Math.max(1, base.width) });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.ceil(viewport.width));
+      canvas.height = Math.max(1, Math.ceil(viewport.height));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return `?${i}`;
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let h = 0x811c9dc5;
+      for (let k = 0; k < data.length; k += 1) { h ^= data[k] >> 3; h = Math.imul(h, 16777619); }
+      try { page.cleanup?.(); } catch { /* 释放不了也不影响结果 */ }
+      return `${canvas.width}x${canvas.height}:${(h >>> 0).toString(16)}`;
+    } catch {
+      return `?${i}`;   // 这一页画不出来：当成"看不出变没变"，两边都是这个值就不标
+    }
+  }, { batch: PRINT_BATCH, pause: () => new Promise((resolve) => setTimeout(resolve, 30)), stop });
+}
+
 export const PdfView: React.FC<{
   /** PDF 字节。传数组而不是路径：渲染层拿不到 `file://`（跨 scheme 被拦），字节是主进程给的。 */
   bytes: Uint8Array;
@@ -416,6 +452,10 @@ export const PdfView: React.FC<{
   const [doc, setDoc] = useState<any>(null);
   const [pages, setPages] = useState(0);
   const [why, setWhy] = useState<string | null>(null);
+  /** 当前这份文档每一页的指纹（`pagePrints`）—— 下一份进来时和它比，标出变了的页；还没算完是 null（不比） */
+  const baselineRef = useRef(new PrintBaseline());
+  /** 这次变了的页（页号从 1 起）+ 少了几页；`open` = 顶部条开着。下一次改动时整个换掉 */
+  const [pageChanges, setPageChanges] = useState<{ changed: number[]; removed: number; gen: number; open: boolean } | null>(null);
   /**
    * 每页按多宽画 —— **canvas 是位图，容器变宽它不会自己变**。
    *
@@ -468,6 +508,18 @@ export const PdfView: React.FC<{
         setDoc(d);
         setPages(d.numPages);
         onPages?.(d.numPages);
+        /*
+          **标出变了的页** ——「PPT / PDF 做不到逐字定位，只在页缩略图上标出变了的页（角标 + 闪一下），顶部条列出页号」。
+          新文档在后台一页页算指纹，和最近一份**算完整的**指纹比（`PrintBaseline`）：算的期间又来了一次更新，
+          这一份作废、基准不动，下一份照样和它比；第一次打开没得比。
+        */
+        const job = baselineRef.current.start();
+        void pagePrints(d, () => cancelled).then((prints) => {
+          if (cancelled || !prints) return;
+          const diff = baselineRef.current.finish(job, prints);
+          if (!diff) return;
+          setPageChanges(diff.changed.length || diff.removed ? { ...diff, gen: Date.now(), open: true } : null);
+        });
         /*
           放大的那一页跟着留下来，但要**夹住** —— 结构改动可以让页数变少（提交那条路允许加页删页），
           而 `zoomAt` 指到一页不存在的地方，遮罩里就是一块空白。
@@ -522,8 +574,31 @@ export const PdfView: React.FC<{
     return () => ro.disconnect();
   }, [pages]);
 
+  /** 顶部条上点页号：把那一页滚到这一列的顶上 */
+  const jumpToPage = (page: number) => {
+    const host = hostRef.current;
+    const row = host?.children[page - 1] as HTMLElement | undefined;
+    if (!host || !row) return;
+    const reduce = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    host.scrollTo({ top: Math.max(0, row.offsetTop - host.offsetTop - 6), behavior: reduce ? 'auto' : 'smooth' });
+  };
+  const changedSet = new Set(pageChanges?.changed || []);
+
   return (
     <div className="rv-pdf">
+      {pageChanges?.open && (
+        <div className="pv-change-bar pv-page-bar" role="status">
+          <span className="pv-change-text">
+            {pageChanges.changed.length ? t('Changed pages this time:') : t('Pages changed this time')}
+          </span>
+          {/* 变了的页全列出来（多了这一条自己滚，见 .pv-page-bar），一页不省略 */}
+          {pageChanges.changed.map((p) => (
+            <button key={p} type="button" className="pv-change-btn" title={t('Go to page {n}', { n: p })} onClick={() => jumpToPage(p)}>{p}</button>
+          ))}
+          {pageChanges.removed > 0 && <span className="pv-change-held">{t('{n} pages fewer', { n: pageChanges.removed })}</span>}
+          <button type="button" className="pv-change-btn" title={t('Hide')} onClick={() => setPageChanges((c) => (c ? { ...c, open: false } : c))}>✕</button>
+        </div>
+      )}
       {why && <p className="rv-review-why">{why}</p>}
       {!why && !doc && <p className="rv-pdf-progress">{t('Parsing PDF…')}</p>}
       {/*
@@ -544,7 +619,8 @@ export const PdfView: React.FC<{
               页上那些标记按钮自己 `stopPropagation`，所以点 💬 不会顺手把大图打开。
             */}
             <div
-              className="rv-pdf-cell"
+              /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
+              className={`rv-pdf-cell${changedSet.has(i + 1) ? ` pv-page-flash pv-flash-${(pageChanges?.gen || 0) % 2}` : ''}`}
               role="button"
               tabIndex={0}
               title={t('Open page {n} full size', { n: i + 1 })}
@@ -552,6 +628,7 @@ export const PdfView: React.FC<{
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setZoomAt(i + 1); } }}
             >
               <PdfPage doc={doc} index={i + 1} width={width} />
+              {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/*
                 版面那条通道的入口挂在页底下（`belowFor`），而且**它里面的事件不许冒到这一格上**

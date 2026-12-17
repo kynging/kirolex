@@ -34,6 +34,7 @@ import { activeSubagents, type SubagentRow, type TurnSubagent } from '../../main
 import { fixedSuggestionFallback, planSuggestionLookup } from '../../main/promptSuggestions.ts';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import { rehypeSourceLines } from '../mdSourceLines';
 import hljs from 'highlight.js';
 import { isFeatureOn, useFeatureFlags } from '../hooks/useFeatureFlags';
 import { isKirolexNote } from '../../main/kirolexNote.ts';
@@ -664,14 +665,17 @@ const ThrottledMarkdown: React.FC<{ content: string; interval?: number }> = ({ c
   );
 };
 
+/** 右侧预览用：块级元素带上源文件行号（`data-sl` / `data-el`），改动高亮按它落到那一段上（见 mdSourceLines.ts）。聊天不用。 */
+const MD_REHYPE_LINES = [rehypeSourceLines, rehypeHighlight];
+
 /** Static markdown with EXACTLY the chat renderers: external links open in the
  *  system browser via openExternal, and file paths become clickable FileRefs.
  *  Exported so the file/report viewer renders .md instead of dumping raw source
  *  (a plain <pre> showed no formatting and made every URL unclickable). */
-export const MarkdownView: React.FC<{ content: string }> = ({ content }) => (
+export const MarkdownView: React.FC<{ content: string; sourceLines?: boolean }> = ({ content, sourceLines }) => (
   <ReactMarkdown
     remarkPlugins={MD_REMARK}
-    rehypePlugins={[rehypeHighlight]}
+    rehypePlugins={sourceLines ? MD_REHYPE_LINES : [rehypeHighlight]}
     components={MD_COMPONENTS as any}
     urlTransform={mdUrlTransform}
   >

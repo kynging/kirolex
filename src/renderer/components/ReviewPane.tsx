@@ -271,7 +271,12 @@ export const ReviewPane: React.FC<{
    * 要么改两遍要么互相覆盖。
    */
   onRewritten?: (text: string) => void;
-}> = ({ path, text = '', markdown, onSubmit, commenting, sessionId, onRewritten, changedAt }) => {
+  /**
+   * 文本那侧的逐块列表外面再包一层（右侧预览的「这次改了哪里」，见 `PreviewChangeLayer`）。只是显示：
+   * 每块 `<li>` 带上它覆盖的源文件行号（`data-sl` / `data-el`）供它定位，标记和草稿的数据一点不动。
+   */
+  changeLayer?: (list: React.ReactNode) => React.ReactNode;
+}> = ({ path, text = '', markdown, onSubmit, commenting, sessionId, onRewritten, changedAt, changeLayer }) => {
   const t = useT();
   const lang = useLang();
   const isDeck = isDeckPath(path);
@@ -1934,7 +1939,7 @@ export const ReviewPane: React.FC<{
   return (
     <div className="rv-review" ref={rootRef}>
       {ownerless}
-      <ol className="rv-review-blocks" ref={listRef}>
+      {(changeLayer || ((n: React.ReactNode) => n))(<ol className="rv-review-blocks" ref={listRef}>
         {groups.map((g) => {
           /*
             ✎ 那一块（标题连整节）：开着框时框顶替它，改过（还没提交）时显示**改过的那份** —— 盖住的那几行不再单独显示。
@@ -1965,6 +1970,9 @@ export const ReviewPane: React.FC<{
           return (
             <li
               key={g.anchor}
+              /* 这一块覆盖源文件第几行到第几行 —— 右侧预览标「这次改了哪里」按它定位（只读，见 changeLayer） */
+              data-sl={g.anchor}
+              data-el={g.span.length ? Math.max(g.anchor, ...g.span) : g.anchor}
               onMouseEnter={() => setHoverAt(g.anchor)}
               onMouseLeave={() => setHoverAt((cur) => (cur === g.anchor ? null : cur))}
               className={'rv-review-block'
@@ -2058,7 +2066,7 @@ export const ReviewPane: React.FC<{
             </li>
           );
         })}
-      </ol>
+      </ol>)}
       {on && wholeBox}
       {statusLine}
     </div>

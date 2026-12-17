@@ -217,6 +217,8 @@ export interface LocalMcpDeps {
   log(level: 'info' | 'warn', message: string): void;
   /** 写文件 / 跑命令要在会话里说出来（看得见比拦得住重要）。 */
   notice(sessionId: string, text: string): void;
+  /** `local_write` 要往这份本机文件写这份内容（写之前调）—— 右侧预览据此认出这是 KiroLex 写的（`writeOrigin.ts`）。 */
+  willWrite?(file: string, content: string): void;
   /**
    * `local_browser_*`（接管用户已登录的浏览器，见 `localBrowser.ts`）。不给 / `enabled()` 为假 =
    * 设置里的总开关没开：工具清单里不出现，调到了也只回一句"没开"。
@@ -625,6 +627,7 @@ export async function callTool(
       if (!args?.path) return text('local_write 需要 path', true);
       try {
         fs.mkdirSync(path.dirname(f), { recursive: true });
+        deps.willWrite?.(f, String(args?.content ?? ''));
         fs.writeFileSync(f, String(args?.content ?? ''));
       } catch (err: any) {
         return text(`写不进去：${err?.message || err}`, true);

@@ -789,8 +789,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
    *  per-file watcher stops following), and reports each change once, debounced. */
   workspaceWatchFiles: (sessionId: string | null | undefined, paths: string[]) =>
     ipcRenderer.invoke('workspace:watch-files', sessionId, paths),
-  /** One watched file changed on disk (or disappeared: `exists: false`). */
-  onWorkspaceFileChanged: (callback: (data: { path: string; exists: boolean; mtimeMs: number }) => void) => {
+  /** One watched file changed on disk (or disappeared: `exists: false`).
+   *  `origin`：KiroLex 自己写的（哈希对得上 / 工具调用认领着）还是外部改的（见 main/writeOrigin.ts）。 */
+  onWorkspaceFileChanged: (callback: (data: { path: string; exists: boolean; mtimeMs: number; origin?: 'kirolex' | 'external'; hash?: string }) => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('workspace:file-changed', handler);
     return () => ipcRenderer.removeListener('workspace:file-changed', handler);

@@ -1,0 +1,246 @@
+/**
+ * 右侧预览「模型改文件时标出改动 / 外部修改出提示」的接线（源码扫描）。
+ *
+ * 纯逻辑在 `writeOrigin.ts` / `previewChanges.ts` / `externalChange.ts` 里各有测试；这里守的是它们真的被接上了：
+ *   - KiroLex 自己写盘的每个地方写之前都记下了哈希，模型的写文件工具按调用认领；
+ *   - watcher 发出去的事件带着来源；
+ *   - 渲染端：外部修改不重载、出提示条（有草稿时写明会怎样），KiroLex 的写入直接重读 + 合并连续写入；
+ *   - 设置里有「外部修改时：提示（默认）/ 自动重新加载」。
+ */
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = path.join(import.meta.dirname, '..');
+const read = (...p: string[]) => fs.readFileSync(path.join(ROOT, ...p), 'utf8');
+const MAIN = read('src', 'main', 'index.ts');
+const MCP = read('src', 'main', 'localMcp.ts');
+const APP = read('src', 'renderer', 'App.tsx');
+const RV = read('src', 'renderer', 'components', 'ReviewPane.tsx');
+const SETTINGS = read('src', 'renderer', 'components', 'SettingsDialog.tsx');
+const PDF = read('src', 'renderer', 'components', 'PdfView.tsx');
+const CSS = read('src', 'renderer', 'styles', 'global.css');
+
+describe('主进程：判来源', () => {
+  test('watcher 发出的每次变化都带着来源（按此刻盘上内容的哈希判）', () => {
+    const fn = MAIN.slice(MAIN.indexOf('function viewerChanged(full: string): void {'));
+    const body = fn.slice(0, fn.indexOf('\n  }\n'));
+    assert.match(body, /if \(stamp === 'gone'\) \{ report\('external'\); return; \}/);
+    /* 多大的文件都算哈希（大的流式、异步）；算完文件又变了就不报这一次 */
+    assert.match(body, /void originHashOf\(full\)\.then\(\(hash\) => \{\n\s*if \(viewerSeen\.get\(full\) !== stamp\) return;/);
+    assert.match(body, /const origin = writeLedger\.classify\(full, hash\);/);
+    assert.match(body, /origin,\n/);
+  });
+
+  test('哈希对不上时等一会儿复核一次（工具可能先写盘、后发改动内容），复核前文件又变了就不报', () => {
+    const fn = MAIN.slice(MAIN.indexOf('function viewerChanged(full: string): void {'));
+    const body = fn.slice(0, fn.indexOf('\n  }\n'));
+    assert.match(body, /if \(viewerSeen\.get\(full\) !== stamp\) return;\n\s*report\(writeLedger\.classify\(full, hash\), hash\);/);
+  });
+
+  test('批注写回：写盘之前记下要写的内容', () => {
+    const at = MAIN.indexOf('const writeReviewFile = async');
+    const body = MAIN.slice(at, MAIN.indexOf('const readReviewFile', at));
+    assert.match(body, /noteKirolexWrite\(want, text\);\n\s*fs\.writeFileSync\(want, text, 'utf-8'\);/);
+  });
+
+  test('改讲稿 / 版面的 python 脚本：改工作副本，写进目标之前登记结果哈希（scriptedWrite.ts）', () => {
+    for (const script of ['WRITE_NOTE_SCRIPT', 'WRITE_SLIDE_TEXT_SCRIPT', 'SLIDE_OPS_SCRIPT']) {
+      assert.match(MAIN, new RegExp(`kirolexWriting\\(want, \\(work\\) => runPy\\(${script}, \\[work, String\\(at\\)\\]`), script);
+    }
+    assert.match(MAIN, /return writeViaCopy\(file, run, \(target, hash\) => writeLedger\.expect\(target, hash\)\);/);
+    assert.doesNotMatch(MAIN, /mtimeMs >= started/, '不再凭 mtime 认');
+  });
+
+  test('local_write：写之前告诉主进程；主进程把它记成 KiroLex 的写入', () => {
+    assert.match(MCP, /deps\.willWrite\?\.\(f, String\(args\?\.content \?\? ''\)\);\n\s*fs\.writeFileSync\(f, String\(args\?\.content \?\? ''\)\);/);
+    assert.match(MAIN, /willWrite: \(file, content\) => noteKirolexWrite\(file, content\),/);
+  });
+
+  test('模型的写文件工具：按调用里带的改动内容算出写完的样子记哈希（远程会话不按本机工作目录解析）', () => {
+    assert.match(MAIN, /noteToolWriteOrigin\(`\$\{sessionId\}:\$\{toolCallId\}`, \{ diffs \}, u\?\.rawInput, remoteHost \? '' : String\(entry\.cwd \|\| ''\)\);/);
+    const fn = MAIN.slice(MAIN.indexOf('function noteToolWriteOrigin('));
+    const body = fn.slice(0, fn.indexOf('\n}\n'));
+    assert.match(body, /editCandidates\(pres, edit\)/);
+    /* 一次调用、一份文件 = 一张一次性凭证（键带着工具调用 id，后面的更新合进同一张，消费过就不再登记） */
+    assert.match(body, /slot\.hashes\.add\(contentHash\(text\)\)/);
+    assert.match(body, /writeLedger\.expect\(slot\.path, \[\.\.\.slot\.hashes\], `\$\{callKey\}\|\$\{k\}`, since\)/);
+    /* since = 这次调用第一条更新到的时候（每条更新都记，不只是带着内容的那条），用来认出晚到的通知说的是哪一次写 */
+    assert.match(body, /if \(!toolCallFirstSeen\.has\(callKey\)\) \{\n\s*toolCallFirstSeen\.set\(callKey, Date\.now\(\)\);/);
+    assert.ok(body.indexOf('toolCallFirstSeen.set(') < body.indexOf('toolEdits('), '在认改动内容之前就记');
+  });
+
+  test('没有「调用期间 / 整个工作目录」的认领：判来源只看哈希', () => {
+    assert.doesNotMatch(MAIN, /writeLedger\.claim\(|toolWriteClaim/);
+    assert.doesNotMatch(read('src', 'main', 'writeOrigin.ts'), /claim\(|under:/);
+  });
+});
+
+describe('渲染端：怎么处理', () => {
+  const at = APP.indexOf('// Apply a disk change: refresh the visible tab immediately, mark the others stale.');
+  const handler = APP.slice(at, APP.indexOf('}, [refreshFileTab]);', at));
+
+  test('外部修改（按设置 + 有没有草稿判）不重载，只给标签挂上提示', () => {
+    assert.match(handler, /fileChangeAction\(\{\s*origin, mode: externalModeRef\.current, pendingMarks: pendingMarksIn\(marks, hit\.ownerSessionId, hit\.path\),/);
+    assert.match(handler, /held\.has\(t\.id\) \? \{ \.\.\.t, external: at, stale: false \} : t/);
+    assert.match(handler, /if \(held\.has\(hit\.id\)\) continue;/);
+  });
+
+  test('连续写入先合并再处理', () => {
+    assert.match(handler, /new FileEventCoalescer</);
+    assert.match(handler, /onWorkspaceFileChanged\?\.\(\(ev\) => coalesce\.push\(ev\.path, ev\)\)/);
+    assert.match(handler, /coalesce\.dispose\(\);/);
+  });
+
+  test('提示条：重新加载 / 忽略；有草稿时写明重新加载会怎样', () => {
+    const at2 = APP.indexOf('const externalBanner = fileViewer?.external');
+    const banner = APP.slice(at2, APP.indexOf('})() : null;', at2));
+    assert.match(banner, /t\('This file was changed outside KiroLex'\)/);
+    assert.match(banner, /onClick=\{\(\) => void refreshFileTab\(tab\.id, tab\.path\)\}>\{t\('Reload'\)\}/);
+    assert.match(banner, /external: undefined/);
+    assert.match(banner, /\{drafts > 0 && \(/);
+    assert.match(banner, /unsubmitted comments \/ drafts/);
+    /* 忽略只收起提示条，不碰草稿 */
+    assert.doesNotMatch(banner, /restoreSet|saveMarks|uiSet/);
+  });
+
+  test('重新读一次就把提示条收起', () => {
+    assert.match(APP, /t\.id === tabId && t\.external \? \{ \.\.\.t, external: undefined \} : t/);
+  });
+
+  test('草稿表的键和 ReviewPane 用的是同一个', () => {
+    const key = /const MARKS_KEY = '([^']+)';/.exec(RV)?.[1];
+    const mine = /export const REVIEW_MARKS_KEY = '([^']+)';/.exec(read('src', 'renderer', 'externalChange.ts'))?.[1];
+    assert.ok(key && key === mine, `${key} vs ${mine}`);
+  });
+
+  test('Markdown / 代码 / 纯文本 / 批注模式四种预览都包了改动层', () => {
+    const n = APP.split('<PreviewChangeLayer ').length - 1;
+    assert.equal(n, 3, 'md 一处 + 代码 / 纯文本共用一处 + 批注模式一处');
+    assert.match(APP, /if \(!hl\) return layered\('plain', fileViewer\.content, <pre className="workspace-viewer-content">/);
+    assert.match(APP, /layered\(hl\.prettified \? 'pretty' : 'code'/);
+    assert.match(APP, /changeLayer=\{\(list\) => \(\s*<PreviewChangeLayer tabId=\{fileViewer\.id\} text=\{fileViewer\.content\} mode="md" variant="review"/);
+  });
+
+  test('批注模式：只给每块加上行号属性、把列表交给改动层包一下 —— 不碰标记 / 草稿的数据', () => {
+    assert.match(RV, /\{\(changeLayer \|\| \(\(n: React\.ReactNode\) => n\)\)\(<ol className="rv-review-blocks" ref=\{listRef\}>/);
+    assert.match(RV, /data-sl=\{g\.anchor\}\n\s*data-el=\{g\.span\.length \? Math\.max\(g\.anchor, \.\.\.g\.span\) : g\.anchor\}/);
+    const uses = RV.split('changeLayer').length - 1;
+    assert.equal(uses, 4, '只出现在 props 类型（含注释）、解构和那一处包装里');
+  });
+
+  test('deck / PDF：标出变了的页 + 顶部条列页号', () => {
+    assert.match(PDF, /const diff = baselineRef\.current\.finish\(job, prints\);/);
+    assert.match(PDF, /className="pv-page-badge"/);
+    assert.match(PDF, /onClick=\{\(\) => jumpToPage\(p\)\}/);
+  });
+
+  test('减少动态效果：不做淡入 / 渐隐动画', () => {
+    const rm = CSS.slice(CSS.indexOf('.pv-mark::after {'));
+    assert.match(rm, /@media \(prefers-reduced-motion: reduce\) \{\s*\.pv-reveal \{ display: none; \}/);
+    assert.match(read('src', 'renderer', 'components', 'PreviewChangeLayer.tsx'), /behavior: smooth && !reducedMotion\(\) \? 'smooth' : 'auto'/);
+  });
+
+  test('颜色用主题变量，不写死', () => {
+    const block = CSS.slice(CSS.indexOf('── 右侧预览：模型改文件时标出改了哪里'));
+    const rules = block.replace(/rgba\(0, 0, 0, \.25\)/, '');   // 阴影
+    assert.doesNotMatch(rules, /#[0-9a-fA-F]{3,6}\b/);
+  });
+});
+
+describe('设置', () => {
+  test('「外部修改时：提示（默认）/ 自动重新加载」', () => {
+    assert.match(SETTINGS, /<option value="prompt">\{t\('Ask \(default\)'\)\}<\/option>/);
+    assert.match(SETTINGS, /<option value="reload">\{t\('Reload automatically'\)\}<\/option>/);
+    assert.match(APP, /externalFileChange: 'prompt', language: 'zh' \};/);
+    assert.match(APP, /merged\.externalFileChange = normalizeExternalMode\(merged\.externalFileChange\);/);
+  });
+});
+
+test('deck 页指纹：不设页数上限，走分批的 printAllPages；顶部条列出全部变了的页', () => {
+  assert.doesNotMatch(PDF, /PRINT_MAX_PAGES|Math\.min\(Number\(doc\?\.numPages\)/);
+  assert.match(PDF, /return printAllPages\(Number\(doc\?\.numPages\) \|\| 0,/);
+  assert.match(PDF, /\{pageChanges\.changed\.map\(\(p\) => \(/);
+  assert.doesNotMatch(PDF, /changed\.slice\(0, 40\)/);
+});
+
+test('deck 指纹：用 PrintBaseline 保留最近一份完整指纹作基准，不在开始算新版时清空', () => {
+  assert.match(PDF, /const job = baselineRef\.current\.start\(\);/);
+  assert.match(PDF, /const diff = baselineRef\.current\.finish\(job, prints\);/);
+  assert.doesNotMatch(PDF, /printsRef\.current = null/);
+});
+
+describe('大文件：经过截断读取的那条路', () => {
+  test('workspace:read 给出原文件的大小和修改时间（预览正文只有前 512KB）', () => {
+    const at = MAIN.indexOf("ipcMain.handle('workspace:read'");
+    const body = MAIN.slice(at, MAIN.indexOf('\n  });\n', at));
+    assert.match(body, /truncated: stats\.size > WORKSPACE_PREVIEW_MAX_BYTES,\n[\s\S]*?size: stats\.size,\n\s*mtimeMs: stats\.mtimeMs,/);
+  });
+
+  test('读回来的结果整份并进标签（size / mtimeMs 跟着走）', () => {
+    assert.match(APP, /\{ \.\.\.t, \.\.\.result, raw: t\.raw, stale: false, gone: false, unread: false \}/);
+    assert.match(APP, /size\?: number;\n\s*mtimeMs\?: number;\n[\s\S]{0,160}versionHash\?: string \| null;\n[\s\S]{0,120}fullText\?: string \| null;\n\s*\}>;/);
+  });
+
+  test('三处改动层都按整份文件判大小，带上盘上文件的版本', () => {
+    const n = APP.split('large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? \'\'}|${fileViewer.mtimeMs ?? \'\'}`}').length - 1;
+    assert.equal(n, 3);
+    const layer = read('src', 'renderer', 'components', 'PreviewChangeLayer.tsx');
+    assert.match(layer, /previewChangeDecision\(prev, \{ variant, text: basis, stamp, large, fresh \}\)/);
+    assert.match(layer, /decision === 'skipped' \? \{ skipped: true, hunks: \[\] \}/);
+    assert.match(layer, /\}, \[tabId, text, variant, stamp, large, diffText\]\);/);
+  });
+});
+
+describe('判成 KiroLex 写的那一版和真正读进来的那一版要对上', () => {
+  test('主进程：KiroLex 的事件带着那一版的哈希；workspace:read 回读到的那一版（文本 / 二进制 / 图片都带）', () => {
+    assert.match(MAIN, /\.\.\.\(origin === 'kirolex' && hash \? \{ hash \} : \{\}\),/);
+    const at = MAIN.indexOf("ipcMain.handle('workspace:read'");
+    const body = MAIN.slice(at, MAIN.indexOf('\n  });\n', at));
+    assert.match(body, /if \(stats\.size <= WORKSPACE_PREVIEW_MAX_BYTES\) versionHash = contentHash\(buffer\);/);
+    assert.match(body, /versionHash: contentHash\(data\),/);
+    assert.equal(body.split('versionHash,').length - 1, 2, '文本、二进制两处返回都带');
+  });
+
+  test('渲染端：KiroLex 的事件记下哈希，读盘后核对，对不上就留着旧预览、出提示条', () => {
+    assert.match(APP, /if \(!held\.has\(hit\.id\) && origin === 'kirolex' && hash\) verifyHashRef\.current\[hit\.id\] = hash;/);
+    const fn = APP.slice(APP.indexOf('const refreshFileTab = useCallback'));
+    const body = fn.slice(0, fn.indexOf('}, [currentSessionId]);'));
+    const check = body.indexOf('loadedVersionAction({');
+    const apply = body.indexOf('{ ...t, ...result, raw: t.raw');
+    assert.ok(check > 0 && check < apply, '先核对、再换上');
+    assert.match(body, /=== 'prompt'\) \{\n\s*setFileTabs\(\(prev\) => prev\.map\(\(x\) => \(x\.id === tabId \? \{ \.\.\.x, external: Date\.now\(\), stale: false \} : x\)\)\);\n\s*return;/);
+  });
+});
+
+test('改讲稿脚本的结果原地写回目标（不 rename，符号链接 / 硬链接照旧）', () => {
+  const src = read('src', 'main', 'scriptedWrite.ts');
+  assert.doesNotMatch(src, /renameSync/);
+  assert.match(src, /onResult\(target, hash\);\n\s*fs\.writeFileSync\(target, buf\);/);
+});
+
+test('大文件也留写之前那一版：watcher 流式读时顺手留正文，工具通知到时按它算', () => {
+  assert.match(MAIN, /const originTexts = new OriginTextCache\(\{ perFileMax: ORIGIN_TEXT_MAX_BYTES \}\);/);
+  assert.match(MAIN, /return hashAndReadStreaming\(file, ORIGIN_TEXT_MAX_BYTES\)\.then\(\(r\) => \{/);
+  assert.match(MAIN, /const ORIGIN_TEXT_MAX_BYTES = 64 \* 1024 \* 1024;/);
+});
+
+describe('512KB～2MB 的文件：真正读进来、真正拿去比的那一条路', () => {
+  test('workspace:read：截断了但不超过 2MB 就整份读出来（fullText），版本哈希就是整份的、并核对前 512KB 一致；总带上这一项', () => {
+    const at = MAIN.indexOf("ipcMain.handle('workspace:read'");
+    const body = MAIN.slice(at, MAIN.indexOf('\n  });\n', at));
+    assert.match(body, /else if \(stats\.size <= PREVIEW_DIFF_MAX_BYTES\) \{\n\s*const full = fs\.readFileSync\(filePath\);\n\s*versionHash = full\.length === stats\.size && full\.subarray\(0, previewSize\)\.equals\(buffer\) \? contentHash\(full\) : 'changed-while-reading';\n\s*if \(!full\.includes\(0\)\) fullText = full\.toString\('utf-8'\);/);
+    assert.match(body, /fullText: fullText \?\? null,/);
+    assert.match(MAIN, /const PREVIEW_DIFF_MAX_BYTES = 2 \* 1024 \* 1024;/);
+  });
+
+  test('渲染端：三处改动层都把整份正文交给 diff；改动层只标显示出来的部分，截断之后的数在顶部条上', () => {
+    assert.equal(APP.split('diffText={fileViewer.fullText ?? undefined}').length - 1, 3);
+    const layer = read('src', 'renderer', 'components', 'PreviewChangeLayer.tsx');
+    assert.match(layer, /const basis = diffText \?\? text;/);
+    assert.match(layer, /diffForPreview\(prev\.text, basis\)/);
+    assert.match(layer, /for \(const h of splitShown\(batch\.diff\.hunks, text\)\.visible\) \{/);
+    assert.match(layer, /\{beyond > 0 && <span className="pv-change-held">\{t\('\{n\} of them are past the truncated preview/);
+  });
+});
