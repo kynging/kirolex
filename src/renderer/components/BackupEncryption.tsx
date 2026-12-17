@@ -27,6 +27,12 @@ export interface EncStatus {
   gateProblem: string;
   stray: number;
   strayKeys: string[];
+  /** 迁移之后又往 v1/ 写的明文：key、写入时间、来自哪台设备（主进程 classifyV1Plaintext；老主进程没有这个字段） */
+  strayItems?: Array<{ key: string; lastModified: string; device?: string }>;
+  /** 迁移之后还在往 v1 同步的设备（看 v1/catalog.json） */
+  strayWriters?: string[];
+  /** 迁移前留下、已经迁到 v2 的明文个数（null / 缺 = 还没查过） */
+  leftoverV1?: number | null;
   pendingV1: number;
   lastMigrate: MigrateSummary | null;
   migrating: boolean;
@@ -220,11 +226,18 @@ export const BackupEncryption: React.FC<{ configured: boolean; initial?: EncStat
         <div className="settings-warn backup-note">{t('Client-side encryption is on but the cloud backup has not been fully migrated yet. Run "Migrate to the encrypted format" in Settings → Backup; S3 sync is paused until it succeeds.')}</div>
       )}
 
+      {/* 只有「迁移之后又有电脑往 v1/ 写」才是警告；迁移前留下的明文只是一句提示（下面） */}
       {st.hasKey && st.stray > 0 && (
         <div className="backup-enc-alert settings-warn">
           <div className="backup-enc-title">{t('A computer is still writing unencrypted backups')}</div>
-          <div>{t('{n} new plaintext objects appeared under v1/ after the switch (probably a computer that has not been updated yet). They are not deleted automatically.', { n: st.stray })}</div>
-          {st.strayKeys.slice(0, 5).map((k) => <div key={k}><code>{k}</code></div>)}
+          <div>{t('After the migration, {n} plaintext objects were written to v1/ (probably by a computer that has not been updated yet). They are not deleted automatically.', { n: st.stray })}</div>
+          {!!st.strayWriters?.length && <div>{t('Still syncing to v1/ after the migration: {list}', { list: st.strayWriters.join(t(', ')) })}</div>}
+          {(st.strayItems || st.strayKeys.map((key) => ({ key, lastModified: '', device: undefined as string | undefined }))).slice(0, 5).map((x) => (
+            <div key={x.key} className="backup-enc-stray">
+              <code>{x.key}</code>
+              <span className="settings-hint">{' · '}{x.lastModified ? new Date(x.lastModified).toLocaleString() : '—'}{' · '}{x.device || t('unknown device')}</span>
+            </div>
+          ))}
           <div className="backup-actions">
             <button className="remote-btn remote-btn-primary" disabled={!!busy || st.migrating} onClick={() => void migrate({ onlyStray: true })}>
               {busy === 'stray' ? t('Migrating…') : t('Migrate these too')}
@@ -251,8 +264,8 @@ export const BackupEncryption: React.FC<{ configured: boolean; initial?: EncStat
                  placeholder={t('Export passphrase (optional)')} onChange={(e) => setPassphrase(e.target.value)} />
         </div>
       )}
-      {st.hasKey && st.pendingV1 > 0 && st.gate === 'on' && (
-        <div className="settings-hint backup-note">{t('{n} migrated plaintext objects are still under v1/. Delete them once you have checked the encrypted backup works on your other computers.', { n: st.pendingV1 })}</div>
+      {st.hasKey && (st.leftoverV1 ?? st.pendingV1) > 0 && st.gate === 'on' && (
+        <div className="settings-hint backup-note">{t('v1/ still has {n} plaintext objects from before the migration (already encrypted in v2/; you can delete them in Backup settings).', { n: st.leftoverV1 ?? st.pendingV1 })}</div>
       )}
       {shown && (
         <div className="backup-enc-setup">

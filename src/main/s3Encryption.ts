@@ -20,10 +20,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  type S3Creds, type S3Crypt, getKeycheck, putKeycheck, getObjectMeta, putObjectMetaIfEtag, getObjectIfExists, putObjectIf, listObjects,
+  type S3Creds, type S3Crypt, getKeycheck, putKeycheck, getObjectMeta, putObjectMetaIfEtag, getObjectIfExists, getObjectWithEtag, putObjectIf, putObjectIfEtag, listObjects,
   deleteObjectIf, deleteObjectVersion, deleteObjectVersionIf, listObjectVersions, listVersionedKeys,
 } from './s3Client.ts';
-import { type DerivedKeys, ENC_LAYOUT, buildKeycheck, keycheckMatches } from './s3Crypto.ts';
+import { type DerivedKeys, ENC_LAYOUT, KEYCHECK_NAME, buildKeycheck, keycheckMatches } from './s3Crypto.ts';
 import { joinPrefix, LAYOUT } from './s3Sync.ts';
 import { RoundAbandoned } from './syncRound.ts';
 
@@ -128,6 +128,81 @@ export function writeRecord(file: string, rec: MigrateRecord): void {
   fs.renameSync(tmp, file);
 }
 
+/**
+ * 迁移记录在云端的那份（逻辑名，经 crypt 加密存进 v2/）—— **所有电脑共用**：A 机跑的迁移，B 机判断「新写的明文」时读这份。
+ * 2026-12-17：Mac 上迁移 2590 个、Windows 没跑迁移也没有本机记录，把 v1/ 下全部 2590 个当成「有电脑在写明文」。
+ */
+export const RECORD_REL = '.kirolex-encmigrate-record.json';
+
+/**
+ * **共用的迁移记录**：云端那份是准的，本机文件只作缓存。
+ *   · 读：云端有 → 用它（顺手写本机缓存）；云端没有、本机有（这个修复之前跑的迁移）→ 用本机那份，下次 save 时传上去。
+ *   · 写：按读到的 ETag 条件写；被别的电脑抢先写过 → 重读云端那份，把这次的增删（set / remove）再套上去重试。
+ */
+export class SharedRecord {
+  rec: MigrateRecord;
+  private etag: string | null;
+  private readonly key: string;
+  private readonly file: string;
+  private readonly sets = new Map<string, string>();
+  private readonly dels = new Set<string>();
+
+  private constructor(rec: MigrateRecord, etag: string | null, key: string, file: string) {
+    this.rec = rec;
+    this.etag = etag;
+    this.key = key;
+    this.file = file;
+  }
+
+  static async load(enc: S3Creds, file: string, keyId: string): Promise<SharedRecord> {
+    const key = `${enc.crypt!.logicalRoot}${RECORD_REL}`;
+    const got = await getObjectWithEtag(enc, key);
+    const cloud = got ? parseRecord(got.body, keyId) : null;
+    const local = readRecord(file, keyId);
+    const sr = new SharedRecord(cloud || local, got ? got.etag : null, key, file);
+    if (cloud) { try { writeRecord(file, cloud); } catch { /* 缓存写不进去不要紧 */ } }
+    else for (const [k, v] of Object.entries(local.objects)) sr.sets.set(k, v);   // 本机那份（老迁移）：下次 save 传上去
+    return sr;
+  }
+
+  /** 有还没写上云的改动（含「云端没有、本机老迁移的那份」）。 */
+  get pending(): boolean { return this.sets.size > 0 || this.dels.size > 0; }
+
+  set(k: string, v: string): void { this.rec.objects[k] = v; this.sets.set(k, v); this.dels.delete(k); }
+  remove(k: string): void { delete this.rec.objects[k]; this.dels.add(k); this.sets.delete(k); }
+
+  async save(enc: S3Creds): Promise<void> {
+    try { writeRecord(this.file, this.rec); } catch { /* 缓存 */ }
+    for (let i = 0; i < 6; i++) {
+      const r = await putObjectIfEtag(enc, this.key, Buffer.from(JSON.stringify(this.rec)), 'application/json', this.etag ? { ifMatch: this.etag } : { ifNoneMatch: '*' });
+      if (r.ok) {
+        this.etag = r.etag;
+        this.sets.clear();
+        this.dels.clear();
+        try { writeRecord(this.file, this.rec); } catch { /* 缓存 */ }
+        return;
+      }
+      const got = await getObjectWithEtag(enc, this.key);
+      const base = (got && parseRecord(got.body, this.rec.keyId)) || { keyId: this.rec.keyId, objects: {} };
+      for (const [k, v] of this.sets) base.objects[k] = v;
+      for (const k of this.dels) delete base.objects[k];
+      base.at = Math.max(Number(base.at) || 0, Number(this.rec.at) || 0) || undefined;
+      base.deletedAt = Math.max(Number(base.deletedAt) || 0, Number(this.rec.deletedAt) || 0) || undefined;
+      this.rec = base;
+      this.etag = got ? got.etag : null;
+    }
+    throw new Error('the shared migration record kept changing under concurrent updates; try again');
+  }
+}
+
+function parseRecord(body: Buffer, keyId: string): MigrateRecord | null {
+  try {
+    const j = JSON.parse(body.toString('utf-8'));
+    if (j?.keyId === keyId && j.objects && typeof j.objects === 'object') return j;
+  } catch { /* 坏了 = 当没有 */ }
+  return null;
+}
+
 /* ── 迁移 ─────────────────────────────────────────────────────────────── */
 
 export interface EncMigrateSummary {
@@ -188,10 +263,15 @@ export async function migrateToEncrypted(o: EncMigrateOpts): Promise<EncMigrateS
   const root = enc.crypt!.logicalRoot;
   const kc = await ensureKeycheck(plain, o.prefix, o.keys, true);
   if (kc !== 'ok') { sum.error = MSG.mismatch; o.log('warn', 'encmigrate 中止：本机的加密密钥和云端 keycheck 不一致'); return sum; }
-  const rec = readRecord(o.recordFile, o.keys.keyId.toString('hex'));
+  /* 迁移记录写进云端（加密），别的电脑判断「新写的明文」时读它；本机文件只作缓存 */
+  const sr = await SharedRecord.load(enc, o.recordFile, o.keys.keyId.toString('hex'));
   const all = (await listObjects(plain, root)).filter((x) => !o.only || o.only.has(x.key));
   let sinceSave = 0;
-  const save = (): void => { try { writeRecord(o.recordFile, rec); } catch (err: any) { o.log('warn', `encmigrate 迁移记录写不进去：${err?.message || err}`); } };
+  let saving: Promise<void> = Promise.resolve();
+  /* 排成一队写（并发的几路迁移不会同时写记录）；写不进去只记日志，本机缓存照样有 —— 这一轮被放弃时下面每个请求都会自己抛 */
+  const save = (): Promise<void> => (saving = saving.then(() => sr.save(enc)).catch((err: any) => {
+    if (!(err instanceof RoundAbandoned)) o.log('warn', `encmigrate 迁移记录写不进云端：${err?.message || err}`);
+  }));
   await pool(all, o.concurrency ?? 4, async (obj) => {
     const name = obj.key.slice(joinPrefix(o.prefix).length);
     let status: 'ok' | 'skip' | 'fail' = 'fail';
@@ -225,7 +305,7 @@ export async function migrateToEncrypted(o: EncMigrateOpts): Promise<EncMigrateS
           const same = !!back && back.body.equals(src.body) && sameMeta(back.meta, src.meta);
           if (same) {
             status = put.ok ? 'ok' : 'skip';
-            rec.objects[obj.key] = src.etag;
+            sr.set(obj.key, src.etag);
           } else if (!put.ok) {
             why = 'v2 already has different content';
           } else {
@@ -242,10 +322,10 @@ export async function migrateToEncrypted(o: EncMigrateOpts): Promise<EncMigrateS
     else if (status === 'skip') sum.skipped++;
     else sum.failed.push({ key: name, why });
     o.log(status === 'fail' ? 'warn' : 'info', `encmigrate key=${name} ${status === 'fail' ? `fail(${why})` : status}${status === 'skip' && why ? `(${why})` : ''}`);
-    if (++sinceSave >= 50) { sinceSave = 0; save(); }
+    if (++sinceSave >= 50) { sinceSave = 0; void save(); }
   });
-  rec.at = Date.now();
-  save();
+  sr.rec.at = Date.now();
+  await save();
   if (!sum.failed.length) {
     /* 全部比对通过 → 这个桶切到加密格式（别的电脑导入钥匙后看到它才开始用 v2） */
     await putObjectIf(enc, `${root}${READY_REL}`, Buffer.from(JSON.stringify({ format: 2, at: Date.now() })), 'application/json', { ifNoneMatch: '*' });
@@ -274,7 +354,9 @@ export async function deleteV1Plaintext(o: EncMigrateOpts): Promise<EncMigrateSu
   const kc = await ensureKeycheck(plain, o.prefix, o.keys, false);
   if (kc !== 'ok') { sum.error = kc === 'mismatch' ? MSG.mismatch : MSG.needsMigration; return sum; }
   if (!await getObjectIfExists(enc, `${root}${READY_REL}`)) { sum.error = MSG.needsMigration; return sum; }
-  const rec = readRecord(o.recordFile, o.keys.keyId.toString('hex'));
+  /* 迁移记录读云端共用的那份（别的电脑跑的迁移这里也认） */
+  const sr = await SharedRecord.load(enc, o.recordFile, o.keys.keyId.toString('hex'));
+  const rec = sr.rec;
   const all = await listObjects(plain, root);
   /* 版本列表：包括只剩历史版本 / 删除标记的 key。读不了 = 确认不了，不删 */
   let versioned: string[];
@@ -386,13 +468,16 @@ export async function deleteV1Plaintext(o: EncMigrateOpts): Promise<EncMigrateSu
     sum.notes!.push(errText(err));
   }
   /* 迁移记录只去掉清干净的；没清干净的留着（界面据此还能点「删除 v1 明文」重试），只剩历史版本的记成 '' */
-  for (const k of cleaned) delete rec.objects[k];
+  for (const k of cleaned) sr.remove(k);
   for (const f of sum.failed) {
     const k = `${joinPrefix(o.prefix)}${f.key}`;
-    if (!(k in rec.objects)) rec.objects[k] = '';
+    if (!(k in sr.rec.objects)) sr.set(k, '');
   }
-  rec.deletedAt = Date.now();
-  try { writeRecord(o.recordFile, rec); } catch { /* 记录只影响下次「还有明文」的判断 */ }
+  sr.rec.deletedAt = Date.now();
+  try { await sr.save(enc); } catch (err: any) {
+    if (err instanceof RoundAbandoned) throw err;
+    o.log('warn', `encmigrate 迁移记录写不进云端：${err?.message || err}`);
+  }
   sum.ok = !sum.failed.length && !sum.error;
   o.log(sum.ok ? 'info' : 'warn', `encmigrate 删除 v1 明文：清掉 ${sum.deleted} 个 key 的全部版本、失败 ${sum.failed.length}${sum.error ? `；${sum.error}` : ''}`);
   return sum;
@@ -409,11 +494,77 @@ const sameEtag = (a: string, b: string): boolean => a.replace(/^W\//, '').replac
 /** 版本清理确认不了时的说法（翻译在 uiTextZh）。 */
 export const VERSIONS_UNVERIFIED = 'Could not confirm that no old plaintext versions remain under v1/ (needs s3:ListBucketVersions / s3:DeleteObjectVersion). Those objects stay on the list; run the deletion again after fixing the permissions.';
 
+/** 迁移之后又往 v1/ 写的一个明文对象：key、写入时间（S3 的 LastModified）、来自哪台设备（认得出来才有）。 */
+export interface StrayPlaintext { key: string; lastModified: string; device?: string }
+
+export interface V1Plaintext {
+  /** 迁移前就有、已经迁过去的明文（还没删）—— 不是警告，可以在备份设置里删 */
+  leftover: string[];
+  /** 迁移之后又有电脑往 v1/ 写的 —— 警告 */
+  stray: StrayPlaintext[];
+  /** 看 v1/catalog.json 的设备清单：迁移之后还在往 v1 同步的设备（显示名） */
+  writers: string[];
+}
+
+/** 从 key 里认设备：会话增量日志 `sessions/<id>/log/<设备>/…`、冲突旁路 `conflicts/<id>/<设备>/…`。 */
+function deviceOfKey(rel: string): string | null {
+  const m = /^sessions\/[^/]+\/log\/([^/]+)\//.exec(rel) || /^conflicts\/[^/]+\/([^/]+)\//.exec(rel);
+  return m ? m[1] : null;
+}
+
 /**
- * 切到加密之后 v1/ 下**又出现**的对象（还没更新的电脑写的）：不在迁移记录里、或者 ETag 变了。返回逻辑 key。
+ * **v1/ 下的明文分两种**（2026-12-17 误报：Windows 没跑迁移、没有本机记录，把 Mac 迁过的 2590 个全报成「有电脑在写明文」）：
+ *   · 迁移前留下的（leftover）：在**云端共用的迁移记录**里、ETag 没变；或者 LastModified 早于 keycheck 创建时刻、v2 里有对应的加密对象
+ *     （记录还没传上云的老迁移也认得出来）；
+ *   · 迁移之后新写的（stray）：其余的 —— 带上写入时间和设备（key 里认得出就用 key 的，不然看 v1/catalog.json 里迁移后还在同步的设备）。
  */
+export async function classifyV1Plaintext(creds: S3Creds, prefix: string | undefined, keys: DerivedKeys, recordFile: string): Promise<V1Plaintext> {
+  const plain = plainView(creds);
+  const enc = withCrypt(plain, keys, prefix);
+  const head = joinPrefix(prefix);
+  const sr = await SharedRecord.load(enc, recordFile, keys.keyId.toString('hex'));
+  /* 云端还没有、本机有（这个修复之前在本机跑的迁移）：传上去，别的电脑从此也认得 */
+  if (sr.pending) {
+    try { await sr.save(enc); } catch (err: any) { if (err instanceof RoundAbandoned) throw err; }
+  }
+  const all = await listObjects(plain, `${head}${LAYOUT}/`);
+  const kcAt = Date.parse((await listObjects(plain, `${head}${ENC_LAYOUT}/${KEYCHECK_NAME}`)).find((x) => x.key === `${head}${ENC_LAYOUT}/${KEYCHECK_NAME}`)?.lastModified || '') || 0;
+  let v2: Set<string> | null = null;
+  const leftover: string[] = [];
+  const fresh: typeof all = [];
+  for (const o of all) {
+    if (sr.rec.objects[o.key] && o.etag && sameEtag(sr.rec.objects[o.key], o.etag)) { leftover.push(o.key); continue; }
+    const at = Date.parse(o.lastModified) || 0;
+    if (kcAt && at && at < kcAt) {
+      v2 ??= new Set((await listObjects(enc, `${head}${LAYOUT}/`)).map((x) => x.key));
+      if (v2.has(o.key)) { leftover.push(o.key); continue; }
+    }
+    fresh.push(o);
+  }
+  if (!fresh.length) return { leftover, stray: [], writers: [] };
+  /* 设备名：v1/catalog.json（还没更新的电脑照旧写它）里的设备清单；迁移之后还同步过的 = 还在写 v1 的 */
+  const names = new Map<string, string>();
+  const writers: string[] = [];
+  try {
+    const raw = await getObjectIfExists(plain, `${head}${LAYOUT}/catalog.json`);
+    const devices = raw ? (JSON.parse(raw.toString('utf-8'))?.devices || {}) : {};
+    for (const [id, d] of Object.entries<any>(devices)) {
+      const label = String(d?.host || id);
+      names.set(id, label);
+      if (kcAt && Number(d?.syncedAt) >= kcAt) writers.push(label);
+    }
+  } catch (err: any) {
+    if (err instanceof RoundAbandoned) throw err;
+  }
+  const stray = fresh.map((o) => {
+    const dev = deviceOfKey(o.key.slice(`${head}${LAYOUT}/`.length));
+    const device = dev ? (names.get(dev) || dev) : writers.length === 1 ? writers[0] : undefined;
+    return { key: o.key, lastModified: o.lastModified, ...(device ? { device } : null) };
+  });
+  return { leftover, stray, writers };
+}
+
+/** 迁移之后又往 v1/ 写的那些（「把这些也迁过来」只迁它们）。返回逻辑 key。 */
 export async function findStrayPlaintext(creds: S3Creds, prefix: string | undefined, keys: DerivedKeys, recordFile: string): Promise<string[]> {
-  const rec = readRecord(recordFile, keys.keyId.toString('hex'));
-  const all = await listObjects(plainView(creds), `${joinPrefix(prefix)}${LAYOUT}/`);
-  return all.filter((o) => rec.objects[o.key] !== o.etag).map((o) => o.key);
+  return (await classifyV1Plaintext(creds, prefix, keys, recordFile)).stray.map((s) => s.key);
 }

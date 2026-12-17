@@ -88,7 +88,7 @@ import { SyncRounds, RoundAbandoned, runSyncItem, withDeadline, type SyncRound }
 import { type DerivedKeys, deriveKeys, newMasterKey, encodeRecoveryCode, decodeRecoveryCode, recoveryGroups, wrapRecoveryCode, unwrapRecoveryCode, isWrappedExport } from './s3Crypto.ts';
 import { saveMasterKey, loadMasterKey, hasMasterKey, safeStoreUsable } from './s3EncryptionKey.ts';
 import {
-  type GateState, type EncMigrateSummary, EncryptionGate, withCrypt, plainView, cloudKeyState, migrateToEncrypted, deleteV1Plaintext, findStrayPlaintext, readRecord,
+  type GateState, type EncMigrateSummary, EncryptionGate, withCrypt, plainView, cloudKeyState, migrateToEncrypted, deleteV1Plaintext, findStrayPlaintext, classifyV1Plaintext, type StrayPlaintext, readRecord,
 } from './s3Encryption.ts';
 import { S3Creds, S3Error, checkLive, isLive, setEncryptionRequired, putObject, putObjectMeta, getObjectMeta, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
 import {
@@ -8523,8 +8523,11 @@ function encRecordFile(creds: Pick<S3Creds, 'endpoint' | 'region' | 'bucket'> | 
 /** 门禁结果缓存：只缓存 on（5 分钟）；off 和各种停着的状态每次都重查云端 keycheck。 */
 const encGate = new EncryptionGate();
 let lastEncGate: { state: GateState; problem?: string; at: number } = { state: 'off', at: 0 };
-/** 切换之后 v1/ 下又出现的明文对象（还没更新的电脑写的），每 10 分钟查一次。 */
-let encStray: { target: string; keys: string[]; at: number } | null = null;
+/**
+ * v1/ 下的明文（s3Encryption.ts 的 classifyV1Plaintext，按云端共用的迁移记录判断），每 10 分钟查一次：
+ * leftover = 迁移前留下、已迁过去（不是警告）；stray = 迁移之后又有电脑往 v1/ 写的（警告）。
+ */
+let encStray: { target: string; stray: StrayPlaintext[]; leftover: number; writers: string[]; at: number } | null = null;
 let encStrayRunning = false;
 let lastEncMigrate: (EncMigrateSummary & { at: number; deleteV1: boolean }) | null = null;
 const ENC_STRAY_EVERY_MS = 10 * 60_000;
@@ -8553,11 +8556,15 @@ function maybeCheckStray(creds: S3Creds, prefix: string | undefined, keys: Deriv
   if (encStrayRunning || (encStray && encStray.target === target && Date.now() - encStray.at < ENC_STRAY_EVERY_MS)) return;
   encStrayRunning = true;
   const plain = plainView({ ...creds, live: undefined, progress: undefined });
-  void findStrayPlaintext(plain, prefix, keys, encRecordFile(creds, prefix)).then((found) => {
-    const was = encStray?.keys.length || 0;
-    encStray = { target, keys: found, at: Date.now() };
-    if (found.length && found.length !== was) logger.warn('s3', `客户端加密：v1/ 下有 ${found.length} 个明文对象不在迁移记录里（有电脑还在写明文？）：${found.slice(0, 5).join('、')}`);
-    if (found.length !== was) mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
+  void classifyV1Plaintext(plain, prefix, keys, encRecordFile(creds, prefix)).then((r) => {
+    const was = encStray;
+    encStray = { target, stray: r.stray, leftover: r.leftover.length, writers: r.writers, at: Date.now() };
+    if (r.stray.length && r.stray.length !== (was?.stray.length || 0)) {
+      logger.warn('s3', `客户端加密：迁移之后又有电脑往 v1/ 写了 ${r.stray.length} 个明文对象${r.writers.length ? `（还在写 v1 的设备：${r.writers.join('、')}）` : ''}：`
+        + r.stray.slice(0, 5).map((x) => `${x.key}@${x.lastModified}${x.device ? `（${x.device}）` : ''}`).join('、'));
+    }
+    if (r.leftover.length && r.leftover.length !== was?.leftover) logger.info('s3', `客户端加密：v1/ 还留着迁移前的明文 ${r.leftover.length} 个（已迁到 v2，可在备份设置里删除）`);
+    if (r.stray.length !== (was?.stray.length || 0) || r.leftover.length !== was?.leftover) mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
   }).catch((err) => logger.warn('s3', `客户端加密：检查 v1/ 明文没跑成：${err?.message || err}`)).finally(() => { encStrayRunning = false; });
 }
 
@@ -8638,8 +8645,13 @@ async function encryptionStatus(check: boolean) {
     cloud, cloudError,
     gate: lastEncGate.state,
     gateProblem: lastEncGate.problem || '',
-    stray: encStray?.keys.length || 0,
-    strayKeys: (encStray?.keys || []).slice(0, 20),
+    stray: encStray?.stray.length || 0,
+    strayKeys: (encStray?.stray || []).slice(0, 20).map((x) => x.key),
+    /* 迁移之后又写进 v1/ 的：key、写入时间、设备（界面列出来） */
+    strayItems: (encStray?.stray || []).slice(0, 20),
+    strayWriters: encStray?.writers || [],
+    /* 迁移前留下、已迁过去的明文（null = 还没查过） */
+    leftoverV1: encStray ? encStray.leftover : null,
     /* 迁移记录里还留着的 v1 对象（删 v1 明文之前 > 0） */
     pendingV1,
     lastMigrate: lastEncMigrate,

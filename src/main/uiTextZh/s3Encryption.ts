@@ -64,4 +64,8 @@ export const ZH_S3_ENCRYPTION: Record<string, string> = {
   "Cancel": "取消",
   "Failed": "失败",
   "Could not confirm that no old plaintext versions remain under v1/ (needs s3:ListBucketVersions / s3:DeleteObjectVersion). Those objects stay on the list; run the deletion again after fixing the permissions.": "确认不了 v1/ 下没有遗留的明文旧版本（需要 s3:ListBucketVersions / s3:DeleteObjectVersion 权限）。这些对象仍记在待删清单里，补好权限后再点一次删除。",
+  "After the migration, {n} plaintext objects were written to v1/ (probably by a computer that has not been updated yet). They are not deleted automatically.": "迁移后又有电脑往 v1/ 写了 {n} 个明文对象（多半是还没更新的电脑）。它们不会被自动删除。",
+  "Still syncing to v1/ after the migration: {list}": "迁移后还在往 v1/ 同步的设备：{list}",
+  "unknown device": "设备未知",
+  "v1/ still has {n} plaintext objects from before the migration (already encrypted in v2/; you can delete them in Backup settings).": "v1/ 还留着迁移前的明文 {n} 个（已加密迁到 v2/，可在备份设置里删除）。",
 };

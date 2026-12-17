@@ -9,7 +9,7 @@ import {
 } from '../src/main/s3Client.ts';
 import { deriveKeys, newMasterKey, decryptPath, looksEncrypted } from '../src/main/s3Crypto.ts';
 import {
-  migrateToEncrypted, deleteV1Plaintext, gateEncryption, EncryptionGate, findStrayPlaintext, withCrypt, READY_REL, readRecord,
+  migrateToEncrypted, deleteV1Plaintext, gateEncryption, EncryptionGate, findStrayPlaintext, withCrypt, READY_REL, RECORD_REL, readRecord, classifyV1Plaintext,
 } from '../src/main/s3Encryption.ts';
 import { saveMasterKey, loadMasterKey, hasMasterKey, keyFilePath, type SafeStore } from '../src/main/s3EncryptionKey.ts';
 import { pushSession, pullSession, type LogBucket, type LocalSession, type LogCtx } from '../src/main/sessionLogSync.ts';
@@ -82,7 +82,7 @@ describe('迁移到加密格式', () => {
     for (const [rel] of V1) assert.ok(logs.includes(`encmigrate key=v1/${rel} ok`), rel);
     /* v2 下：除了 keycheck，每个名字都是逐段密文、每个内容都是 KLXE 密文 */
     const v2 = s3.keys(`${P}/v2/`);
-    assert.equal(v2.length, V1.length + 2);   // + keycheck + 迁移完成标记
+    assert.equal(v2.length, V1.length + 3);   // + keycheck + 迁移完成标记 + 共用的迁移记录（也是密文）
     for (const k of v2) {
       if (k === `${P}/v2/kirolex-keycheck.json`) continue;
       const rest = k.slice(`${P}/v2/`.length);
@@ -91,7 +91,7 @@ describe('迁移到加密格式', () => {
       assert.equal(s3.objs.get(k)!.type, 'application/octet-stream');
       for (const v of Object.values(s3.objs.get(k)!.meta)) assert.ok(!['zstd', 'aa11', 'bb22', 'cc33'].includes(v));
       const plain = decryptPath(K, rest);
-      assert.ok(plain === READY_REL || V1.some(([rel]) => rel === plain), plain);
+      assert.ok(plain === READY_REL || plain === RECORD_REL || V1.some(([rel]) => rel === plain), plain);
     }
     /* 经加密视图读回来和原文逐字节一致，元数据一致 */
     const enc = withCrypt(base, K, P);
@@ -113,7 +113,7 @@ describe('迁移到加密格式', () => {
     assert.deepEqual(del.failed, []);
     assert.equal(del.deleted, V1.length);
     assert.deepEqual(s3.keys(`${P}/v1/`), []);
-    assert.equal(s3.keys(`${P}/v2/`).length, V1.length + 2);
+    assert.equal(s3.keys(`${P}/v2/`).length, V1.length + 3);
     assert.equal((await getObjectMeta(enc, `${P}/v1/catalog.json`))!.body.toString(), V1[0][1]);
   });
 
@@ -480,6 +480,96 @@ describe('keycheck / 门禁', () => {
     assert.equal(r.skipped, 0);
     assert.deepEqual(await findStrayPlaintext(base, P, K, rf), []);
     assert.ok(readRecord(rf, K.keyId.toString('hex')).objects[stray[0]]);
+  });
+});
+
+describe('迁移记录多台电脑共用：判断「新写的明文」', () => {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  test('A 机迁移、B 机没跑迁移（没有本机记录）：B 不报「有电脑在写明文」，迁移前的明文算「还留着」', async () => {
+    await seedV1();
+    await sleep(10);
+    const K = deriveKeys(newMasterKey());
+    const rA = path.join(tmp(), 'rA.json');
+    const rB = path.join(tmp(), 'rB.json');
+    assert.deepEqual((await migrateToEncrypted(opts(K, rA))).failed, []);
+    /* 记录在云端是密文 */
+    const enc = withCrypt(base, K, P);
+    const phys = physicalKeyOf(enc.crypt!, `${P}/v1/${RECORD_REL}`).physical;
+    assert.ok(looksEncrypted(s3.objs.get(phys)!.body));
+    assert.ok(!fs.existsSync(rB));
+    const b = await classifyV1Plaintext(base, P, K, rB);
+    assert.deepEqual(b.stray, []);
+    assert.equal(b.leftover.length, V1.length);
+    assert.deepEqual(await findStrayPlaintext(base, P, K, rB), []);
+    /* B 的本机缓存跟着云端那份写好了：设置页剩余数量 / 删 v1 在 B 上也能用 */
+    assert.equal(Object.keys(readRecord(rB, K.keyId.toString('hex')).objects).length, V1.length);
+    const del = await deleteV1Plaintext(opts(K, rB));
+    assert.deepEqual(del.failed, []);
+    assert.equal(del.deleted, V1.length);
+    /* 删完之后 A 这边看到的也是空的（记录同步去掉了） */
+    const a = await classifyV1Plaintext(base, P, K, rA);
+    assert.deepEqual([a.leftover.length, a.stray.length], [0, 0]);
+  });
+
+  test('迁移后旧版本电脑往 v1 写了一个对象：A、B 两台都报这一个，带写入时间和设备', async () => {
+    await seedV1();
+    await sleep(10);
+    const K = deriveKeys(newMasterKey());
+    const rA = path.join(tmp(), 'rA.json');
+    const rB = path.join(tmp(), 'rB.json');
+    assert.deepEqual((await migrateToEncrypted(opts(K, rA))).failed, []);
+    await sleep(10);
+    const late = `${P}/v1/sessions/s1/log/devOld/000099.jsonl.zst`;
+    await putObject(base, late, Buffer.from('旧版本电脑写的'));
+    for (const rf of [rA, rB]) {
+      const r = await classifyV1Plaintext(base, P, K, rf);
+      assert.deepEqual(r.stray.map((x) => x.key), [late], rf);
+      assert.ok(Date.parse(r.stray[0].lastModified) > 0);
+      assert.equal(r.stray[0].device, 'devOld');
+      assert.equal(r.leftover.length, V1.length);
+      assert.deepEqual(await findStrayPlaintext(base, P, K, rf), [late]);
+    }
+  });
+
+  test('这个修复之前跑的迁移（云端没有记录、只有迁移那台的本机记录）：别的电脑按「早于 keycheck 且 v2 有」认出是旧明文；迁移那台把记录补传上云', async () => {
+    await seedV1();
+    await sleep(10);
+    const K = deriveKeys(newMasterKey());
+    const rA = path.join(tmp(), 'rA.json');
+    assert.deepEqual((await migrateToEncrypted(opts(K, rA))).failed, []);
+    const enc = withCrypt(base, K, P);
+    const phys = physicalKeyOf(enc.crypt!, `${P}/v1/${RECORD_REL}`).physical;
+    s3.objs.delete(phys);              // 模拟老版本：记录只在 A 本机
+    s3.versions.delete(phys);
+    const b = await classifyV1Plaintext(base, P, K, path.join(tmp(), 'rB.json'));
+    assert.deepEqual(b.stray, []);
+    assert.equal(b.leftover.length, V1.length);
+    /* 迁移之后才写的、v2 里没有的，照样报 */
+    await sleep(10);
+    await putObject(base, `${P}/v1/pasted/new.txt`, Buffer.from('new'));
+    assert.deepEqual((await classifyV1Plaintext(base, P, K, path.join(tmp(), 'rC.json'))).stray.map((x) => x.key), [`${P}/v1/pasted/new.txt`]);
+    /* A 下一次检查：云端没有 → 把本机那份传上去 */
+    await classifyV1Plaintext(base, P, K, rA);
+    assert.ok(s3.objs.has(phys));
+    const d = await classifyV1Plaintext(base, P, K, path.join(tmp(), 'rD.json'));
+    assert.equal(d.leftover.length, V1.length);
+  });
+
+  test('v1/catalog.json 里迁移后还在同步的设备：认不出设备的对象就记在它名下', async () => {
+    await seedV1();
+    await sleep(10);
+    const K = deriveKeys(newMasterKey());
+    const rA = path.join(tmp(), 'rA.json');
+    assert.deepEqual((await migrateToEncrypted(opts(K, rA))).failed, []);
+    await sleep(10);
+    await putObject(base, `${P}/v1/catalog.json`, Buffer.from(JSON.stringify({ entries: [], devices: {
+      d1: { machine: 'd1', host: 'abc123-old-laptop', syncedAt: Date.now(), sessions: [] },
+      d2: { machine: 'd2', host: 'def456-mac', syncedAt: Date.parse('2026-01-01T00:00:00Z'), sessions: [] },
+    } })));
+    const r = await classifyV1Plaintext(base, P, K, rA);
+    assert.deepEqual(r.writers, ['abc123-old-laptop']);
+    assert.deepEqual(r.stray.map((x) => [x.key, x.device]), [[`${P}/v1/catalog.json`, 'abc123-old-laptop']]);
   });
 });
 
