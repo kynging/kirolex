@@ -4,7 +4,7 @@ import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
 import { REDACT_RULE_LABEL, fileKind, sampleText, sortedFiles, type RedactSweepView } from '../redactView';
 
 /**
- * 设置 → 会话 →「清理记录里的凭证」（主进程 `app:redact-records` → redactSweep.ts；控制入口 `POST /redact` 同一份）。
+ * 设置 → 🔒 安全 →「清理记录里的凭证」（主进程 `app:redact-records` → redactSweep.ts；控制入口 `POST /redact` 同一份）。
  *
  * 先预览：列出会改哪些文件、每个几处、每处遮前 / 遮后的前 6 个字符；用户确认后执行，执行前原文件备份到
  * `~/.kirolex/trash/redact-<时间>/`。范围只限 KiroLex 自己的记录，会话 files/、附件、记忆不动（说明写在这一项里）。

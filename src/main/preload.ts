@@ -274,6 +274,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   readPaste: (filePath: string) => ipcRenderer.invoke('app:read-paste', filePath),
   /** 设置 →「清理记录里的凭证」：dryRun（缺省）只预览，`{dryRun:false}` 才执行（main `app:redact-records`） */
   redactRecords: (opts?: { dryRun?: boolean }) => ipcRenderer.invoke('app:redact-records', opts),
+  /** 设置 → 🔒 安全：本机磁盘加密状态 { state: 'on'|'off'|'unknown', via, detail }（main `security:disk-encryption`） */
+  diskEncryptionStatus: () => ipcRenderer.invoke('security:disk-encryption'),
   /** Paste blobs referenced by an unsent draft (per session, disk-backed). */
   /** Prompts already auto-resent after an interruption (per session). */
   getAutoResent: () => ipcRenderer.invoke('app:get-auto-resent'),

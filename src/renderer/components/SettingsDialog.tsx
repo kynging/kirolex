@@ -8,6 +8,7 @@ import { AgentProfileSettings } from './AgentProfileSettings';
 import { ForwardMcpSettings } from './ForwardMcpSettings';
 import { LocalBrowserSettings } from './LocalBrowserSettings';
 import { RedactSettings } from './RedactSettings';
+import { SecuritySettings } from './SecuritySettings';
 import { ThemeColorControls, ThemeFileControls } from './ThemeSettings.tsx';
 import { useT } from '../hooks/useLang';
 import { fontSelectOptions } from '../fontOptions';
@@ -20,7 +21,7 @@ import { normalizeExternalMode } from '../externalChange';
 import { AUTO_COMPACT_DEFAULT_PCT, AUTO_COMPACT_MAX_PCT, AUTO_COMPACT_MIN_PCT, normalizeAutoCompactPct } from '../../main/contextReminder.ts';
 import { TOOL_OUTPUT_DEFAULT_KB, TOOL_OUTPUT_MAX_KB, TOOL_OUTPUT_MIN_KB, normalizeToolOutputKb } from '../../main/toolOutputLimits.ts';
 
-type SettingsTab = 'appearance' | 'session' | 'switches' | 'usage' | 'machines';
+type SettingsTab = 'appearance' | 'session' | 'usage' | 'machines' | 'security' | 'switches';
 
 interface SettingsDialogProps {
   /** 打开时停在哪一页（「+ 添加机器」直接落到机器页）。不传 = 外观页。 */
@@ -38,6 +39,8 @@ interface SettingsDialogProps {
   onConfirmDeletesChange: (value: boolean) => void;
   /** 用量页「跳到那条消息」：打开那条会话、定位到那条（关掉设置） */
   onOpenUsageMessage?: (sessionId: string, messageId: string) => void;
+  /** 安全页「打开备份设置」：关掉设置、打开 ☁️ 备份对话框的「设置」页签 */
+  onOpenBackupConfig?: () => void;
 }
 
 // Font choices. Empty value = keep the app default stack. Only fonts that ship
@@ -145,17 +148,23 @@ const SWITCHES: Array<{
  * 设置的分页 ——「配置里东西太多了，你可以分几个不同的 tab」+「这些内容单独弄一个 setting tab」。
  *
  * 按**你来这儿要干什么**分，不是按字段类型分。顺序 ——「第一个 tab 应该是外观然后是会话，
- * 远程和备份应该放在最后」：外观 → 会话 → 开关 → 机器，打开设置默认是外观。备份的配置在侧栏 ☁️
+ * 远程和备份应该放在最后」：外观 → 会话 → 用量 → 机器 → 安全 → 其他功能，打开设置默认是外观。备份的配置在侧栏 ☁️
  * 对话框的「设置」页签（「难道不应该在同步恢复那个里面配置吗」）。
  * 从远端报错 / 「+ 添加机器」点进来的仍然直接落在机器那一页（`initialTab`）。
+ *
+ * **「其他功能」（id 仍是 'switches'，旧的 initialTab='switches' 照样落到这一页）永远是最右边一个** ——
+ * 「设置中开关应该改为其他功能并永远放在最右边的标签中」（2026-12-17）。以后新增页签一律插在它前面
+ * （tests/securityTab.test.ts 钉住最后一项是 'switches'）。
  */
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'appearance', label: '🎨 Appearance' },
   { id: 'session', label: '💬 Chats' },
-  { id: 'switches', label: '🧪 Switches' },
   { id: 'usage', label: '📊 Usage' },
   { id: 'machines', label: '🖥 Machines' },
+  { id: 'security', label: '🔒 Security' },
+  // ↑ 新页签插在这一行上面；「其他功能」必须是最后一项
+  { id: 'switches', label: '⚙️ Other' },
 ];
 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
@@ -169,6 +178,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   confirmDeletes,
   onConfirmDeletesChange,
   onOpenUsageMessage,
+  onOpenBackupConfig,
 }) => {
   const t = useT();
   const zoom = normalizeUiZoom(settings.uiZoom);
@@ -366,7 +376,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               · 机器 —— 在哪台机器上跑、那几个 CLI 怎么起（唯一会连到别的机器的一页）
               · 外观 —— 语言、字体、字号
               · 会话 —— 分屏、并发、卡死判定、辅助模型
-              · 开关 —— 功能开关（它本来就是一整列，独占一页正好）
+              · 安全 —— 本机的加密与安全（配置凭证、磁盘加密、S3 加密状态、凭证脱敏）
+              · 其他功能 —— 功能开关（它本来就是一整列，独占一页正好；永远在最右边）
           */}
           <div className="settings-tabs" role="tablist">
             {TABS.map((tb) => (
@@ -754,15 +765,21 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
 
 
-            {/* ONE list for every boolean behaviour switch, whoever stores it. All of
-                them apply to the next operation with no restart; grouping is by what
-                the switch affects, not by which file holds it. */}
-            {/* 清理记录里的凭证（预览 → 确认 → 执行，redactSweep.ts） */}
+          </div>
+          )}
+
+          {tab === 'security' && (
+          <div className="settings-col">
+            <SecuritySettings onOpenBackupConfig={onOpenBackupConfig} />
+            {/* 清理记录里的凭证（预览 → 确认 → 执行，redactSweep.ts）—— 从会话页搬过来 */}
             <RedactSettings />
           </div>
           )}
 
 
+          {/* ONE list for every boolean behaviour switch, whoever stores it. All of
+              them apply to the next operation with no restart; grouping is by what
+              the switch affects, not by which file holds it. */}
           {tab === 'switches' && (
           <div className="settings-col">
             <div className="settings-item" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>

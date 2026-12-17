@@ -126,12 +126,12 @@ const readLocalOpen = (): Set<string> => {
 const when = (ms?: number): string => (ms ? new Date(ms).toLocaleString() : '—');
 const kb = (n: number): string => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-export const BackupDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+export const BackupDialog: React.FC<{ onClose: () => void; initialTab?: 'sync' | 'restore' | 'trash' | 'settings' }> = ({ onClose, initialTab }) => {
   const lang = useLang();
   const t = useT();
-  const [tab, setTab] = useState<'sync' | 'restore' | 'trash' | 'settings'>('sync');
-  /* 默认页签只在第一次读到配置时定一次（没配好 → 设置）；人点过页签、或者在设置页刚存好，都不再跳 */
-  const tabTouched = useRef(false);
+  const [tab, setTab] = useState<'sync' | 'restore' | 'trash' | 'settings'>(initialTab || 'sync');
+  /* 默认页签只在第一次读到配置时定一次（没配好 → 设置）；人点过页签、或者在设置页刚存好、或者打开时指定了页签（设置 → 🔒 安全「打开备份设置」），都不再跳 */
+  const tabTouched = useRef(!!initialTab);
   const pickTab = (next: typeof tab): void => { tabTouched.current = true; setTab(next); };
   const [where, setWhere] = useState<{ bucket?: string; region?: string; last?: any } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);

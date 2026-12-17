@@ -1376,6 +1376,8 @@ const App: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false);
   /* ☁️ 备份自己一个弹窗（侧栏那颗 ☁️ 直接开它）—— 它是有状态、要回来看的东西，不是设置 */
   const [showBackup, setShowBackup] = useState(false);
+  /* ☁️ 备份对话框打开时停在哪一页（设置 → 🔒 安全「打开备份设置」= 'settings'；侧栏 ☁️ = 默认） */
+  const [backupTab, setBackupTab] = useState<'settings' | undefined>(undefined);
   /** 打开设置时停在哪一页（侧栏那个 ☁️ 直接落到备份页）。 */
   const [settingsTab, setSettingsTab] = useState<'machines' | undefined>(undefined);
   /** 打开设置时机器页直接进入「添加一台机器」（侧栏右键「运行位置 → ＋ 添加机器…」）。 */
@@ -6167,7 +6169,7 @@ const App: React.FC = () => {
           </div>
         )}
       </div>
-      {showBackup && <BackupDialog onClose={() => setShowBackup(false)} />}
+      {showBackup && <BackupDialog initialTab={backupTab} onClose={() => { setShowBackup(false); setBackupTab(undefined); }} />}
       {showSettings && (
         <SettingsDialog
           initialTab={settingsTab}
@@ -6183,6 +6185,7 @@ const App: React.FC = () => {
             requestReveal(sessionId, messageId, messageId);
             handleSwitchSession(sessionId);
           }}
+          onOpenBackupConfig={() => { setThemePreview(null); setShowSettings(false); setBackupTab('settings'); setShowBackup(true); }}
           confirmDeletes={!skipDeleteConfirm}
           onConfirmDeletesChange={(value) => {
             const skip = !value;

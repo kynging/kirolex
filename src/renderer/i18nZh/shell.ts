@@ -69,8 +69,9 @@ export const ZH_SHELL: Record<string, string> = {
   // 分页
   '🎨 Appearance': '🎨 外观',
   '💬 Chats': '💬 会话',
-  '🧪 Switches': '🧪 开关',
   '🖥 Machines': '🖥 机器',
+  '🔒 Security': '🔒 安全',
+  '⚙️ Other': '⚙️ 其他功能',
   '☁️ Backup': '☁️ 备份',
   // 开关分组 + 说明（SWITCHES 表，渲染时过 t()）
   'Context & history': '上下文与历史',

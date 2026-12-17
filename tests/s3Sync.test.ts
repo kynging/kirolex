@@ -957,7 +957,8 @@ describe('按项目整理 + 同步/恢复两个 tab', () => {
   test('两个 tab，而且恢复那张表是切过去才拉', () => {
     /* 第三个 tab 是「云端回收站」（cloudTrash.test.ts），第四个是「设置」（backupSettingsTab.test.ts）；
        配好了默认仍停在同步，没配好停在设置 */
-    assert.match(UI5, /useState<'sync' \| 'restore' \| 'trash' \| 'settings'>\('sync'\)/);
+    /* 设置 → 🔒 安全「打开备份设置」可以指定打开时的页签（initialTab），不指定仍是同步 */
+    assert.match(UI5, /useState<'sync' \| 'restore' \| 'trash' \| 'settings'>\((initialTab \|\| )?'sync'\)/);
     assert.match(UI5, /className="backup-tabs"/);
     /* 列表是一次网络请求，只开同步 tab 的人不该付这个钱 */
     assert.match(UI5, /if \(tab === 'restore' && !entries\) void loadBackups\(\);/);

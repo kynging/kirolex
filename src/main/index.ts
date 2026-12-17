@@ -239,6 +239,7 @@ import { formatRerunTrace, formatSendTrace, sanitizeSendTrace } from './sendLog.
 import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
+import { detectDiskEncryption } from './diskEncryption.ts';
 import { applyDockIcon, dockIconPath } from './dockIcon';
 import { detachFromConsole, probeConsoleAttached, readParentCommandLine, scrubDetachEnv, shouldDetachFromConsole } from './consoleDetach';
 import { readClipboardImageBytes } from './clipboardImage';
@@ -23274,6 +23275,9 @@ ${hint}` : ''}` };
 
   /* 设置 → 会话 →「清理记录里的凭证」：先 dryRun 预览，确认后执行（redactSweep.ts；控制入口 POST /redact 同一份） */
   ipcMain.handle('app:redact-records', (_event, opts?: { dryRun?: boolean }) => runRedactSweep(opts?.dryRun !== false));
+
+  /* 设置 → 🔒 安全：本机磁盘加密是否开启（FileVault / BitLocker），只读、不提权；查不到 = unknown（diskEncryption.ts） */
+  ipcMain.handle('security:disk-encryption', () => detectDiskEncryption(process.platform, (file, args) => execFileText(file, args, { timeout: 10000, windowsHide: true })));
 
   /*
    * **files/ 里的编程环境**（envFiles.ts）：会话里那条「files 里有 N MB 编程环境，已不备份」提示用。
