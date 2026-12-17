@@ -95,6 +95,7 @@ import {
   serialQueue, catalogIO, updateCatalog, readCatalog, deleteSessionBackups, writeSyncCatalog, forgetMissingEntries,
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
 } from './catalogStore.ts';
+import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
@@ -4378,6 +4379,8 @@ function heldExecutorsOn(target: RemoteTarget): { pids: number[]; sessions: stri
  * （死连接留下的旧进程正是在那时候变成"没人持有"）。
  */
 async function sweepRemoteExecutors(target: RemoteTarget, why: string): Promise<void> {
+  /* 删掉的远程会话留在那台机器上的环境目录：上次没连上的，借这个时机（启动 / 定时 / 重连）再挪进远端回收站 */
+  void flushRemoteEnvTrashFor(target, why);
   try {
     const orphans = parseOrphanSweep(await runRemoteCapture(target, orphanSweepScript(OWNER)));
     if (orphans > 0) {
@@ -4395,6 +4398,22 @@ async function sweepRemoteExecutors(target: RemoteTarget, why: string): Promise<
     }
   } catch (err: any) {
     logger.info('localmcp', `${target.sshHost}: 远端执行器清理没成功（${err?.message || err}）—— 只是清垃圾，不影响会话`);
+  }
+}
+
+/**
+ * **远程会话删除后，远端的环境目录**（`remoteEnvsDir`，envFiles.ts）进远端回收站 `~/.cache/kirolex/trash/envs-<时间>/<id>`。
+ * 先在 `REMOTE_ENV_TRASH_PENDING_PATH` 登记再去连；连不上 / 没跑成就留在清单里，下次 `sweepRemoteExecutors` 再试 —— 只 mv，绝不直接删。
+ */
+const REMOTE_ENV_TRASH_PENDING_PATH = path.join(os.homedir(), '.kirolex', 'remote-env-trash-pending.json');
+async function flushRemoteEnvTrashFor(target: RemoteTarget | undefined, why: string): Promise<void> {
+  if (!target?.sshHost) return;
+  try {
+    const r = await flushRemoteEnvTrash(REMOTE_ENV_TRASH_PENDING_PATH, target.sshHost, (script) => runRemoteCapture(target, script, 60_000), Date.now());
+    if (r.done.length) logger.info('delete-session', `${target.sshHost}: 已删会话的远端环境目录进了远端回收站：${r.done.join(', ')}（${why}）`);
+    if (r.error) logger.info('delete-session', `${target.sshHost}: 远端环境目录这次没挪成（${r.error}），留着下次再试（${why}）`);
+  } catch (err: any) {
+    logger.warn('delete-session', `${target.sshHost}: 远端环境目录待处理清单读写失败：${err?.message || err}`);
   }
 }
 
@@ -4767,6 +4786,9 @@ function remoteContextFor(sessionId: string, entry: SessionEntry): string {
     /* `local_*` 真正的工作目录（会话的 files/）；项目目录另外说（`projectDir`） */
     localDir: localProjectDirOf(sessionId, entry),
     filesDir: sessionFilesDir(sessionId),
+    /* 编程环境放远端缓存目录下的 envs/<id>；真要在他机器上装，放本机的环境目录（envFiles.ts） */
+    envDir: remoteEnvsDir(remoteHomeDir(remote.sshHost), sessionId),
+    localEnvDir: sessionEnvsDir(sessionId),
     projectDir: projectWorkspaceFor(entry.profile),
     movedFrom: previousFilesDirs(sessionId),
     /*
@@ -4904,7 +4926,20 @@ function workdirNoteFor(sessionId: string, entry: SessionEntry): string {
       + '（它跟着这条会话一起备份、恢复、删除）。',
     ws ? `这个项目的目录在 \`${ws}\` —— 要读写项目里的东西，用这个绝对路径。` : '',
     movedFilesNote(previousFilesDirs(sessionId)),
+    /* 编程环境不放 files/（envFiles.ts）：给出这条会话的环境目录 */
+    `\n${envRuleText(sessionEnvsDir(sessionId), files)}`,
   ].filter(Boolean).join('');
+}
+
+/**
+ * **这条会话的环境目录** `~/.kirolex/envs/<id>/` —— .venv / node_modules / 包缓存 / 安装包放这里，不放 files/
+ * （见 envFiles.ts）。不在 S3 白名单里，不备份、不跨电脑；删会话时一起进回收站（purgeSession）。
+ */
+function sessionEnvsDir(sessionId: string): string {
+  const dir = envsDirFor(os.homedir(), sessionId);
+  if (store.wouldResurrect(sessionId)) return dir;
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 建不了就让模型自己建 */ }
+  return dir;
 }
 
 /**
@@ -8635,15 +8670,20 @@ function catalogEntriesFor(
   machine: string,
 ): CatalogEntry[] {
   const now = Date.now();
-  return sessions.map((r) => ({
+  return sessions.map((r) => {
+    /* files/ 里的编程环境不备份（envFiles.ts）：数一下跳过了几条，记进 catalog */
+    let envSkipped = 0;
+    const files = walkSessionFiles(path.join(KIROLEX_HOME, 'sessions', r.id), SESSION_FILES_DIR, () => { envSkipped += 1; });
+    return {
     id: r.id,
     title: backupDisplayTitle(r),
     /* 分组用 —— 恢复列表是一次 GET 拿整张 catalog，不该为了分组再去下几十个 record.json */
     project: projectOf(r) || undefined,
     updatedAt: r.updatedAt || 0,
-    bytes: [...SESSION_FILES, ...walkSessionFiles(path.join(KIROLEX_HOME, 'sessions', r.id), SESSION_FILES_DIR)].reduce((sum, f) => {
+    bytes: [...SESSION_FILES, ...files].reduce((sum, f) => {
       try { return sum + fs.statSync(path.join(KIROLEX_HOME, 'sessions', r.id, f)).size; } catch { return sum; }
     }, 0),
+    ...(envSkipped ? { envSkipped } : null),
     from: machine,
     syncedAt: now,
     /* 位置跟随用（见 `placementToFollow`）：别的机器按它判断要不要跟着这台挪项目 / 归档 */
@@ -8652,7 +8692,8 @@ function catalogEntriesFor(
     /* 「在其他电脑上同步」（s3Pull.ts）：别的电脑只对开着的自动合并新消息；开关跟着 crossDeviceChangedAt 谁后改听谁 */
     ...(isShared(r) ? { crossDevice: true } : null),
     ...(Number(r.crossDeviceChangedAt) > 0 ? { crossDeviceChangedAt: Number(r.crossDeviceChangedAt) } : null),
-  }));
+    };
+  });
 }
 
 /**
@@ -17523,8 +17564,11 @@ ${hint}` : ''}` };
     // nothing at all, so when a 37-message chat vanished the only trace was the
     // parent directory's mtime -- who deleted it, and what it contained, were
     // unrecoverable facts. Title and size make an accidental delete obvious.
+    /* 远程会话：远端的环境目录在删完之后登记进回收站（见下面），先记下是哪台机器 */
+    let doomedRemote: RemoteTarget | undefined;
     try {
       const doomed = store.readRecord(sessionId);
+      if (doomed?.profile?.remote?.sshHost) doomedRemote = doomed.profile.remote;
       const bytes = store.transcriptFileSize(sessionId);
       logger.info('delete-session', `requested sessionId=${sessionId} title=${JSON.stringify(doomed?.title || '')}`
         + ` project=${JSON.stringify(doomed?.profile?.projectId || '')} transcriptBytes=${bytes}`);
@@ -17596,6 +17640,28 @@ ${hint}` : ''}` };
     };
 
     const error: string | null = await removeDirs();
+    // 环境目录（~/.kirolex/envs/<id>，envFiles.ts）一起进回收站：trash/envs-<时间>/<id>。
+    // 只 rename —— 挪不动（被占用）就留在原处记一笔，不走硬删。
+    try {
+      const envDir = envsDirFor(os.homedir(), sessionId);
+      if (fs.existsSync(envDir)) {
+        const grave = envTrashDirFor(os.homedir(), sessionId, Date.now());
+        fs.mkdirSync(path.dirname(grave), { recursive: true });
+        fs.renameSync(envDir, grave);
+        logger.info('delete-session', `envs moved to trash: ${grave} (restore by moving it back to ${envDir})`);
+      }
+    } catch (err: any) {
+      logger.warn('delete-session', `envs of ${sessionId} not moved to trash: ${err?.code || err?.message || err}`);
+    }
+    // 远程会话：远端 ~/.cache/kirolex/envs/<id> 进远端回收站。先登记（连不上时留着下次再试），再试一次 —— 不等它。
+    if (doomedRemote?.sshHost) {
+      try {
+        queueRemoteEnvTrash(REMOTE_ENV_TRASH_PENDING_PATH, { sshHost: doomedRemote.sshHost, sessionId, envDir: remoteEnvsDir(remoteHomeDir(doomedRemote.sshHost), sessionId), at: Date.now() });
+        void flushRemoteEnvTrashFor(doomedRemote, '删除会话');
+      } catch (err: any) {
+        logger.warn('delete-session', `remote envs of ${sessionId} not queued: ${err?.message || err}`);
+      }
+    }
     // Also delete this chat's session-specific memory.
     try { deleteSessionMemory(sessionId); } catch { /* best-effort */ }
     // Drop draft paste refs for the gone chat so its blobs become collectable.
@@ -22881,6 +22947,40 @@ ${hint}` : ''}` };
 
   /* 设置 → 会话 →「清理记录里的凭证」：先 dryRun 预览，确认后执行（redactSweep.ts；控制入口 POST /redact 同一份） */
   ipcMain.handle('app:redact-records', (_event, opts?: { dryRun?: boolean }) => runRedactSweep(opts?.dryRun !== false));
+
+  /*
+   * **files/ 里的编程环境**（envFiles.ts）：会话里那条「files 里有 N MB 编程环境，已不备份」提示用。
+   * scan 只读；move 只在用户点了「移到环境目录」时调，搬到 ~/.kirolex/envs/<id>/ 同样的相对位置、原处不留东西。
+   */
+  const ENV_SCAN_TTL_MS = 15_000;
+  const envScans = new Map<string, { at: number; p: Promise<{ entries: Array<{ rel: string; kind: 'dir' | 'file'; bytes: number; files: number }>; bytes: number; files: number }> }>();
+  const sessionFilesPathOf = (sessionId: string): string | null => {
+    const id = String(sessionId || '');
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) return null;
+    return path.join(sessionsBaseDir, id, SESSION_FILES_DIR);
+  };
+  ipcMain.handle('acp:env-files-scan', async (_event, sessionId: string, opts?: { fresh?: boolean }) => {
+    const dir = sessionFilesPathOf(sessionId);
+    if (!dir) return { entries: [], bytes: 0, files: 0 };
+    /* fresh：一轮刚结束（渲染层 scanMode）—— 缓存里可能是这一轮之前的结果，不用它 */
+    const hit = opts?.fresh ? undefined : envScans.get(sessionId);
+    if (hit && Date.now() - hit.at < ENV_SCAN_TTL_MS) return hit.p;
+    const p = scanEnvFiles(dir);
+    envScans.set(sessionId, { at: Date.now(), p });
+    return p;
+  });
+  ipcMain.handle('acp:env-files-move', async (_event, sessionId: string, rels: string[]) => {
+    const dir = sessionFilesPathOf(sessionId);
+    if (!dir || store.wouldResurrect(sessionId)) return { moved: [], failed: [], envDir: '' };
+    envScans.delete(sessionId);
+    /* 只搬提示里显示的那几条（被「忽略」的不在 rels 里），并且必须是现在实际扫到的环境条目（pickMoveRels） */
+    const envDir = envsDirFor(os.homedir(), sessionId);
+    const res = moveEnvEntries(dir, envDir, pickMoveRels(rels, listEnvEntries(dir)));
+    envScans.delete(sessionId);
+    logger.info('session', `env-files-move ${sessionId}: moved ${res.moved.length} to ${envDir}`
+      + (res.failed.length ? `, failed ${res.failed.map((f) => `${f.rel}(${f.error})`).join(' ')}` : ''));
+    return { ...res, envDir };
+  });
 
   ipcMain.handle('acp:read-transcript', async (_event, sessionId: string) => {
     /* hydrate / attach 读整条历史（MB 级）：异步分片读，多条会话一起来时排成一条队（heavyLane），不一次把主进程叠满 */

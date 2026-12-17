@@ -204,6 +204,7 @@ const CHAT_MAIN_TOP_NOT_COLUMN: Record<string, string> = {
   'drop-overlay': '拖文件进来时盖住整格的遮罩',
   'overlay': '改名弹窗的全屏遮罩',
   'rename-popup': '改名弹窗本身（居中浮层）',
+  '<EnvFilesHint>': 'files/ 里有编程环境的提示：组件在 EnvFilesHint.tsx（这里只扫 ChatArea.tsx 看不到它的根元素）；它的 .env-files-hint 和对话列同宽，下面单独测',
 };
 
 /** ChatArea 里 `.chat-main` 下面、`.chat-messages` 之前渲染的每一个元素的类（组件就取它最外层元素的类）。 */
@@ -277,6 +278,14 @@ describe('聊天区顶部的横幅和对话列同宽、同中线', () => {
     const open = src.lastIndexOf('<div', at);
     const injected = src.slice(0, open) + '{x && <div className="example-banner">x</div>}\n' + src.slice(open);
     assert.ok(chatMainTopClasses(injected).some((cs) => cs.includes('example-banner')));
+  });
+
+  test('.env-files-hint（EnvFilesHint.tsx 的根元素）用 --chat-col-width、左右居中', () => {
+    const body = baseRules('env-files-hint').map((r) => r.body).join(';');
+    assert.match(body, /(?:^|[;\s])width\s*:\s*var\(--chat-col-width\)/);
+    assert.match(body, /box-sizing\s*:\s*border-box/);
+    assert.match(body, /(?:^|[;\s])margin\s*:\s*\S+\s+auto(?:\s|;|$)/);
+    assert.match(fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'renderer', 'components', 'EnvFilesHint.tsx'), 'utf8'), /<div className="env-files-hint"/);
   });
 
   for (const cls of CHAT_MAIN_TOP_BANNERS) {

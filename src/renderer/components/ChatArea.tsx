@@ -1,6 +1,7 @@
 import { createPortal } from 'react-dom';
 import { useReviewQueue } from '../reviewQueue';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
+import { EnvFilesHint } from './EnvFilesHint';
 import React, { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, memo, useSyncExternalStore } from 'react';
 import { KiroConfigPanel, type KiroConfigCategory } from './KiroConfigPanel';
 import { EngineLoginPane } from './LoginSettings.tsx';
@@ -6549,6 +6550,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
       {/* 新建会话的启动阶段：放最上面 —— 这时候整条会话就在等它 */}
       {startup && <StartupBanner info={startup} onRetry={onRetryStartup} />}
+
+      {/* files/ 里的编程环境（.venv / node_modules / 安装包…）：已不备份，提示用户移到环境目录（EnvFilesHint.tsx） */}
+      <EnvFilesHint sessionId={currentSessionId || null} busy={isStreaming} />
 
       {connectionError && !errorNoticeMuted && messages.length > 0 && (
         <div className="chat-error-banner" role="alert">

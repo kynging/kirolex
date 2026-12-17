@@ -19,6 +19,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { isLogLayoutKey } from './sessionLog.ts';
+import { isEnvPath, isProjectDir, isProjectMarkerName, listEnvEntries } from './envFiles.ts';
 import { keyFor, relFor, sessionPrefix, SESSION_UPLOAD_FILES, SESSION_FILES_DIR, walkSessionFiles, type SessionSyncMark, type SyncConfig } from './s3Sync.ts';
 
 const DAY_MS = 86_400_000;
@@ -507,8 +508,32 @@ export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | un
   try {
     const dirRel = path.join('sessions', id);
     if (!fs.existsSync(path.join(home, dirRel, 'record.json'))) return { ok: false, why: 'record.json is missing locally' };
-    const local = walkAll(home, dirRel);
+    /*
+      **编程环境不算**（envFiles.ts）：files/ 里的 .venv / node_modules / 工程里的 dist… / 安装包同步时就不传，
+      两边都排除 —— 本机按 `listEnvEntries`（还有的话 offloadSession 根本不移，见那里），
+      云上按对象名（老版本传过的 `files/env/…` 之类不算「云上多出来的」）。
+    */
+    const filesAbs = path.join(home, dirRel, SESSION_FILES_DIR);
+    const envRels = listEnvEntries(filesAbs);
+    const inEnv = (inner: string): boolean => {
+      const parts = inner.split(/[\\/]+/);
+      if (parts[0] !== SESSION_FILES_DIR || parts.length < 2) return false;
+      const sub = parts.slice(1).join(path.sep);
+      return envRels.some((e) => sub === e || sub.startsWith(e + path.sep));
+    };
+    const local = walkAll(home, dirRel).filter((rel) => !inEnv(path.relative(path.join(home, dirRel), path.join(home, rel))));
     const remote = new Map((await bucket.list(sessionPrefix(prefix || '', id))).map((o) => [o.key, o]));
+    /* 云上对象名里的 files/ 相对路径（不在这条会话 files/ 下的 → null） */
+    const filesRelOfKey = (key: string): string | null => {
+      const rel = relFor(prefix, key);
+      if (!rel) return null;
+      const parts = rel.split(/[\\/]+/);
+      return parts[0] === 'sessions' && parts[1] === id && parts[2] === SESSION_FILES_DIR && parts.length > 3 ? parts.slice(3).join('/') : null;
+    };
+    const cloudFilesRels = new Set([...remote.keys()].map(filesRelOfKey).filter((r): r is string => !!r));
+    const cloudIsProject = (dirRel: string): boolean => isProjectDir(path.join(filesAbs, dirRel))
+      || [...cloudFilesRels].some((r) => path.posix.dirname(r) === (dirRel || '.') && isProjectMarkerName(path.posix.basename(r)));
+    const cloudEnvKey = (key: string): boolean => { const r = filesRelOfKey(key); return !!r && isEnvPath(r, cloudIsProject); };
     let files = 0;
     let bytes = 0;
     const matched = new Set<string>();
@@ -544,7 +569,7 @@ export async function verifyCloudCopy(bucket: OffloadBucket, prefix: string | un
       **两边的文件集合要一样**：云上多出来的（本机后来删掉的旧文件、别的电脑传的）恢复时会被一起带回来，
       和移走之前的本机不是同一份 —— 不移。
     */
-    const extra = [...remote.keys()].filter((k) => !matched.has(k) && !(opts.verifyTranscript && isLogLayoutKey(prefix, id, k)));
+    const extra = [...remote.keys()].filter((k) => !matched.has(k) && !(opts.verifyTranscript && isLogLayoutKey(prefix, id, k)) && !cloudEnvKey(k));
     if (extra.length) return { ok: false, why: `the cloud copy has ${extra.length} file(s) that are not on this computer (e.g. ${extra[0]})` };
     return { ok: true, files, bytes };
   } catch (err: any) {
@@ -581,6 +606,13 @@ export async function offloadSession(bucket: OffloadBucket, opts: {
   const { home, id } = opts;
   if (!SAFE_ID.test(id)) return { ok: false, why: 'invalid session id' };
   const dir = path.join(home, 'sessions', id);
+  /*
+    **files/ 里还有编程环境 → 这条先不移**：它们没传到云上，跟着本机目录进回收站 30 天后就被清 = 删了用户的文件；
+    而替用户把它们挪走又会弄坏 venv / 依赖引用 —— 只有用户在会话里点「移到环境目录」才搬（EnvFilesHint）。
+    搬走之后（或用户自己删了）下一轮再移。核对期间新冒出来的由下面的快照比对兜住（文件变了就不移）。
+  */
+  const envLeft = listEnvEntries(path.join(dir, SESSION_FILES_DIR));
+  if (envLeft.length) return { ok: false, why: `files/ still has ${envLeft.length} environment item(s) (e.g. ${envLeft[0]}); kept on this computer until the user moves them` };
   /* 核对之前记下每个文件的大小和修改时间 —— 核对完再比一次，期间有任何改动就不移（核对的已经不是现在的文件了） */
   const before = snapshotFiles(dir);
   if (!before) return { ok: false, why: 'the local folder could not be listed' };
@@ -675,14 +707,35 @@ export function offloadStagingRoot(home: string): string {
  */
 export const RESTORE_COMPLETE_MARK = '.offload-restore-complete.json';
 
-/** 目录里的文件和凭据列的一一对上（大小一样）才算完整。 */
+/**
+ * 这批相对会话目录的路径里，哪些是 files/ 下的**编程环境**（envFiles.ts）—— 恢复和完成凭据核对不算它们。
+ * 工程目录（`dist/` 之类只在工程里才算）按这批路径里的标志文件认（云端清单 / 凭据自己），`localDir` 给了再看本机。
+ */
+function envInnerTest(inners: string[], localDir?: string): (inner: string) => boolean {
+  const sub = (inner: string): string | null => {
+    const parts = String(inner || '').split(/[\\/]+/).filter(Boolean);
+    return parts[0] === SESSION_FILES_DIR && parts.length > 1 ? parts.slice(1).join('/') : null;
+  };
+  const projectDirs = new Set<string>();
+  for (const i of inners) {
+    const r = sub(i);
+    if (r && isProjectMarkerName(path.posix.basename(r))) projectDirs.add(path.posix.dirname(r) === '.' ? '' : path.posix.dirname(r));
+  }
+  const isProject = (dirRel: string): boolean => projectDirs.has(dirRel)
+    || (!!localDir && isProjectDir(path.join(localDir, SESSION_FILES_DIR, dirRel)));
+  return (inner) => { const r = sub(inner); return !!r && isEnvPath(r, isProject); };
+}
+
+/** 目录里的文件和凭据列的一一对上（大小一样）才算完整。凭据里列的编程环境文件不算（老版本恢复时一起下载过、之后可能被挪走）。 */
 function completeByMark(dir: string): boolean {
   let mark: any;
   try { mark = JSON.parse(fs.readFileSync(path.join(dir, RESTORE_COMPLETE_MARK), 'utf-8')); } catch { return false; }
   if (!mark || !Array.isArray(mark.files) || !mark.files.length) return false;
   try {
+    const isEnv = envInnerTest(mark.files.map((f: any) => String(f?.rel || '')), dir);
     for (const f of mark.files) {
       if (typeof f?.rel !== 'string' || f.rel.includes('..')) return false;
+      if (isEnv(f.rel)) continue;
       if (fs.statSync(path.join(dir, f.rel)).size !== Number(f.size)) return false;
     }
     JSON.parse(fs.readFileSync(path.join(dir, 'record.json'), 'utf-8'));
@@ -783,6 +836,11 @@ async function restoreOnce(bucket: OffloadBucket, opts: Parameters<typeof restor
     const sessRel = path.join('sessions', id) + path.sep;
     const done: Array<{ rel: string; size: number }> = [];
     let bytes = 0;
+    /* 老版本传上去的编程环境（files/env、.venv、工程里的 dist…）：不算完整性 —— 下得到就一起带回来，下不到 / 大小不对就跳过 */
+    const isEnv = envInnerTest(objects.map((o) => {
+      const r = relFor(cloudPrefix, o.key);
+      return r && r.startsWith(sessRel) ? r.slice(sessRel.length) : '';
+    }));
     for (const o of objects) {
       const rel = relFor(cloudPrefix, o.key);
       if (!rel || !rel.startsWith(sessRel)) continue;          // 不属于这条会话 / 含 `..`
@@ -790,6 +848,16 @@ async function restoreOnce(bucket: OffloadBucket, opts: Parameters<typeof restor
       const abs = path.join(staging, inner);
       if (!abs.startsWith(staging + path.sep) || inner === RESTORE_COMPLETE_MARK) continue;
       if (opts.transcript && (isLogLayoutKey(cloudPrefix, id, o.key) || inner === 'transcript.jsonl' || inner === 'history.md')) continue;
+      if (isEnv(inner)) {
+        let envBody: Buffer | null = null;
+        try { envBody = await get(o.key); } catch { envBody = null; }
+        if (deleted()) { cleanup(); return DELETED; }
+        if (envBody && (o.size === undefined || Number(o.size) === envBody.length)) {
+          fs.mkdirSync(path.dirname(abs), { recursive: true });
+          fs.writeFileSync(abs, envBody);
+        }
+        continue;
+      }
       const body = await get(o.key);
       if (deleted()) { cleanup(); return DELETED; }
       if (!body) throw new Error(`${inner} could not be downloaded`);

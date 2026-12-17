@@ -389,8 +389,8 @@ describe('verifyCloudCopy：只在本机的文件', () => {
     assert.equal(v.ok, true);
     assert.equal((v as any).files, 4);
   });
-  test('别的只在本机的文件（context-override.md、files/ 里不进备份的依赖目录 / 压缩包）→ 不移，免得只剩回收站那一份', async () => {
-    for (const rel of ['context-override.md', 'pending-handoffs.json', path.join('files', 'node_modules', 'x.js'), path.join('files', 'build.zip')]) {
+  test('别的只在本机的文件（context-override.md、files/ 里不进备份的依赖目录 / 压缩包）→ 不移，免得只剩回收站那一份（编程环境 node_modules / .venv… 例外：移之前挪进环境目录，见 envOffloadRemote.test.ts）', async () => {
+    for (const rel of ['context-override.md', 'pending-handoffs.json', path.join('files', 'bower_components', 'x.js'), path.join('files', 'build.zip')]) {
       const home = mkHome(); const b = memBucket();
       seedSession(home, b, 's_a');
       const abs = path.join(home, 'sessions', 's_a', rel);

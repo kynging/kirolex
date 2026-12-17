@@ -46,6 +46,12 @@ export interface RemoteContextInput {
    * 中间产物 / 生成物放这里，跟着会话一起备份、恢复、删除。
    */
   filesDir?: string;
+  /**
+   * 编程环境目录（**远端**，`remoteEnvsDir`：远端缓存根下的 `envs/<会话id>`）——
+   * 「.venv 和任何编程环境相关的东西都不要放在会话的 files 目录里」。`localEnvDir` 是本机那份（真要在他机器上装时用）。
+   */
+  envDir?: string;
+  localEnvDir?: string;
   /** 项目设的工作目录（他机器上的工程）—— cwd 不在那儿，所以要单独说出路径。 */
   projectDir?: string;
   /** `filesDir` 以前用过的路径（会话从别的机器恢复过来）—— 历史里写的是这些，要告诉它就是现在那个。 */
@@ -121,6 +127,16 @@ export function remoteContextBlock(input: RemoteContextInput): string {
       ? `· 中间产物和生成的文件交回他机器时放进这条会话的文件夹 \`${input.filesDir}\`（\`local_*\` 的相对路径就是相对它的），`
         + `它跟着这条会话一起备份、恢复、删除。`
         + (input.projectDir ? `他的工程在他机器上的 \`${input.projectDir}\` —— 工程里的文件用这个绝对路径去读写。` : '')
+      : '',
+    /* 编程环境不放 files/（envFiles.ts）：venv / 依赖 / 缓存 / 安装包放远端的环境目录；本机装的放本机环境目录 */
+    input.envDir
+      ? `· **[编程环境] 硬规则**：虚拟环境、依赖目录（node_modules / site-packages）、包缓存、构建产物、下载的安装包，`
+        + `一律放进这台机器上的环境目录 \`${input.envDir}\`（不存在就先 \`mkdir -p\`），`
+        + `例如 \`python -m venv ${input.envDir}/.venv\`、\`npm install --prefix ${input.envDir}/<工程名>\`、`
+        + `\`export NPM_CONFIG_CACHE=${input.envDir}/npm-cache PIP_CACHE_DIR=${input.envDir}/pip-cache\`。`
+        + (input.filesDir ? `**不要**用 \`local_write\` / \`local_bash\` 往 \`${input.filesDir}\` 里装这些（那里会备份到云端、跟着会话迁移）` : '')
+        + (input.localEnvDir ? `；确实要在他机器上装（\`local_bash\`）时，放进他机器上的环境目录 \`${input.localEnvDir}\`` : '')
+        + '。'
       : '',
     /* 两种情况（有没有本地工程）都要说：路径变了是会话被搬过，跟工程无关 */
     input.filesDir && input.movedFrom?.length

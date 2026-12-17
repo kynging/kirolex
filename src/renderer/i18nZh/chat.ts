@@ -717,4 +717,14 @@ export const ZH_CHAT: Record<string, string> = {
   'Checking which AI tools are installed on this computer. You can create the chat once the check is done.': '正在检测本机装了哪些 AI 工具，检测完就可以创建。',
   'Could not check which AI tools are installed on this computer, so no AI tool is picked for this chat.': '没能检测本机装了哪些 AI 工具，所以这条会话先不选 AI 工具。',
   'None of Kiro / Claude Code / Codex was detected on this computer. Install one below, or go to Settings → Machines → This machine to auto-detect or set the launch commands.': '本机没检测到 Kiro / Claude Code / Codex 中的任何一个。可以在下面直接安装，或者去 设置 → 机器 → 本机 自动检测、或填写启动命令。',
+  // ── EnvFilesHint.tsx ──
+  '📦 files has {mb} MB of programming environment ({n} item(s)), not backed up': '📦 files 里有 {mb} MB 编程环境（{n} 项），已不备份',
+  '📦 {mb} MB environment, not backed up': '📦 {mb} MB 编程环境，已不备份',
+  'Move to environment folder': '移到环境目录',
+  'Moving…': '正在移动…',
+  'Moved to {dir}': '已移到 {dir}',
+  'Moved {n} to {dir}; could not move {m}: {list}': '已把 {n} 项移到 {dir}；{m} 项没能移动：{list}',
+  'Could not move: {error}': '没能移动：{error}',
+  'Collapse': '收起',
+  "Virtual environments, dependency folders, caches, build output and installers in this chat's files/ folder are not backed up. Moving them puts them in this chat's environment folder (~/.kirolex/envs/<chat id>/); nothing is deleted.": '这条会话 files/ 里的虚拟环境、依赖目录、缓存、构建产物和安装包不会备份。移动会把它们放进这条会话的环境目录（~/.kirolex/envs/<会话 id>/），不删除任何东西。',
 };

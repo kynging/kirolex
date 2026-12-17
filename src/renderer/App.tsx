@@ -255,6 +255,8 @@ declare global {
       ensureContext?: (sessionId: string) => Promise<{ ok: boolean; skipped?: boolean; rebuilding?: boolean; error?: string }>;
       setPrimeMode?: (sessionId: string, primeMode: 'snapshot' | 'full') => Promise<{ ok: boolean; primeMode?: 'snapshot' | 'full'; error?: string }>;
       readTranscript: (sessionId: string) => Promise<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }[]>;
+      envFilesScan: (sessionId: string, opts?: { fresh?: boolean }) => Promise<{ entries: Array<{ rel: string; kind: 'dir' | 'file'; bytes: number; files: number }>; bytes: number; files: number }>;
+      envFilesMove: (sessionId: string, rels: string[]) => Promise<{ moved: Array<{ from: string; to: string }>; failed: Array<{ rel: string; error: string }>; envDir: string }>;
       truncateTranscriptBefore: (sessionId: string, messageId: string) => Promise<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }[]>;
       forkBackendForEdit?: (sessionId: string, keepIds: string[]) => Promise<{ mode: 'none' | 'fork' | 'fresh' | 'snapshot' | 'fallback'; reason?: string; newId?: string }>;
       newBackendSession?: (sessionId: string) => Promise<{ ok: boolean; newId?: string; error?: string }>;

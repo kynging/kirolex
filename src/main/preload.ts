@@ -265,6 +265,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
     return () => ipcRenderer.removeListener('acp:pending-switch-result', handler);
   },
   readTranscript: (sessionId: string) => ipcRenderer.invoke('acp:read-transcript', sessionId),
+  /* files/ 里的编程环境（envFiles.ts）：扫描大小 / 用户点了才移到 ~/.kirolex/envs/<id>/ */
+  envFilesScan: (sessionId: string, opts?: { fresh?: boolean }) => ipcRenderer.invoke('acp:env-files-scan', sessionId, opts),
+  envFilesMove: (sessionId: string, rels: string[]) => ipcRenderer.invoke('acp:env-files-move', sessionId, rels),
   /** Store a pasted text blob on disk (composer keeps only a placeholder). */
   savePasteText: (text: string) => ipcRenderer.invoke('app:save-paste-text', text),
   /** Read a stored paste blob back (used when expanding a placeholder). */

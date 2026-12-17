@@ -2646,6 +2646,46 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   cursor: pointer;
 }
 .startup-banner-btn:hover { background: rgba(255, 255, 255, 0.06); }
+/* files/ 里有编程环境的提示（EnvFilesHint.tsx）：不打扰 —— 灰色细条，可收起成一个小标签 */
+.env-files-hint {
+  /* 和对话列同宽、同中线；tests/chatColumnWidth.test.ts 守着 */
+  width: var(--chat-col-width);
+  box-sizing: border-box;
+  margin: 8px auto 0;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+.env-files-hint.collapsed { border: none; padding: 0; justify-content: flex-end; }
+.env-files-hint-text { flex: 1; min-width: 0; }
+.env-files-hint-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.env-files-hint-btn, .env-files-hint-chip {
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.env-files-hint-btn:hover, .env-files-hint-chip:hover { background: rgba(255, 255, 255, 0.06); }
+.env-files-hint-btn:disabled { opacity: 0.6; cursor: default; }
+.env-files-hint-result { flex: 1; min-width: 0; word-break: break-word; }
+.env-files-hint-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 2px;
+}
 .schedule-banner {
   /* 和对话列同宽、同中线（不再左右 48px 撑满整格）；tests/chatColumnWidth.test.ts 守着 */
   width: var(--chat-col-width);

@@ -34,6 +34,7 @@
 
 import crypto from 'crypto';
 import fs from 'fs';
+import { isEnvEntry } from './envFiles.ts';
 import path from 'path';
 
 /** 对象 key 的版本前缀 —— 布局以后要改时，老的还在，不会被当成损坏的数据读。 */
@@ -170,6 +171,8 @@ export interface CatalogEntry {
   updatedAt: number;
   /** 这条会话备份了多少字节（给人一个"是不是完整"的感觉）。 */
   bytes: number;
+  /** files/ 里因为是编程环境（.venv / node_modules / 安装包…，`envFiles.ts`）而**没备份**的条目数 —— 0 / 老条目不写。 */
+  envSkipped?: number;
   /** 上传这份备份的机器名 —— 多台机器往同一个桶备份时，这是唯一能分清来源的东西。 */
   from?: string;
   syncedAt: number;
@@ -664,18 +667,26 @@ export function isArchiveFile(name: string): boolean {
   return ARCHIVE_EXT.test(name);
 }
 
-/** 会话 files/ 的列举：和 `walk` 一样，但跳过依赖目录（见 `isDependencyDir`）和压缩包/安装包。 */
-export function walkSessionFiles(root: string, rel: string): string[] {
+/**
+ * 会话 files/ 的列举：和 `walk` 一样，但跳过依赖目录（见 `isDependencyDir`）和压缩包/安装包。
+ * 编程环境（`envFiles.ts` 的名字表：.venv / node_modules / 工程里的 dist… / 安装包）也跳过 —— 不备份、
+ * 不算移到云端的完整性；每跳过一条就调一次 `onEnvSkipped`（catalog 记数用），不往里走、不统计大小。
+ */
+export function walkSessionFiles(root: string, rel: string, onEnvSkipped?: (rel: string) => void): string[] {
   const abs = path.join(root, rel);
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { return []; }
   const out: string[] = [];
   for (const e of entries) {
-    if (e.name.startsWith('.')) continue;
     const childRel = path.join(rel, e.name);
+    if ((e.isDirectory() || e.isFile()) && isEnvEntry(abs, e.name, e.isDirectory())) {
+      onEnvSkipped?.(childRel);
+      continue;
+    }
+    if (e.name.startsWith('.')) continue;
     if (e.isDirectory()) {
       if (isDependencyDir(path.join(abs, e.name), e.name)) continue;
-      out.push(...walkSessionFiles(root, childRel));
+      out.push(...walkSessionFiles(root, childRel, onEnvSkipped));
     } else if (!isArchiveFile(e.name)) out.push(childRel);
   }
   return out;
