@@ -10,7 +10,7 @@ import { uiGet, uiSet, uiRemove } from '../uiStore';
 import { TASK_LISTS_KEY, normalizeTaskList, parseTaskLists, serializeTaskLists, updateTaskLists, type TaskLists } from '../taskList';
 import { remoteWarmCut, sessionsToWarm } from '../projectActivity';
 import { attachedFromMain } from '../attachedSync';
-import { outputProvesAttached, runPerMachine, withThrottleRetry } from '../warmAttach';
+import { currentFirst, outputProvesAttached, runPerMachine, withThrottleRetry } from '../warmAttach';
 import type { TurnOutcome } from '../idleNotify';
 import { classifyDeleteResult } from '../deleteOutcome';
 import { messageVariants, normalizeLang, noteVariants, pinShown, t as translate, type Lang } from '../i18n';
@@ -2663,7 +2663,8 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
           sessionsRef.current,
           { visible: [lastSid, ...splitIds] },
         ));
-        toAttach = sessionsRef.current.filter((s) => warmIds.has(s.id));
+        /* 当前会话先连（同一台机器的一条接一条，见下面 runPerMachine） */
+        toAttach = currentFirst(sessionsRef.current.filter((s) => warmIds.has(s.id)), lastSid);
         toAttach.forEach((s) => { if (!attachedIdsRef.current.has(s.id)) markConnecting(s.id); });
         // Let React paint the hydrated sidebar/transcript before the window shows.
         await new Promise((r) => setTimeout(r, 120));
@@ -3664,6 +3665,10 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
       if (offline && text) setSessionActivity(sid, text);
       else if (!offline && streamingIdsRef.current.has(sid)) setSessionActivity(sid, t('Sent, waiting for {engine} to respond…', { engine: engineLabel(sessionsRef.current.find((s) => s.id === sid)?.engine) }));
     });
+    /* 主进程撤掉它放上去的那句（attach 期间的「连接中（AWS 限流，第 N 次重试）」，attach 收尾时发 clear）；在发的 / 在重建的不动 */
+    const removeNetClear = window.kiroApi.onNetStatus?.(({ sessionId: sid, clear }) => {
+      if (sid && clear && !streamingIdsRef.current.has(sid) && !isRebuilding(sid)) setSessionActivity(sid, null);
+    });
     const removeTurnRestart = window.kiroApi.onTurnRestart?.(({ sessionId: sid }) => {
       if (!sid) return;
       const dropPartial = (list: Message[]): Message[] => {
@@ -3927,6 +3932,7 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
       removeSessionModel?.();
       removeTurnRestart?.();
       removeNetStatus?.();
+      removeNetClear?.();
       removeTurnQuiet?.();
       removeTurnWedged?.();
       removeSessionBusy?.();

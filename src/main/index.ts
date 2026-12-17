@@ -6,7 +6,8 @@ import { createHash, randomInt } from 'crypto';
 import { execSync, execFile, spawn, type ChildProcess } from 'child_process';
 import { AcpClient, type EngineOptionCategory, resolveKiroCli, buildSshArgs, shellQuote, kiroTraceEnabled, setLocalKiroBin, setRemoteBinResolver, setMuxSocketResolver, setSsmTunnelResolver, kiroBinProblem, remoteKiroBin, buildRemoteAdapterCommand, parseRemotePid, remoteKillTree, setMuxSessionsFullHandler } from './acp-client';
 import { setPasswordDecryptor, sshEnv } from './sshAuth.ts';
-import { isSsm, findLocalTool, runLocalTool as runSsmTool, execTimeoutFor, usesSsmTempKey, prepareSsmKey } from './sshProxy.ts';
+import { isSsm, findLocalTool, runLocalTool as runSsmTool, execTimeoutFor, usesSsmTempKey, prepareSsmKey, setSsmPushFreshResolver } from './sshProxy.ts';
+import { isEicThrottledError, throttleNoticeFor } from './eicPush.ts';
 import { noticesFromStderr, noticeLabel } from './stderrNotice.ts';
 import { acpAvailableCommands } from './acpCommands.ts';
 import { ENGINE_LABEL, REMOTE_ADAPTER_BIN, backendHeldAtTurnStart, backendPersistsSessions, contextMarkerHolds, engineOf, liteHelperSkipReason, findAdapterEntry, forgetAdapterCache, adapterMissingMessage, adapterAuthMessage, type Engine } from './engines.ts';
@@ -16,7 +17,7 @@ import { testConnectionScript, splitTestOutput, judgeTestConnection, adapterProb
 import { claudeBedrockSettings, codexBedrockToml, claudeBedrockOf, codexBedrockOf, BEDROCK_DEFAULTS, applyCodexProvider, claudeEditorText, codexEditorText, codexGateway, mergeClaudeSettings, parseClaudeEditor, parseClaudeStatus, parseCodexEditor, parseCodexStatus, pickClaudeEnv } from './aiLogin.ts';
 import { bedrockCheckScript, bedrockRegionOf, localBedrockCheckOutput, codexWebSearchDisabled, toggleCodexWebSearch, readLocalConfig, parseRemoteConfigRead, REMOTE_CONFIG_READ_SCRIPT, parseIamPrecheck, parseAccessDenied, roleArnOf, deniedNoteGroup, setCodexWebSearch, withBedrockCheck, bedrockProbeScript, localBedrockProbeOutput, staleBedrockCheck, type BedrockIamCheck } from './bedrockIam.ts';
 import { SshMux, muxKey, muxSupported, MUX_DIR, sshErrorKind, sessionsFullMessage } from './sshMux';
-import { SsmTunnels, defaultTunnelDeps, tunnelApplies, sharedTunnelEnabled } from './ssmTunnel.ts';
+import { SsmTunnels, defaultTunnelDeps, tunnelApplies, sharedTunnelEnabled, defaultEicPushes, tunnelKey } from './ssmTunnel.ts';
 import { RemoteRecovery, LOCAL_TOOLS_RECONNECT_GROUP, LOCAL_TOOLS_RESTORED_GROUP } from './remoteRecovery.ts';
 import { ModelFallbackNotes } from './modelFallbackNote.ts';
 import { planEffortForModel, migrateComboEffort } from './engineEffort.ts';
@@ -5034,7 +5035,47 @@ const OWNED_AGENT_PREFIX = ownedAgentPrefix(OWNER);
  * 远端端口由那台机器的 sshd 分（`-R 127.0.0.1:0:…`），不再从 39100 起按机器递增 ——
  * 固定端口被别人（另一台电脑上的 KiroLex、没被回收的旧连接）占着时，重建会必然再失败。
  */
+/**
+ * **EC2 Instance Connect 推临时公钥：全进程一份**（`eicPush.ts`）—— 预检、ssh 主连接 / 一次性 ssh、Windows 的共享隧道都走它：
+ * 同一台机器只一个在飞、45 秒内推过就不推（ProxyCommand 也不推）、撞上限流按退避重试。
+ * 重试期间正在连这台机器的会话显示「连接中（AWS 限流，第 N 次重试）」。
+ */
+/** 正在 attach 远程机器的会话 → 那台机器（限流提示按机器找会话）。 */
+const eicAttaching = new Map<string, RemoteTarget>();
+/** 显示过限流提示的会话（attach 收尾时清掉那句）。 */
+const eicNoted = new Set<string>();
+const eicPushes = defaultEicPushes(
+  (level, message) => logger[level]('remote', message),
+  (target, info) => {
+    const key = tunnelKey(target);
+    for (const [sessionId, r] of eicAttaching) {
+      if (tunnelKey(r) !== key) continue;
+      eicNoted.add(sessionId);
+      emitNetStatus(sessionId, true, tr('Connecting (AWS throttling, retry {n})…', { n: info.attempt }));
+    }
+  },
+);
+setSsmPushFreshResolver((remote) => usesSsmTempKey(remote) && eicPushes.fresh(remote));
+/** attach 这台远程机器期间登记（限流提示找得到它）；收尾时摘掉，显示过限流提示的清掉那句。 */
+function eicAttachBegin(sessionId: string, remote: RemoteTarget): void {
+  if (usesSsmTempKey(remote)) eicAttaching.set(sessionId, remote);
+}
+function eicAttachEnd(sessionId: string, err?: unknown): void {
+  eicAttaching.delete(sessionId);
+  if (eicNoted.delete(sessionId)) mainWindow?.webContents.send('acp:net-status', { sessionId, offline: false, clear: true });
+  /*
+    **限流重试用完、这次 attach 失败了：会话上钉一句「AWS 暂时限流，稍后自动再试」**（不只是红点）——
+    钉到下一次 attach 成功为止（成功时撤掉）；不是限流的失败不动它（那些各有各的提示）。
+  */
+  const notice = throttleNoticeFor(err);
+  if (notice) stickySessionNotice(sessionId, notice, EIC_THROTTLE_NOTICE_GROUP, { pinned: true });
+  else if (!err) unpinSessionNotice(sessionId, EIC_THROTTLE_NOTICE_GROUP);
+}
+/** 「AWS 暂时限流」那句钉住提示的 group。 */
+const EIC_THROTTLE_NOTICE_GROUP = 'eic-throttle:';
 const sshMux: SshMux = new SshMux({
+  /* 起主连接之前：临时公钥先走全进程那一份（推成功了 ProxyCommand 就不再推） */
+  beforeConnect: (target) => (usesSsmTempKey(target) ? eicPushes.push(target) : Promise.resolve()),
   log: (level, message) => logger[level]('sshmux', message),
   localPort: () => localMcpServer?.port() || 0,
   owner: OWNER,
@@ -5200,7 +5241,7 @@ setMuxSocketResolver((remote) => (remote?.sshHost ? sshMux.liveSocketFor(remote)
  * **Windows 上每台 SSM 机器只开一条 SSM 隧道**（`ssmTunnel.ts`）——「SSM 就一条，SSH 多个没关系」。
  * 没有 ControlMaster 的平台才用；`config.json` 的 `"ssmSharedTunnel": false` 回到每会话一条 ProxyCommand。
  */
-const ssmTunnels = new SsmTunnels(defaultTunnelDeps((level, message) => logger[level]('ssm-tunnel', message)));
+const ssmTunnels = new SsmTunnels({ ...defaultTunnelDeps((level, message) => logger[level]('ssm-tunnel', message)), pushes: eicPushes });
 let tunnelSwitch = { at: 0, on: true };
 function ssmTunnelApplies(remote: RemoteTarget | undefined): boolean {
   if (muxSupported() || remote?.connectVia !== 'ssm') return false;
@@ -5212,12 +5253,25 @@ function ssmTunnelApplies(remote: RemoteTarget | undefined): boolean {
   }
   return tunnelApplies(remote, { muxSupported: muxSupported(), enabled: tunnelSwitch.on });
 }
-/** 要连这台机器之前：Windows 上的 SSM 机器先把共享隧道拉起来、推好公钥；别的什么都不做。失败不抛（照旧走 ProxyCommand）。 */
+/**
+ * 要连这台机器之前：Windows 上的 SSM 机器先把共享隧道拉起来、推好公钥；别的什么都不做。失败不抛（照旧走 ProxyCommand）——
+ * **只有一种例外**：推临时公钥被 AWS 限流、统一重试已经用完（`EicThrottledError`）。那时往上抛，不起这条 ssh：
+ * 不然等同一次推送的几条 ssh 会各自在 ProxyCommand 里再推一次，绕过去重和退避；交给调用方现有的重连退避。
+ */
 function prepareSsmTunnel(remote: RemoteTarget | undefined): Promise<unknown> {
   /* 临时密钥先异步备好（Windows 上要跑 icacls，原来是同步的，连接时整个主进程停住）—— 下面同步拼的 ssh 参数只读备好的那把 */
   const key = remote && usesSsmTempKey(remote) ? prepareSsmKey(remote).catch(() => undefined) : Promise.resolve();
-  if (!remote || !ssmTunnelApplies(remote)) return key;
-  return key.then(() => ssmTunnels.ensure(remote)).catch(() => undefined);
+  /* 不走隧道、也没有现成的复用连接（这条 ssh 要自己新建连接）：先走全进程那一份推送，ProxyCommand 就不再推 */
+  if (!remote || !ssmTunnelApplies(remote)) {
+    if (!remote || !usesSsmTempKey(remote) || sshMux.liveSocketFor(remote)) return key;
+    return key.then(() => eicPushes.push(remote)).catch(passThrottled);
+  }
+  return key.then(() => ssmTunnels.ensure(remote)).catch(passThrottled);
+}
+/** 限流重试用完的那种往上抛，别的吞掉（`prepareSsmTunnel`）。 */
+function passThrottled(err: unknown): undefined {
+  if (isEicThrottledError(err)) throw err;
+  return undefined;
 }
 setSsmTunnelResolver(
   (remote) => (ssmTunnelApplies(remote) ? ssmTunnels.liveFor(remote) : undefined),
@@ -5425,7 +5479,10 @@ async function verifyRemoteAdapter(remote: RemoteTarget, engine: 'claude' | 'cod
   const problem = adapterProblemMessage(host, engine, verdict);
   if (problem) return { ok: false, problem };
   /* Windows 上的 SSM 机器：先等共享隧道 + 刷新公钥（ssmTunnel.ts），否则推送过期时这条 ssh 会另起一条 SSM 连接 */
-  await prepareSsmTunnel(remote);
+  try { await prepareSsmTunnel(remote); } catch (err: any) {
+    /* AWS 限流、重试用完：不起这条 ssh（不然它在 ProxyCommand 里再推一次） */
+    return { ok: false, problem: String(err?.message || err) };
+  }
   return await new Promise<AdapterVerifyResult>((resolve) => {
     const child = spawn('ssh', buildSshArgs(remote, buildRemoteAdapterCommand(REMOTE_ADAPTER_BIN[engine], verdict)), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(remote) });
     let stdout = '';
@@ -5529,7 +5586,10 @@ async function runRemoteOnlyInstall(remote: RemoteTarget, engine: 'claude' | 'co
   const remoteTmp = `/tmp/kirolex-adapter-${Date.now()}.sh`;
   onChunk(`$ ssh ${host} … ONLY=${engine === 'kiro' ? 'kiro-cli' : REMOTE_ADAPTER_BIN[engine]} bash remote-bootstrap.sh\n`);
   /* Windows 上的 SSM 机器：先等共享隧道 + 刷新公钥（ssmTunnel.ts），否则推送过期时这条 ssh 会另起一条 SSM 连接 */
-  await prepareSsmTunnel(remote);
+  try { await prepareSsmTunnel(remote); } catch (err: any) {
+    /* AWS 限流、重试用完：不起这条 ssh */
+    return { code: null, tail: '', error: String(err?.message || err) };
+  }
   return await new Promise<{ code: number | null; tail: string; error?: string }>((resolve) => {
     const child = spawn('ssh', buildSshArgs(remote, remoteInstallCommand(remoteTmp, engine)), { stdio: ['pipe', 'pipe', 'pipe'], env: sshEnv(remote) });
     let tail = '';
@@ -5876,8 +5936,29 @@ async function runPreflight(remote: RemoteTarget, opts?: { force?: boolean }): P
       throw new Error(recent);
     }
   }
+  /*
+    **AWS 限流不是连不上**（eicPush.ts）：临时公钥先走全进程那一份推送（同一台机器只一个在飞、限流退避重试）。
+    重试用完还限流：说「AWS 暂时限流，稍后自动再试」，**不记熔断**（不然 20 秒内别的会话都拿这句「连不上」）。
+    别的错误（缺权限之类）这里不管，照旧往下走：ssh / ssm 预检会给原来那句话。
+  */
+  if (usesSsmTempKey(remote) && !sshMux.liveSocketFor(remote)) {
+    try {
+      await prepareSsmKey(remote);
+      await eicPushes.push(remote);
+    } catch (err: any) {
+      if (isEicThrottledError(err)) {
+        logger.warn('remote', `preflight ${host}: AWS 限流，重试用完 —— 这次不算连不上、不记熔断，稍后按重连退避再试`);
+        throw Object.assign(new Error(err.message), { preflightCode: 'unreachable', throttled: true });
+      }
+    }
+  }
   /* Windows 上的 SSM 机器：先把共享隧道拉起来（ssmTunnel.ts），这次 ssh 就直连它，不再单独走一遍 SSM 握手 */
-  await prepareSsmTunnel(remote);
+  try {
+    await prepareSsmTunnel(remote);
+  } catch (err: any) {
+    logger.warn('remote', `preflight ${host}: AWS 限流，重试用完 —— 这次不算连不上、不记熔断，稍后按重连退避再试`);
+    throw Object.assign(new Error(err.message), { preflightCode: 'unreachable', throttled: true });
+  }
   let args = buildSshArgs(remote, `bash -lc ${shellQuote(preflightScript())}`);
   let verdict = { code: 'unreachable', message: tr('Can\'t connect to {host}', { host }) } as ReturnType<typeof judgePreflight>;
   /** session 满了换连接重试过没有（只重试一次，见 `onMuxSessionsFull`） */
@@ -5968,11 +6049,21 @@ async function runPreflight(remote: RemoteTarget, opts?: { force?: boolean }): P
     const wait = backoffMs(attempt);
     logger.info('remote', `preflight ${host}: ${wait}ms 后再试一次（这类失败常在几秒内自愈）`);
     await new Promise((r) => setTimeout(r, wait));
+    /* 重拼一次：等了这么久，上一次那份里「临时公钥刚推过、ProxyCommand 不推」的判断可能已经过期 */
+    try {
+      await prepareSsmTunnel(remote);
+    } catch (err: any) {
+      logger.warn('remote', `preflight ${host}: AWS 限流，重试用完 —— 这次不算连不上、不记熔断，稍后按重连退避再试`);
+      throw Object.assign(new Error(err.message), { preflightCode: 'unreachable', throttled: true });
+    }
+    args = buildSshArgs(remote, `bash -lc ${shellQuote(preflightScript())}`);
   }
-  if (verdict.code === 'unreachable' && isSsm(remote) && !/SSM/.test(verdict.message)) {
+  if (verdict.code === 'unreachable' && isSsm(remote) && !verdict.throttled && !/SSM/.test(verdict.message)) {
     const ssm = await checkSsm(remote).catch(() => null);
     if (ssm) verdict = ssm;
   }
+  /* AWS 限流：一阵子的事，不记熔断（见上面推公钥那一段） */
+  if (verdict.throttled) throw Object.assign(new Error(verdict.message), { preflightCode: verdict.code, throttled: true });
   /* 记进熔断器：紧接着的那些会话直接复用，别把 sshd 压得更死 */
   reachability.fail(host, verdict.message);
   /* 带上判定（not-logged-in / unreachable …）：断网等待据此分清「没登录」和「连不上」（kiroLoginCheck / netProbeFor） */
@@ -5990,7 +6081,7 @@ async function checkSsm(remote: RemoteTarget): Promise<ReturnType<typeof judgePr
   const seen: { arn?: string } = {};
   const tools = { aws: findLocalTool('aws'), plugin: findLocalTool('session-manager-plugin') };
   /* Windows 上的 aws 可能是 aws.cmd：execFile 起不了它，runSsmTool（sshProxy.ts `runLocalTool`）会经 cmd.exe 起（sshProxy.ts `localToolSpawn`） */
-  const verdict = await ssmPreflight(remote, tools, (file, args) => runSsmTool(file, args, 20_000), seen);
+  const verdict = await ssmPreflight(remote, tools, (file, args) => runSsmTool(file, args, 20_000), seen, (r) => eicPushes.push(r));
   if (seen.arn) ssmArnOf.set(remote, seen.arn);
   logger.info('remote', `ssm 预检 ${remote.sshHost}（aws=${tools.aws || '无'}，plugin=${tools.plugin || '无'}）：${verdict ? verdict.message : '通过'}`);
   return verdict;
@@ -6012,7 +6103,10 @@ function ssmIdentityNote(remote: RemoteTarget, message: string): string {
  */
 async function checkSsmNoted(remote: RemoteTarget): Promise<ReturnType<typeof judgePreflight> | null> {
   const v = await checkSsm(remote);
-  if (!v) await prepareSsmTunnel(remote);
+  if (!v) {
+    /* AWS 限流、重试用完：「测试连接」就说限流，不再起那次 ssh */
+    try { await prepareSsmTunnel(remote); } catch (err: any) { return { code: 'unreachable', message: String(err?.message || err), throttled: true }; }
+  }
   return v && { ...v, message: ssmIdentityNote(remote, v.message) };
 }
 
@@ -21161,6 +21255,8 @@ ${hint}` : ''}` };
     const inFlight = attachInFlight.get(sessionId);
     if (inFlight) return inFlight;
     const attachOnce = async () => {
+    /** 这次 attach 的失败（`eicAttachEnd` 据此说限流 / 撤掉限流那句） */
+    let attachErr: unknown;
     attachingSessions.add(sessionId);
     emitSessionBusy(sessionId);
     try {
@@ -21256,6 +21352,8 @@ ${hint}` : ''}` };
       /* 准备本地工具之前（含挂载漂移后重起的那次）：删了 / 归档了就不往下走 */
       attachCheckpoint(attachLive, sessionId, 'before local tools');
       if (profile.remote?.sshHost) {
+        /* 推临时公钥撞上 AWS 限流时，这条会话上显示「连接中（AWS 限流，第 N 次重试）」（eicPushes） */
+        eicAttachBegin(sessionId, profile.remote);
         /* 没有项目目录（记录里没记、渲染层又只给了 `'~'`）→ 用会话目录，和本地那条路一致 */
         resolvedCwd = localDirOrSessionDir(sessionId, resolvedCwd);
         /*
@@ -21538,11 +21636,13 @@ ${hint}` : ''}` };
       /* 漂移不是失败：外面按记录重起，那边记过日志了 */
       noteLocalKiroAuthFailure(sessionId, err);   // 本机 kiro 没登录：关闸、记 [kiro-login]
       if (!(err instanceof MountDriftError)) logger.warn('attach', attachFailureLine(sessionId, store.readRecord(sessionId)?.profile, err));
+      attachErr = err;
       throw err;
     } finally {
       /* 没走到上面那一步（中途失败 / 被删）：记下的那句作废 */
       modelFallback.discard(sessionId);
       attachingSessions.delete(sessionId);
+      eicAttachEnd(sessionId, attachErr);
       emitSessionBusy(sessionId);
     }
     };
@@ -21724,7 +21824,7 @@ ${hint}` : ''}` };
     if (r.remote) {
       /* 密码登录的机器不把密码放进环境变量：终端是交互的，ssh 会自己在窗口里问（Windows 上命令会写进临时 .cmd，不能带明文） */
       /* Windows 上的 SSM 机器：先等共享隧道 + 刷新公钥（ssmTunnel.ts），否则推送过期时这条 ssh 会另起一条 SSM 连接 */
-      await prepareSsmTunnel(r.remote);
+      try { await prepareSsmTunnel(r.remote); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
       argv = ['ssh', ...withTty(buildSshArgs(r.remote, remoteKiroLoginCommand(remoteKiroBin(r.remote) || 'kiro-cli', choice)))];
     } else {
       const cli = kiroBinProblem() ? null : resolveKiroCli();
@@ -23984,7 +24084,7 @@ ${hint}` : ''}` };
       else logger.info('remote', 'bootstrap 没读到本机的登录参数 —— 远端没登录时只会提示');
     } catch { /* 读不到就只提示，不猜 */ }
     /* Windows 上的 SSM 机器：先等共享隧道 + 刷新公钥（ssmTunnel.ts），否则推送过期时这条 ssh 会另起一条 SSM 连接 */
-    await prepareSsmTunnel(target);
+    try { await prepareSsmTunnel(target); } catch (err: any) { return { ok: false, code: null, error: String(err?.message || err) }; }
     const args = buildSshArgs(
       target,
       `cat > ${remoteTmp} && ${loginEnvStr}FORCE=${input.force ? 1 : 0} bash ${remoteTmp}; rc=$?; rm -f ${remoteTmp}; exit $rc`,

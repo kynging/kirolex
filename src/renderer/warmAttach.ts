@@ -6,10 +6,20 @@
  * 预连接**哪些**会话不归这里管（`sessionsToWarm` / `remoteWarmCut`）。
  */
 
-/** AWS 限流（EC2 Instance Connect 的 SendSSHPublicKey 最常见）。别的错误（连不上、到上限、没装适配器）不算。 */
+/**
+ * AWS 限流（EC2 Instance Connect 的 SendSSHPublicKey 最常见）。别的错误（连不上、到上限、没装适配器）不算。
+ * 主进程限流重试用完后说的那句（eicPush.ts `eicThrottledMessage`，中英两版）也算。
+ */
 export function isThrottleError(err: unknown): boolean {
   const s = String((err as any)?.message ?? err ?? '');
-  return /ThrottlingException|TooManyRequests|Rate exceeded/i.test(s);
+  return /ThrottlingException|TooManyRequests|Rate exceeded|Server is busy|AWS 暂时限流|AWS is temporarily throttling/i.test(s);
+}
+
+/** 当前会话排最前（同一台机器一条接一条时，它先连）；其余保持原来的顺序。 */
+export function currentFirst<T extends { id: string }>(items: T[], currentId: string | null | undefined): T[] {
+  if (!currentId) return items;
+  const hit = items.filter((s) => s.id === currentId);
+  return hit.length ? [...hit, ...items.filter((s) => s.id !== currentId)] : items;
 }
 
 /** 限流后的等待（毫秒）：重试两次。 */

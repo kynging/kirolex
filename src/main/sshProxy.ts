@@ -26,6 +26,7 @@ import type { RemoteTarget } from './config';
 import { tr, trConcat } from './uiText.ts';
 import { logger } from './logger.ts';
 import { lagPhases } from './mainLag.ts';
+import { isEicThrottle, eicThrottledMessage, isEicThrottledError } from './eicPush.ts';
 
 /**
  * 包一层单引号给 `/bin/sh` —— `ProxyCommand` 的值是交给 shell 跑的，
@@ -731,6 +732,10 @@ export function ssmKeyPushFailure(stderr: string, remote: SsmFields & Pick<Remot
   let user = 'ec2-user';
   try { user = ssmOsUser(remote); } catch { /* 只是提示里的用户名 */ }
   const own = tr('Or, under Advanced, choose "Use my own private key (no temporary key)".');
+  /* 限流是一阵子的事（同一台机器一下子推太多次）：不是权限也不是私钥的问题，别让人去改私钥 */
+  if (!/AccessDenied|not authorized to perform/i.test(s) && isEicThrottle(s)) {
+    return { why: eicThrottledMessage(id), hint: '' };
+  }
   if (/AccessDenied|not authorized to perform/i.test(s)) {
     const policy = JSON.stringify({
       Effect: 'Allow',
@@ -750,6 +755,12 @@ export function ssmKeyPushFailure(stderr: string, remote: SsmFields & Pick<Remot
   };
 }
 
+let pushFreshResolver: ((remote: SsmFields & KeyFields & Pick<RemoteTarget, 'sshHost'>) => boolean) | undefined;
+/** 主进程注入：这台机器的临时公钥刚被全进程那一份（`eicPush.ts`）推过、还新鲜吗。不注入 = 每条 ssh 都在 ProxyCommand 里自己推。 */
+export function setSsmPushFreshResolver(fn?: (remote: SsmFields & KeyFields & Pick<RemoteTarget, 'sshHost'>) => boolean): void {
+  pushFreshResolver = fn;
+}
+
 /**
  * **建连接那一路的传输参数**：SSM 时是 ProxyCommand + HostKeyAlias，否则就是原来的跳板参数
  * （没跳板 = 空数组，直连那条路一个字节都不变）。`buildSshArgs` 和 mux 的 master 都走这里。
@@ -767,6 +778,8 @@ export function ssmKeyPushFailure(stderr: string, remote: SsmFields & Pick<Remot
 export function transportArgs(remote: Pick<RemoteTarget, 'proxyJump' | 'identityFile' | 'sshHost'> & SsmFields & KeyFields): string[] {
   if (!isSsm(remote)) return proxyArgs(remote);
   assertSsmKeyUsable(remote);
+  /* 全进程共用的推送（`eicPush.ts`）刚推过、还新鲜：这条 ssh 不再自己推一次 —— 重启时同一台机器 1 秒内推好几次就是这么来的 */
+  const pushHere = usesSsmTempKey(remote) && !pushFreshResolver?.(remote);
   const aws = findLocalTool('aws') || 'aws';
   const flavor = sshFlavor();
   const pluginDir = pluginDirIfOffPath(process.env, flavor);
@@ -777,7 +790,7 @@ export function transportArgs(remote: Pick<RemoteTarget, 'proxyJump' | 'identity
       推送失败 `&&` 后面不跑，报错走 stderr（`ssmKeyPushFailure` 照样认）。
     */
     const start = `${winRun(aws)} ${startSessionArgs(remote).join(' ')}`;
-    const segs = usesSsmTempKey(remote)
+    const segs = pushHere
       ? [`${winRun(aws)} ${sendKeyArgs(remote, `file://${ensureSsmKey(remote).privateKey}.pub`).map((a) => (a.startsWith('file://') ? `"${a}"` : winq(a))).join(' ')} >NUL`, start]
       : [start];
     return [
@@ -786,7 +799,7 @@ export function transportArgs(remote: Pick<RemoteTarget, 'proxyJump' | 'identity
     ];
   }
   let proxy = ssmProxyCommand(remote, { aws, pluginDir });
-  if (usesSsmTempKey(remote)) {
+  if (pushHere) {
     const push = [shq(aws), ...sendKeyArgs(remote, ensureSsmKey(remote).publicKey).map(shq)].join(' ');
     proxy = `9>/dev/null; ${push} >/dev/null && exec ${proxy}`;
   }
@@ -818,7 +831,9 @@ export function setSshPrepareHook(fn?: (remote: RemoteTarget) => Promise<unknown
 }
 /**
  * 起一条 ssh 之前调：Windows 上的 SSM 机器先等共享隧道就绪、推送新鲜（`SsmTunnels.ensure`），
- * 这样 `buildSshArgs` 才会给出隧道端口；推送过期（> 45 秒）时不等就会另起一条每会话 ProxyCommand。不抛。
+ * 这样 `buildSshArgs` 才会给出隧道端口；推送过期（> 45 秒）时不等就会另起一条每会话 ProxyCommand。
+ * 只在推临时公钥被 AWS 限流、统一重试用完（`EicThrottledError`）时抛 —— 调用方别再起这条 ssh（它会在 ProxyCommand 里再推一次），
+ * 交给自己的重连退避；别的失败照旧不抛。
  * acp-client（connect / 断开时清理）、hostOps（诊断取证）、loopVerify（校验）都走它。
  */
 export function prepareSshFor(remote: RemoteTarget | undefined): Promise<void> {
@@ -827,5 +842,5 @@ export function prepareSshFor(remote: RemoteTarget | undefined): Promise<void> {
   const key = usesSsmTempKey(remote) ? prepareSsmKey(remote).then(() => undefined, () => undefined) : Promise.resolve();
   if (!sshPrepareHook) return key;
   const hook = sshPrepareHook;
-  return key.then(() => hook(remote)).then(() => undefined, () => undefined);
+  return key.then(() => hook(remote)).then(() => undefined, (err) => { if (isEicThrottledError(err)) throw err; });
 }

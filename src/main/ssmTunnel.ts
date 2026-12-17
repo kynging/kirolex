@@ -27,6 +27,7 @@ import net from 'net';
 import type { RemoteTarget } from './config';
 import { taskkillTree } from './procTree.ts';
 import { findLocalTool, localToolSpawn, pluginDirIfOffPath, runLocalTool, sendKeyArgs, ensureSsmKey, prepareSsmKey, usesSsmTempKey, ssmOsUser } from './sshProxy.ts';
+import { EicPushes, isEicThrottledError, type EicPushDeps } from './eicPush.ts';
 
 export type TunnelTarget = Pick<RemoteTarget, 'sshHost' | 'sshPort' | 'connectVia' | 'ssmInstanceId' | 'ssmRegion' | 'ssmProfile' | 'ssmUseOwnKey'> & { id?: string };
 
@@ -50,7 +51,7 @@ export interface TunnelDeps {
   /** 这个端口现在连得上吗（host 是 127.0.0.1 或 ::1）。 */
   probe: (host: string, port: number) => Promise<boolean>;
   /** 推一次临时公钥（`aws ec2-instance-connect send-ssh-public-key`）；失败就抛。 */
-  pushKey: (target: TunnelTarget) => Promise<void>;
+  pushKey: (target: TunnelTarget, opts?: { timeoutMs?: number }) => Promise<void>;
   /** 这台机器要不要推公钥（= sshProxy `usesSsmTempKey`）。 */
   needsPush: (target: TunnelTarget) => boolean;
   /** 推送记在哪把钥匙 + 哪个登录用户上（同一台机器，不同 id 的快照用的是不同的临时私钥）。 */
@@ -69,6 +70,11 @@ export interface TunnelDeps {
   probeEveryMs?: number;
   /** 收掉隧道进程整棵树（Windows：`taskkill /T /F`；默认只 `proc.kill()`）。 */
   killTree?: (proc: TunnelProc) => void;
+  /**
+   * 全进程共用的推公钥（`eicPush.ts`：一台机器只一个在飞、限流退避重试）—— 主进程把预检、ssh 直连用的同一份传进来。
+   * 不传就按上面的 `pushKey` / `pushKeyId` / `pushFreshMs` 自己建一份。
+   */
+  pushes?: EicPushes<TunnelTarget>;
 }
 
 interface Tunnel {
@@ -92,6 +98,11 @@ export function tunnelKey(t: TunnelTarget): string {
 }
 
 /** `ssm start-session` 端口转发的参数（不含 aws 本身）。三个 SSM 值已经过了 `validateTarget` 的白名单。 */
+/** 推送按什么归一：同一台机器（`tunnelKey`）+ 同一把私钥 + 同一个登录用户。 */
+export function eicPushId(t: TunnelTarget, keyId: (t: TunnelTarget) => string = defaultPushKeyId): string {
+  return `${tunnelKey(t)}#${keyId(t)}`;
+}
+
 export function tunnelArgs(t: TunnelTarget, localPort: number): string[] {
   const port = t.sshPort && t.sshPort > 0 ? t.sshPort : 22;
   return [
@@ -112,8 +123,7 @@ export function tunnelDenied(stderr: string): boolean {
 export class SsmTunnels {
   private tunnels = new Map<string, Tunnel>();
   private starting = new Map<string, Promise<Tunnel>>();
-  private pushes = new Map<string, number>();
-  private pushing = new Map<string, Promise<void>>();
+  private pushes: EicPushes<TunnelTarget>;
   /** 会话 → 它用的那条隧道（引用计数）。 */
   private holders = new Map<string, string>();
   private idleTimers = new Map<string, NodeJS.Timeout>();
@@ -128,6 +138,14 @@ export class SsmTunnels {
 
   constructor(deps: TunnelDeps) {
     this.deps = deps;
+    this.pushes = deps.pushes || new EicPushes<TunnelTarget>({
+      pushKey: deps.pushKey,
+      idOf: (t) => eicPushId(t, deps.pushKeyId),
+      log: deps.log,
+      label: (x) => x.sshHost || tunnelKey(x),
+      now: deps.now,
+      freshMs: deps.pushFreshMs,
+    });
   }
 
   private now(): number { return this.deps.now ? this.deps.now() : Date.now(); }
@@ -153,15 +171,8 @@ export class SsmTunnels {
   liveFor(t: TunnelTarget): { host: string; port: number } | undefined {
     const tun = this.tunnels.get(tunnelKey(t));
     if (!tun || !tun.ready || !alive(tun.proc)) return undefined;
-    if (this.deps.needsPush(t)) {
-      const at = this.pushes.get(this.pushId(t));
-      if (at === undefined || this.now() - at >= (this.deps.pushFreshMs ?? 45_000)) return undefined;
-    }
+    if (this.deps.needsPush(t) && !this.pushes.fresh(t)) return undefined;
     return { host: tun.host, port: tun.port };
-  }
-
-  private pushId(t: TunnelTarget): string {
-    return `${tunnelKey(t)}#${this.deps.pushKeyId(t)}`;
   }
 
   /**
@@ -169,6 +180,7 @@ export class SsmTunnels {
    * 正在退避 / 重建时**等它**（同一台机器的调用共用同一个重建任务），不各自另起 ProxyCommand。
    * 返回 undefined 只有三种：这台机器被拒用端口转发（AccessDenied）、等到的这次重建也失败了、推公钥失败 ——
    * 那时调用方这一次走每会话 ProxyCommand。
+   * **推公钥被 AWS 限流、重试用完**（`EicThrottledError`）不回退、往上抛：回退的 ProxyCommand 会各自再推一次，绕过去重和退避。
    */
   async ensure(t: TunnelTarget): Promise<{ host: string; port: number } | undefined> {
     if (this.closed) return undefined;
@@ -199,6 +211,7 @@ export class SsmTunnels {
         this.deps.log('warn', `SSM 隧道 ${key}：推临时公钥失败（${String(err?.message || err).slice(0, 200)}）—— 这次走每会话 ProxyCommand`);
         /* 失败返回也要排空闲关闭：上面已经取消了空闲计时器，没人引用的隧道（比如只是预检建的）不排就会一直留着 */
         if (!this.hasHolders(key)) this.scheduleIdle(key);
+        if (isEicThrottledError(err)) throw err;
         return undefined;
       }
     }
@@ -236,15 +249,9 @@ export class SsmTunnels {
     return p;
   }
 
-  private async push(t: TunnelTarget): Promise<void> {
-    const id = this.pushId(t);
-    const at = this.pushes.get(id);
-    if (at !== undefined && this.now() - at < (this.deps.pushFreshMs ?? 45_000)) return;
-    const pending = this.pushing.get(id);
-    if (pending) return pending;
-    const p = this.deps.pushKey(t).then(() => { this.pushes.set(id, this.now()); }).finally(() => { this.pushing.delete(id); });
-    this.pushing.set(id, p);
-    return p;
+  /** 推送走全进程共用的那一份（新鲜就不推、并发只推一次、限流退避重试，见 `eicPush.ts`）。 */
+  private push(t: TunnelTarget): Promise<void> {
+    return this.pushes.push(t);
   }
 
   /**
@@ -493,20 +500,34 @@ export function defaultTunnelDeps(log: TunnelDeps['log']): TunnelDeps {
       sock.once('connect', () => done(true));
       sock.once('error', () => done(false));
     }),
-    pushKey: async (t) => {
-      const r = await runLocalTool(awsPath(), sendKeyArgs(t, (await prepareSsmKey(t)).publicKey), 30_000);
-      /* 只看退出码：Roles Anywhere 的 credential_process 会在 stderr 打「could not parse PEM data」之类的噪音 */
-      if (r.code !== 0) throw new Error(r.stderr.trim() || `exit ${r.code}`);
-    },
+    pushKey: defaultPushKey,
     /*
       **整棵树一起收**：Windows 上 `proc.kill()` 只结束 aws.exe（aws.cmd 时只结束 cmd.exe），真正听端口的
       session-manager-plugin 会活下来变成孤儿隧道。根进程还活着时 `taskkill /PID <根> /T /F` 按父子关系整棵结束。
     */
     killTree: (proc) => killTunnelTree(proc),
     needsPush: (t) => usesSsmTempKey(t),
-    pushKeyId: (t) => `${ensureSsmKey(t).privateKey}|${ssmOsUser(t)}`,
+    pushKeyId: defaultPushKeyId,
     log,
   };
+}
+
+/** 真推一次临时公钥（`aws ec2-instance-connect send-ssh-public-key`，参数同「测试连接」的 `sendKeyArgs`）；失败抛 stderr。 */
+export async function defaultPushKey(t: TunnelTarget, opts?: { timeoutMs?: number }): Promise<void> {
+  /* 限流重试那几次：超时不超过剩下的预算（eicPush.ts），到点把 aws 杀掉 */
+  const timeoutMs = Math.max(1, Math.min(30_000, opts?.timeoutMs ?? 30_000));
+  const r = await runLocalTool(findLocalTool('aws') || 'aws', sendKeyArgs(t, (await prepareSsmKey(t)).publicKey), timeoutMs);
+  /* 只看退出码：Roles Anywhere 的 credential_process 会在 stderr 打「could not parse PEM data」之类的噪音 */
+  if (r.code !== 0) throw new Error(r.stderr.trim() || `exit ${r.code}`);
+}
+
+function defaultPushKeyId(t: TunnelTarget): string {
+  return `${ensureSsmKey(t).privateKey}|${ssmOsUser(t)}`;
+}
+
+/** 主进程那一份全局推公钥：隧道、预检、ssh 直连都用它。 */
+export function defaultEicPushes(log: TunnelDeps['log'], onThrottle?: EicPushDeps<TunnelTarget>['onThrottle']): EicPushes<TunnelTarget> {
+  return new EicPushes<TunnelTarget>({ pushKey: defaultPushKey, idOf: (t) => eicPushId(t), log, label: (t) => t.sshHost || tunnelKey(t), onThrottle });
 }
 
 /** 收掉隧道进程整棵树：Windows 上根进程还活着就 `taskkill /T /F`（不等它做完，退出路径上也能用），否则 `kill()`。 */

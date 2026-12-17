@@ -11,6 +11,7 @@
 import type { RemoteTarget } from './config';
 import { tr, trList } from './uiText.ts';
 import { userInfo } from 'node:os';
+import { isEicThrottle, isEicThrottledError, eicThrottledMessage } from './eicPush.ts';
 import { isSsm, ssmKeyPushFailure, usesSsmTempKey, ssmKeyUnusable, prepareSsmKey, sendKeyArgs } from './sshProxy.ts';
 
 export type PreflightCode = 'ok' | 'unreachable' | 'missing-tools' | 'not-logged-in';
@@ -34,6 +35,16 @@ export interface Preflight {
   /** 缺了哪些命令（`missing-tools` 时有值）。 */
   missing?: string[];
   raw?: string;
+  /**
+   * AWS 限流（EC2 Instance Connect 推临时公钥）——一阵子的事，不是「连不上」：
+   * 调用方别记进 20 秒熔断（`reachability`），稍后照常重连。
+   */
+  throttled?: boolean;
+}
+
+/** 推临时公钥被 AWS 限流的那句结论（`throttled: true`）。 */
+function throttledVerdict(host: string, raw: string): Preflight {
+  return { code: 'unreachable', message: eicThrottledMessage(host), raw: raw.slice(0, 300), throttled: true };
 }
 
 /**
@@ -144,6 +155,10 @@ export function judgePreflight(
   const host = remote.sshHost || 'remote';
   const out = String(stdout || '');
   if (exitCode !== 0 && !/HAVE |MISS /.test(out)) {
+    /* ProxyCommand 里推临时公钥被限流：说限流，不说连不上 / 改私钥 */
+    if (isSsm(remote) && /SendSSHPublicKey/i.test(String(stderr || '')) && !/AccessDenied|not authorized to perform/i.test(String(stderr || '')) && isEicThrottle(stderr)) {
+      return throttledVerdict(host, firstLine(stderr) || String(stderr || ''));
+    }
     const known = sshFailure(stderr, remote);
     if (known) {
       return {
@@ -509,7 +524,11 @@ export type SsmRun = (file: string, args: string[]) => Promise<{ code: number | 
  * 临时公钥模式下再推一次公钥（`ec2-instance-connect send-ssh-public-key`，60 秒后自己失效）。
  */
 /** `seen.arn`：`sts get-caller-identity` 问到的身份（「测试连接」要给人看实际用的是谁）。 */
-export async function ssmPreflight(remote: RemoteTarget, tools: SsmTools, run: SsmRun, seen?: { arn?: string }): Promise<Preflight | null> {
+/**
+ * `push`：全进程共用的推公钥（`eicPush.ts`，一台机器只一个在飞、刚推过就不推、限流退避重试）。
+ * 不传就照旧自己用 `run` 推一次。
+ */
+export async function ssmPreflight(remote: RemoteTarget, tools: SsmTools, run: SsmRun, seen?: { arn?: string }, push?: (remote: RemoteTarget) => Promise<void>): Promise<Preflight | null> {
   const host = remote.sshHost || remote.ssmInstanceId || 'remote';
   const fail = (why: string, hint: string): Preflight => ({
     code: 'unreachable',
@@ -568,8 +587,20 @@ export async function ssmPreflight(remote: RemoteTarget, tools: SsmTools, run: S
     try { args = sendKeyArgs(remote, (await prepareSsmKey(remote)).publicKey); } catch (err: any) {
       return fail(tr('the temporary SSH key could not be prepared ({err})', { err: String(err?.message || err) }), tr('Or, under Advanced, choose "Use my own private key (no temporary key)".'));
     }
-    const sent = await run(tools.aws, args);
+    let sent: { code: number | null; stderr: string };
+    if (push) {
+      try {
+        await push(remote);
+        sent = { code: 0, stderr: '' };
+      } catch (err: any) {
+        if (isEicThrottledError(err)) return throttledVerdict(host, String(err?.message || err));
+        sent = { code: 1, stderr: String(err?.message || err) };
+      }
+    } else {
+      sent = await run(tools.aws, args);
+    }
     if (sent.code !== 0) {
+      if (!/AccessDenied|not authorized to perform/i.test(sent.stderr) && isEicThrottle(sent.stderr)) return throttledVerdict(host, firstLine(sent.stderr));
       const known = ssmFailure(sent.stderr, remote);
       if (known) return fail(known.why, known.hint);
       return fail(

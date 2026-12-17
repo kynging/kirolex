@@ -627,7 +627,7 @@ export class AcpClient extends EventEmitter {
           execFile('ssh', [...buildSshArgs(this.remote, remoteKillTree(pid))],
             { timeout: 15_000, env: sshEnv(this.remote) }, () => {});
         } catch { /* 收尾失败不该影响断开本身 */ }
-      });
+      }, () => { /* AWS 限流（推临时公钥重试用完）：这次不杀，孤儿清理会收它 */ });
     }
     this.rejectAllPending(new Error('Disconnected'));
   }

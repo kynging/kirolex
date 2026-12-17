@@ -1119,8 +1119,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   },
   /** The current turn is being resent (stall retry / model swap): drop the
    *  partial assistant output so the retry does not duplicate it on screen. */
-  /** 本机连不上模型服务（netOffline.ts）：在等网络回来（offline + 那句提示）/ 不等了 */
-  onNetStatus: (callback: (data: { sessionId: string; offline: boolean; text?: string }) => void) => {
+  /** 本机连不上模型服务（netOffline.ts）：在等网络回来（offline + 那句提示）/ 不等了。`clear`：撤掉主进程放上去的那句（如「AWS 限流」重试提示） */
+  onNetStatus: (callback: (data: { sessionId: string; offline: boolean; text?: string; clear?: boolean }) => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('acp:net-status', handler);
     return () => ipcRenderer.removeListener('acp:net-status', handler);

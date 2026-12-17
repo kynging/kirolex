@@ -161,7 +161,8 @@ export class SshHost implements HostOps {
   /** 跑一条远端命令，拿 stdout；任何失败（连不上、非零退出、超时）都返回 `''`。 */
   private run(script: string): Promise<string> {
     const ready = this.deps.prepare ? this.deps.prepare(this.remote).catch(() => undefined) : prepareSshFor(this.remote);
-    return ready.then(() => this.runNow(script));
+    /* AWS 限流（推临时公钥重试用完，prepareSshFor 抛）：不起这条 ssh，按「任何失败都返回 ''」 */
+    return ready.then(() => this.runNow(script), () => '');
   }
 
   private runNow(script: string): Promise<string> {

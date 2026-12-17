@@ -375,6 +375,8 @@ export const ZH_MODULES_B: Record<string, string> = {
   '{name} (old config)': '{name} (旧配置)',
   'The login user may only contain letters, digits and `. _ -` ({user}).': '登录用户只能用字母、数字和 `. _ -`（{user}）。',
   'Or, under Advanced, choose "Use my own private key (no temporary key)".': '另一个办法：在「高级」里勾选「改用自己的私钥（不推临时公钥）」。',
+  'AWS is temporarily throttling requests ({host}: EC2 Instance Connect); KiroLex will retry automatically in a moment.': 'AWS 暂时限流，稍后自动再试（{host}：EC2 Instance Connect 推临时公钥太频繁）',
+  'Connecting (AWS throttling, retry {n})…': '连接中（AWS 限流，第 {n} 次重试）…',
   'your AWS identity is not allowed to push a temporary SSH key to {id} (missing ec2-instance-connect:SendSSHPublicKey)': '你的 AWS 身份没有权限给 {id} 推临时 SSH 公钥（缺 ec2-instance-connect:SendSSHPublicKey）',
   'pushing the temporary SSH key with EC2 Instance Connect failed ({err})': '用 EC2 Instance Connect 推临时 SSH 公钥失败了（{err}）',
   'the temporary SSH key could not be prepared ({err})': '临时 SSH 密钥没能准备好（{err}）',

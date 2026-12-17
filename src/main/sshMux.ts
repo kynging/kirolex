@@ -52,6 +52,7 @@
 
 import { spawn, type ChildProcess } from 'child_process';
 import { transportArgs, identityArgs, connectTimeoutFor, assertSafeSshHost, isSsm, ssmKeyPushFailure } from './sshProxy.ts';
+import { isEicThrottledError } from './eicPush.ts';
 import { batchModeFor, sshEnv } from './sshAuth.ts';
 import { tr } from './uiText.ts';
 import type { RemoteTarget } from './config';
@@ -61,6 +62,7 @@ import type { RemoteTarget } from './config';
  * `id` / `ssmUseOwnKey`：临时公钥放在哪个目录、推不推（sshProxy.ts `usesSsmTempKey`）。
  */
 type MuxSsm = Pick<RemoteTarget, 'connectVia' | 'ssmInstanceId' | 'ssmRegion' | 'ssmProfile' | 'ssmUseOwnKey'> & { id?: string };
+export type MuxTarget = { sshHost: string; sshPort?: number; identityFile?: string; proxyJump?: string; passwordCipher?: string } & MuxSsm;
 import fs from 'fs';
 import net from 'net';
 import os from 'os';
@@ -331,6 +333,12 @@ export interface MuxDeps {
    * 「本机工具连接中断，正在重连（第 N 次）」。连上之后是 `onReady`。
    */
   onHealing?(key: string, attempt: number): void;
+  /**
+   * 起主连接 / 备用连接之前等一下（主进程注入：SSM 临时公钥先走全进程共用的那一份推送，`eicPush.ts`）。
+   * 推成功了 ProxyCommand 就不再自己推；别的失败不挡 —— 照旧由 ProxyCommand 推、报错。
+   * **AWS 限流、重试用完**（`EicThrottledError`）不起 ssh（它会在 ProxyCommand 里再推一次）：主连接按自愈退避再来，备用连接这次不开。
+   */
+  beforeConnect?(target: MuxTarget): Promise<unknown>;
   /** 退避表（毫秒）。可注入**只为测试** —— 真机上用 `HEAL_BACKOFF_MS`。 */
   healBackoffMs?: readonly number[];
   /** 探 socket（默认 `probeSocket`）。可注入只为测试：Windows 上没有 unix socket。 */
@@ -461,6 +469,15 @@ export class SshMux {
     while (used.has(spareControlPath(base, n))) n += 1;
     const socket = spareControlPath(base, n);
     if (!(await this.probe(socket))) clearStaleSocket(socket);
+    /* 备用连接也是新建连接：临时公钥同样先走全进程那一份推送；限流重试用完就这次不开 */
+    if (this.deps.beforeConnect) {
+      let throttled = false;
+      await this.deps.beforeConnect(target).catch((err) => { if (isEicThrottledError(err)) throttled = true; });
+      if (throttled) {
+        this.deps.log('warn', `${key} 推临时公钥被 AWS 限流、重试用完 —— 这次不开备用复用连接`);
+        return undefined;
+      }
+    }
     const localPort = this.deps.localPort();
     const args = masterArgs({ ...target, socket, localPort, forward: false });
     const proc = (this.deps.spawnSsh || ((a: string[]) => spawn('ssh', a, { stdio: ['ignore', 'pipe', 'pipe'], env: sshEnv(target) })))(args);
@@ -592,6 +609,17 @@ export class SshMux {
       说 `Allocated port N`；在那之前 entry.remotePort 是 0，不许交出去。
       每次重建都重新分 —— 上一次那个端口可能正被一条还没被回收的旧连接占着。
     */
+    if (this.deps.beforeConnect) {
+      let throttled: unknown;
+      await this.deps.beforeConnect(target).catch((err) => { if (isEicThrottledError(err)) throttled = err; });
+      /* 等推送的这段时间里被 `close` 了（close 先摘 wanted）：不再起 */
+      if (!this.wanted.has(key)) throw new Error(tr('The shared connection to {host} was closed while it was being set up', { host: key }));
+      if (throttled) {
+        this.deps.log('warn', `${key} 推临时公钥被 AWS 限流、重试用完 —— 这次不起主连接，按退避再来`);
+        this.scheduleHeal(key);
+        throw throttled;
+      }
+    }
     const localPort = this.deps.localPort();
     const args = masterArgs({ ...target, socket, remotePort: 0, localPort });
     const proc = (this.deps.spawnSsh || ((a: string[]) => spawn('ssh', a, { stdio: ['ignore', 'pipe', 'pipe'], env: sshEnv(target) })))(args);
@@ -659,7 +687,7 @@ export class SshMux {
       this.scheduleHeal(key);
       /* 临时公钥没推上去（缺 SendSSHPublicKey 权限之类）：原文是一段 aws 报错 + "Connection closed"，翻成人话 */
       const push = isSsm(target) ? ssmKeyPushFailure(entry.stderr, target) : null;
-      const detail = push ? `${push.why}. ${push.hint}` : (entry.stderr.trim() || tr('(ssh printed nothing)'));
+      const detail = push ? (push.hint ? `${push.why}. ${push.hint}` : push.why) : (entry.stderr.trim() || tr('(ssh printed nothing)'));
       throw new Error(tr('The shared connection to {host} could not be set up. {detail}', { host: key, detail }));
     }
     readyAt = Date.now();

@@ -554,7 +554,7 @@ declare global {
       /** 就地确认没确认过的 MCP（主进程 `acp:mcp-confirm-untrusted`） */
       confirmUntrustedMcp?: (keys: string[], via: 'notice' | 'settings') => Promise<{ ok: boolean; confirmed?: string[]; error?: string; untrusted?: Array<{ comboId: string; server: string; key: string }> }>;
       onTurnRestart: (callback: (data: { sessionId: string }) => void) => () => void;
-      onNetStatus?: (callback: (data: { sessionId: string; offline: boolean; text?: string }) => void) => () => void;
+      onNetStatus?: (callback: (data: { sessionId: string; offline: boolean; text?: string; clear?: boolean }) => void) => () => void;
       onTurnQuiet: (callback: (data: { sessionId: string; quietSeconds: number; openTools?: number; toolIdleSeconds?: number; interruptInSeconds?: number | null; boundBy?: 'tool' | 'quiet'; boundSeconds?: number }) => void) => () => void;
       onTurnWedged: (callback: (data: { sessionId: string; produced: boolean; silentStall?: 'resend' | 'repeated' }) => void) => () => void;
       getBusyMap: () => Promise<Record<string, string>>;

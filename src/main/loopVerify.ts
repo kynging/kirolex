@@ -180,7 +180,10 @@ export function runVerifier(req: VerifyRequest, env: NodeJS.ProcessEnv, ssh: Ssh
   // Remote: let the shared SSM tunnel (Windows) get ready and the key push be fresh before
   // the argv is built, or this ssh would open its own SSM session.
   const ready = !req.remote?.sshHost ? Promise.resolve() : ssh.prepare ? ssh.prepare(req.remote).catch(() => undefined) : prepareSshFor(req.remote);
-  return ready.then(() => runVerifierNow(req, env, ssh));
+  /* AWS 限流（推临时公钥重试用完，prepareSshFor 抛）：不起这条 ssh，算校验器这次没跑成（blocked，不是检查失败） */
+  return ready.then(() => runVerifierNow(req, env, ssh), (err: any) => ({
+    ran: false, exitCode: null, output: '', host: 'remote' as const, durationMs: 0, timedOut: false, error: String(err?.message || err),
+  }));
 }
 
 function runVerifierNow(req: VerifyRequest, env: NodeJS.ProcessEnv, ssh: SshTools): Promise<VerifyResult> {
