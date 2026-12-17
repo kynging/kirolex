@@ -14,6 +14,7 @@ import { autoFoldPanels, filePanelMax } from './panelFit';
 import { SCHEDULE_DISMISSED_KEY, endedElsewhereSummary, schedulesBySession, sessionScheduleSummary, type ScheduleSummary } from './scheduleView';
 import { autoTitleNoticeFor } from './autoTitleNotice';
 import { BG_DISMISSED_KEY, bannerBgJobs, parseBgDismissed, type BgJobDetailView, type BgJobRow } from './bgJobsView';
+import { sidebarBgBySession } from './sidebarRunState';
 import { startupBlocksSend } from './createStages';
 import { queueUntilConnected, queueUntilAttached, queueableMessage, waitsForConnection, QueuedSendRefused, newComposerMessageId, type ConnectingFacts } from './connectingSend.ts';
 import { traceSend, takeSteerSubmit, noteSteerSubmit, noteSendNowId, takeSendNowId } from './sendTrace.ts';
@@ -1895,6 +1896,17 @@ const App: React.FC = () => {
       return cache.get(key)!;
     };
   }, [bgJobs, bgBannerNow, bgDismissed]);
+  /** 侧栏每行的 ⚙️：和顶部横幅同一套（本机在跑的 + 别的电脑上的，结束的 30 分钟规则 / 收起同上）。bg:changed 推送一来就重算 */
+  const sidebarBg = useMemo(() => sidebarBgBySession(bgJobs, bgBannerNow, new Set(Object.keys(bgDismissed))), [bgJobs, bgBannerNow, bgDismissed]);
+  /** 侧栏点 ⚙️：打开那条会话，并让它的顶部后台任务横幅展开（每点一次信号 +1） */
+  const [bgExpand, setBgExpand] = useState<{ sid: string; n: number } | null>(null);
+  /* 切到别的会话就作废：回来时横幅照常收起，不再自动展开 */
+  const bgExpandFocusRef = useRef(currentSessionId);
+  useEffect(() => {
+    if (bgExpandFocusRef.current === currentSessionId) return;   // 只在焦点真的换了时判（点 ⚙️ 那一下焦点可能还没切过去）
+    bgExpandFocusRef.current = currentSessionId;
+    setBgExpand((p) => (p && p.sid !== currentSessionId ? null : p));
+  }, [currentSessionId]);
 
   /*
     **发起方顶部的「⏳ 等「X」回复（已等 N 分钟）」**：数据就是主进程的等待登记（session-calls.json，重启后照旧）；
@@ -5500,6 +5512,7 @@ const App: React.FC = () => {
         onRunScheduleNow={(id) => runScheduleNow(id)}
         onDismissEndedSchedules={dismissEndedSchedules}
         bgJobs={bgJobsFor(sid)}
+        bgExpandSignal={sid && bgExpand?.sid === sid ? bgExpand.n : 0}
         autoTitleNotice={autoTitleNoticeFor(autoTitleNotices, session)?.title ?? null}
         onDismissAutoTitleNotice={() => { if (sid) dismissAutoTitleNotice(sid); }}
         onRenameSession={(title) => { if (sid) renameSession(sid, title); }}
@@ -5677,6 +5690,9 @@ const App: React.FC = () => {
               }}
               onToggleSplit={(id) => toggleSplitSession(id)}
               scheduleFor={scheduleSummaryFor}
+              bgBySession={sidebarBg}
+              replyWaitsFor={replyWaitsFor}
+              onOpenBgJobs={(id) => { handleSwitchSession(id); setBgExpand((p) => ({ sid: id, n: (p?.n ?? 0) + 1 })); }}
               onAssignProject={assignProject}
               onMoveSession={moveSession}
               onReorderSessions={reorderSessions}

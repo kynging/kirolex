@@ -47,6 +47,9 @@ import { sessionDotStatus, type SessionStatus as DotStatus } from '../sessionDot
 import { logCtxMenu } from '../rendererLag.ts';
 import { activitySnapshot, planActivityApply, reorderDeferred, snapshotStale, sortSessionsForDisplay } from '../sessionOrder.ts';
 import { crossDeviceBadgeShown, crossDeviceEntryShown } from '../crossDeviceView.ts';
+import { bgBadgeTooltip, collapsedBgCount, replyBadgeTooltip, sidebarRunState } from '../sidebarRunState.ts';
+import type { BgJobRow } from '../bgJobsView.ts';
+import type { ReplyWaitBadge } from '../../main/sessionCalls.ts';
 
 type SessionStatus = DotStatus;
 
@@ -241,6 +244,12 @@ interface SidebarProps {
   /** This chat's schedule, or null. Same summary its transcript banner shows — the sidebar is
    *  where you find out a chat you are NOT looking at has a run coming. */
   scheduleFor?: (id: string) => ScheduleSummary | null;
+  /** 每条会话的后台任务（bg_run / watch，本机 + 别的电脑；`sidebarBgBySession`，和顶部横幅同一套）。没有的会话不在表里 */
+  bgBySession?: ReadonlyMap<string, BgJobRow[]>;
+  /** 每条会话在等别的会话回复的（session_send waitReply，`replyWaitBadges`） */
+  replyWaitsFor?: (id: string) => ReplyWaitBadge[];
+  /** 点 ⚙️：打开会话并展开顶部后台任务横幅 */
+  onOpenBgJobs?: (id: string) => void;
   /** Open a project's workspace (the flow surface). */
   onAssignProject: (sessionId: string, projectId: string) => void;
   onMoveSession: (sessionId: string, projectId: string | null) => void;
@@ -325,9 +334,21 @@ const SessionItem: React.FC<{
   scheduleSummary?: ScheduleSummary | null;
   /** kiro 原生子代理：这一条上挂多少个还在跑的 —— 「直到subagent被关掉」 */
   subagents?: SubagentRow[];
-}> = ({ session, isActive, sessionStatus, busyReason, onSwitch, onContextMenu, onDelete, splitOrder = 0, onToggleSplit, scheduleSummary, subagents }) => {
+  /** 这条会话的后台任务（bg_run / watch，本机 + 别的电脑，同顶部横幅）—— 标题左边的 ⚙️ */
+  bgJobs?: BgJobRow[];
+  /** 这条会话在等别的会话回复（session_send waitReply）—— 标题左边的 📨 */
+  replyWaits?: ReplyWaitBadge[];
+  /** 点 ⚙️：打开这条会话并展开顶部后台任务横幅 */
+  onOpenBg?: (id: string) => void;
+}> = ({ session, isActive, sessionStatus, busyReason, onSwitch, onContextMenu, onDelete, splitOrder = 0, onToggleSplit, scheduleSummary, subagents, bgJobs, replyWaits, onOpenBg }) => {
   const t = useT();
   const lang = useLang();
+  /* 悬停时才取「现在」：⚙️ 说明里的「已跑多久」在指上去那一刻算，不为它开计时器 */
+  const [hoverNow, setHoverNow] = useState(() => Date.now());
+  const bgCount = bgJobs?.length ?? 0;
+  const waitCount = replyWaits?.length ?? 0;
+  /* 主状态只决定状态灯（正忙 > 后台任务 > 等回复 > 空闲）；⚙️ / 📨 图标独立显示，正忙时也保留 */
+  const runState = sidebarRunState({ busy: sessionStatus === 'streaming' || sessionStatus === 'rebuilding', bgCount, replyWaits: waitCount });
   const crew = subagentTag(subagents, lang);
   const pendingTarget = usePendingTarget(session.id);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: session.id });
@@ -354,6 +375,9 @@ const SessionItem: React.FC<{
     : sessionStatus === 'alert' ? t('Not connected — select to activate')
     : sessionStatus === 'dormant' ? t('Archived — inactive')
     : t('Live — idle');
+  const dotTip = runState === 'bg' ? `${t('Background task running')} · ${dotTitle}`
+    : runState === 'waiting' ? `${t('Waiting for another chat to reply')} · ${dotTitle}`
+    : dotTitle;
 
   return (
     <div
@@ -390,7 +414,7 @@ const SessionItem: React.FC<{
       */}
       {off ? (
         <span className={`session-offload-icon${off.restoring ? ' restoring' : ''}`} title={offTitle}>{off.restoring ? '⏳' : '☁'}</span>
-      ) : <span className={`session-dot ${sessionStatus}`} title={dotTitle}>
+      ) : <span className={`session-dot ${sessionStatus}${runState === 'bg' || runState === 'waiting' ? ` run-${runState}` : ''}`} title={dotTip} data-run-state={runState}>
         {sessionStatus === 'streaming' && <><span /><span /><span /></>}
         {/* Rotating arc: unmistakably "work in progress on the history", and not
             the green idle light nor the green reply animation. */}
@@ -401,6 +425,30 @@ const SessionItem: React.FC<{
           显示」), while a row that showed nothing made a scheduled chat look ordinary from outside.
           位置：按用户 2026-11-17 的说法「把闹钟的图标放到文字左侧」，紧挨在标题左边（状态灯 → ⏰ → 标题）；
           它 flex-shrink: 0，长标题只会在自己那格里省略，挤不掉它。 */}
+      {/*
+        **后台任务 / 等回复**（2026-12-17「侧栏不能显示成和空闲一样」）：和 ⏰ 同一个做法 —— 标题左边一个 emoji 小图标，
+        顺序 ⚙️ 📨 ⏰；⚙️ 多于 1 个时右下角带数字。点它们打开会话（⚙️ 还展开顶部后台任务横幅），不冒泡成整行点击之外的事。
+      */}
+      {bgCount > 0 && (
+        <span
+          className="session-bg-badge"
+          title={bgBadgeTooltip(bgJobs!, hoverNow, lang)}
+          onMouseEnter={() => setHoverNow(Date.now())}
+          onClick={(e) => { e.stopPropagation(); if (onOpenBg) onOpenBg(session.id); else onSwitch(session.id); }}
+        >
+          ⚙️{bgCount > 1 && <span className="session-badge-count">{bgCount}</span>}
+        </span>
+      )}
+      {waitCount > 0 && (
+        <span
+          className="session-reply-badge"
+          title={`${replyBadgeTooltip(replyWaits!, lang)}
+${t('Click to open the chat')}`}
+          onClick={(e) => { e.stopPropagation(); onSwitch(session.id); }}
+        >
+          📨
+        </span>
+      )}
       {scheduleSummary && (
         <span
           className={`session-schedule${scheduleSummary.paused ? ' paused' : ''}${scheduleSummary.hasError ? ' failing' : ''}`}
@@ -475,11 +523,16 @@ const ProjectGroup: React.FC<{
   scheduleFor?: (id: string) => ScheduleSummary | null;
   /** kiro 原生子代理，按会话查 —— 行上那面 tag 就是它，同样是查函数而不是 map */
   subagentsFor?: (id: string) => SubagentRow[] | undefined;
+  /** 每条会话的后台任务（⚙️）—— 折叠时组标题上汇总 ⚙️N */
+  bgFor?: (id: string) => BgJobRow[] | undefined;
+  /** 每条会话在等的回复（📨） */
+  replyWaitsFor?: (id: string) => ReplyWaitBadge[] | undefined;
+  onOpenBg?: (id: string) => void;
   /** Open this project's workspace. NOT `onOpenWorkspace` — that name is already taken by the
    *  sidebar's FILE workspace button, and two things called the same would be read as one. */
   /** 这个 project 处于 flow 管理模式吗 —— 头上那个 🧩 就是它（见下面那段注释）。 */
   /** 这个 project 挂着的那些 flow —— 🧩 旁边那个名字,和 ⋮ 菜单里那一节同源。 */
-}> = ({ name, projectKey, isDropTarget, actionable, showCount = true, sessions, collapsed, currentSessionId, statusFor, busyFor, onToggle, onSwitch, onContextMenu, onDelete, onProjectMenu, splitOrder = () => 0, onToggleSplit, scheduleFor, subagentsFor}) => {
+}> = ({ name, projectKey, isDropTarget, actionable, showCount = true, sessions, collapsed, currentSessionId, statusFor, busyFor, onToggle, onSwitch, onContextMenu, onDelete, onProjectMenu, splitOrder = () => 0, onToggleSplit, scheduleFor, subagentsFor, bgFor, replyWaitsFor, onOpenBg}) => {
   const t = useT();
   const { setNodeRef, isOver } = useDroppable({ id: `project:${projectKey}`, disabled: !isDropTarget });
   // Reorder drag lives on a DEDICATED grip, not the whole header: putting the drag
@@ -526,6 +579,13 @@ const ProjectGroup: React.FC<{
         */}
         {actionable ? <ProjectFolderIcon /> : <span className="folder-icon-placeholder" aria-hidden />}
         <span className="folder-name">{name}</span>
+        {/* 折叠时汇总：组内有后台任务的会话数（展开时每行自己有 ⚙️，不重复） */}
+        {collapsed && (() => {
+          const n = collapsedBgCount(sessions.map((s) => s.id), new Map(sessions.map((s) => [s.id, bgFor?.(s.id) ?? []])));
+          return n > 0 ? (
+            <span className="project-bg-sum" title={t('{n} chat(s) in this group have background tasks running', { n })}>⚙️{n}</span>
+          ) : null;
+        })()}
         {showCount && <span className="project-count">{sessions.length}</span>}
         {/*
           project 行上那个 ▸(打开工作台)去掉了 —— 「project那里不要放那个什么run按钮」。
@@ -566,6 +626,9 @@ const ProjectGroup: React.FC<{
               onToggleSplit={onToggleSplit}
               scheduleSummary={scheduleFor?.(s.id) ?? null}
               subagents={subagentsFor?.(s.id)}
+              bgJobs={bgFor?.(s.id)}
+              replyWaits={replyWaitsFor?.(s.id)}
+              onOpenBg={onOpenBg}
             />
           ))}
         </div>
@@ -587,6 +650,9 @@ const ProjectGroup: React.FC<{
                 onToggleSplit={onToggleSplit}
                 scheduleSummary={scheduleFor?.(s.id) ?? null}
                 subagents={subagentsFor?.(s.id)}
+                bgJobs={bgFor?.(s.id)}
+                replyWaits={replyWaitsFor?.(s.id)}
+                onOpenBg={onOpenBg}
               />
             ))}
           </SortableContext>
@@ -627,6 +693,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   splitOrder = () => 0,
   onToggleSplit,
   scheduleFor,
+  bgBySession,
+  replyWaitsFor,
+  onOpenBgJobs,
   onAssignProject,
   onMoveSession,
   onReorderSessions,
@@ -1278,6 +1347,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onToggleSplit={onToggleSplit}
               scheduleFor={scheduleFor}
                 subagentsFor={(id) => subagentsBySession?.[id]}
+              bgFor={(id) => bgBySession?.get(id)}
+              replyWaitsFor={replyWaitsFor}
+              onOpenBg={onOpenBgJobs}
               onDelete={onDeleteSession}
               onProjectMenu={handleProjectMenu}
             />
@@ -1302,6 +1374,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onToggleSplit={onToggleSplit}
             scheduleFor={scheduleFor}
               subagentsFor={(id) => subagentsBySession?.[id]}
+              bgFor={(id) => bgBySession?.get(id)}
+              replyWaitsFor={replyWaitsFor}
+              onOpenBg={onOpenBgJobs}
             onDelete={onDeleteSession}
             onProjectMenu={handleProjectMenu}
           />)}
@@ -1326,6 +1401,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onToggleSplit={onToggleSplit}
             scheduleFor={scheduleFor}
               subagentsFor={(id) => subagentsBySession?.[id]}
+              bgFor={(id) => bgBySession?.get(id)}
+              replyWaitsFor={replyWaitsFor}
+              onOpenBg={onOpenBgJobs}
             onDelete={onDeleteSession}
             onProjectMenu={handleProjectMenu}
           />)}

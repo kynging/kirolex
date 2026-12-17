@@ -2,7 +2,7 @@ import { createPortal } from 'react-dom';
 import { useReviewQueue } from '../reviewQueue';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
 import { EnvFilesHint } from './EnvFilesHint';
-import React, { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, memo, useSyncExternalStore } from 'react';
+import React, { useRef, useEffect, useLayoutEffect, useState, useCallback, useMemo, memo, useSyncExternalStore, useContext } from 'react';
 import { KiroConfigPanel, type KiroConfigCategory } from './KiroConfigPanel';
 import { EngineLoginPane } from './LoginSettings.tsx';
 import { McpCombosPane } from './McpCombosPane.tsx';
@@ -4736,6 +4736,19 @@ const BgTail: React.FC<{ text: string }> = ({ text }) => {
   return <pre ref={ref} className="bg-job-tail">{text}</pre>;
 };
 
+/** 侧栏点了这条会话的 ⚙️（每点一次 +1，0 = 没点过）：横幅里的每一条都展开 */
+const BgExpandContext = React.createContext(0);
+/** 挂在别的电脑那几条的 <details> 里：收到信号就把它打开（之后照样能自己收起） */
+const OpenOnBgExpand: React.FC = () => {
+  const signal = useContext(BgExpandContext);
+  const ref = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const d = signal ? ref.current?.closest('details') : null;
+    if (d) d.open = true;
+  }, [signal]);
+  return <span ref={ref} hidden />;
+};
+
 /**
  * **本机在跑的后台命令 / 监视**（会话顶部那一行）：默认收起、高度和原来一样；点这一行展开，看命令全文（可复制）、
  * 工作目录、jobId / 开始时间 / 超时、实时输出末尾（`bg:detail`，只给这条会话自己的；展开时每 2 秒刷新，收起不刷新）。
@@ -4744,6 +4757,9 @@ const BgTail: React.FC<{ text: string }> = ({ text }) => {
 const LocalBgJob: React.FC<{ job: BgJobRow; now: number; lang: Lang; onStopBgJob?: (jobId: string) => void }> = ({ job, now, lang, onStopBgJob }) => {
   const t = useT();
   const [open, setOpen] = useState(false);
+  /* 侧栏点了 ⚙️：展开（之后照样能自己收起） */
+  const expandSignal = useContext(BgExpandContext);
+  useEffect(() => { if (expandSignal) setOpen(true); }, [expandSignal]);
   const [detail, setDetail] = useState<BgJobDetailView | null>(null);
   const [copied, setCopied] = useState(false);
   useEffect(() => {
@@ -4952,6 +4968,8 @@ interface ChatAreaProps {
   scheduleSummary?: ScheduleSummary | null;
   /** 模型起的、**还在跑**的后台命令 / 监视 + 别的电脑上的（`bannerBgJobs` 过滤好的，后者带 `elsewhere`、只读）。空数组 = 那一行不出现。 */
   bgJobs?: BgJobRow[];
+  /** 侧栏点了这条会话的 ⚙️：每点一次加 1 —— 横幅里每一条都展开、滚到看得见（0 / 不传 = 没点过） */
+  bgExpandSignal?: number;
   /** 自动起名后的新名字（`autoTitleNoticeFor` 算好的）：有就在顶部出一条通知条，只有 ✕ / 改名才收起。null = 不出现 */
   autoTitleNotice?: string | null;
   onDismissAutoTitleNotice?: () => void;
@@ -5125,6 +5143,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onStartSchedule,
   scheduleSummary,
   bgJobs,
+  bgExpandSignal,
   autoTitleNotice,
   onDismissAutoTitleNotice,
   onRenameSession,
@@ -6831,6 +6850,7 @@ ${t('Click to see what it is doing')}`}
           只列还在跑的（结束的结果已经作为一条消息回到会话里了）。 */}
       {bgJobs && bgJobs.length > 0 && (
         <div className="bg-jobs-banner">
+          <BgExpandContext.Provider value={bgExpandSignal ?? 0}>
           {bgJobs.map((job) => job.elsewhere ? (() => {
             /* 跨电脑同步来的：跑在别的电脑上，只读。停止 = 写停止请求；那台失联才给「在本机重新运行」（先确认全文） */
             const e = job.elsewhere;
@@ -6908,6 +6928,7 @@ ${t('Click to see what it is doing')}`}
                     status: running ? t('running') : bgEndedText(job, findLang), startedAt: job.startedAt, endedAt: job.endedAt, timeoutMs: e.timeoutMs,
                   }, bgNow, findLang)} />
                   {!running && <BgTail text={e.tail || t('(no output)')} />}
+                  <OpenOnBgExpand />
                   <FoldTail />
                 </details>
               </div>
@@ -6916,6 +6937,7 @@ ${t('Click to see what it is doing')}`}
             /* 本机在跑的：点这一行展开看命令全文 / cwd / 输出末尾（LocalBgJob） */
             <LocalBgJob key={job.jobId} job={job} now={bgNow} lang={findLang} onStopBgJob={onStopBgJob} />
           ))}
+          </BgExpandContext.Provider>
         </div>
       )}
 

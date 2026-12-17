@@ -99,6 +99,16 @@ const ZH_BASE: Record<string, string> = {
   'Split pane {n} · right-click, or the pane ✕, to remove':
     '分屏第 {n} 格 · 右键或该格的 ✕ 可移除',
   '{n} subagent(s) running:': '{n} 个子代理在跑：',
+  // 侧栏的 ⚙️ / 📨（sidebarRunState.ts）
+  '{n} background task(s):': '{n} 个后台任务：',
+  'on this computer': '在本机',
+  'on {machine}': '在 {machine}',
+  'on {machine} (lost contact)': '在 {machine}（已失联）',
+  'Click to open the chat and show them': '点击打开会话并展开后台任务',
+  'Click to open the chat': '点击打开会话',
+  '{n} chat(s) in this group have background tasks running': '这个组里有 {n} 个会话在跑后台任务',
+  'Background task running': '有后台任务在跑',
+  'Waiting for another chat to reply': '在等别的会话回复',
   'Now at: {dir}': '现在在：{dir}',
   'Now at the home directory — click to point at a repo; this project\'s chats all work there':
     '现在在家目录 —— 点这里指一个仓库，这个 project 的会话都在那儿干活',

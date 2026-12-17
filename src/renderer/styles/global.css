@@ -466,6 +466,64 @@ button, input, select, textarea {
   border-color: rgba(239, 83, 80, 0.32);
 }
 
+/* 后台任务 ⚙️ / 等回复 📨：和 ⏰ 同一套小图标（标题左边，顺序 ⚙️ 📨 ⏰）；⚙️ 多于 1 个时右下角带数字 */
+.session-bg-badge,
+.session-reply-badge {
+  position: relative;
+  flex-shrink: 0;
+  line-height: 1;
+  font-size: 10px;
+  padding: 1px 3px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.session-bg-badge {
+  background: rgba(220, 160, 40, 0.14);
+  border: 1px solid rgba(220, 160, 40, 0.34);
+}
+.session-reply-badge {
+  background: rgba(64, 160, 220, 0.14);
+  border: 1px solid rgba(64, 160, 220, 0.32);
+}
+.session-badge-count {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  min-width: 10px;
+  height: 10px;
+  padding: 0 2px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  font-size: 8px;
+  line-height: 10px;
+  font-weight: 600;
+  text-align: center;
+  background: #d9a02a;
+  color: #1b1b1b;
+}
+/* 折叠的组标题上的汇总：⚙️N = 组内有后台任务的会话数 */
+.project-bg-sum {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 10px;
+  line-height: 1;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: rgba(220, 160, 40, 0.14);
+  border: 1px solid rgba(220, 160, 40, 0.34);
+  color: var(--text-secondary);
+}
+.project-bg-sum + .project-count { margin-left: 6px; }
+/* 状态灯的主状态（不忙时）：有后台任务 = 琥珀色外圈，在等回复 = 蓝色外圈 —— 不和空闲长得一样 */
+.session-item span.session-dot.run-bg {
+  opacity: 1;
+  box-shadow: 0 0 0 2px rgba(217, 160, 42, 0.75);
+}
+.session-item span.session-dot.run-waiting {
+  opacity: 1;
+  box-shadow: 0 0 0 2px rgba(64, 160, 220, 0.75);
+}
+
 /* Floating drag overlay (follows the cursor while dragging a session) */
 .drag-overlay-item {
   background: var(--bg-secondary);
