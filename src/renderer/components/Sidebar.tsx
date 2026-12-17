@@ -248,7 +248,7 @@ interface SidebarProps {
   bgBySession?: ReadonlyMap<string, BgJobRow[]>;
   /** 每条会话在等别的会话回复的（session_send waitReply，`replyWaitBadges`） */
   replyWaitsFor?: (id: string) => ReplyWaitBadge[];
-  /** 点 ⚙️：打开会话并展开顶部后台任务横幅 */
+  /** 点 🔄：打开会话并展开顶部后台任务横幅 */
   onOpenBgJobs?: (id: string) => void;
   /** Open a project's workspace (the flow surface). */
   onAssignProject: (sessionId: string, projectId: string) => void;
@@ -334,20 +334,20 @@ const SessionItem: React.FC<{
   scheduleSummary?: ScheduleSummary | null;
   /** kiro 原生子代理：这一条上挂多少个还在跑的 —— 「直到subagent被关掉」 */
   subagents?: SubagentRow[];
-  /** 这条会话的后台任务（bg_run / watch，本机 + 别的电脑，同顶部横幅）—— 标题左边的 ⚙️ */
+  /** 这条会话的后台任务（bg_run / watch，本机 + 别的电脑，同顶部横幅）—— 标题左边的 🔄 */
   bgJobs?: BgJobRow[];
   /** 这条会话在等别的会话回复（session_send waitReply）—— 标题左边的 📨 */
   replyWaits?: ReplyWaitBadge[];
-  /** 点 ⚙️：打开这条会话并展开顶部后台任务横幅 */
+  /** 点 🔄：打开这条会话并展开顶部后台任务横幅 */
   onOpenBg?: (id: string) => void;
 }> = ({ session, isActive, sessionStatus, busyReason, onSwitch, onContextMenu, onDelete, splitOrder = 0, onToggleSplit, scheduleSummary, subagents, bgJobs, replyWaits, onOpenBg }) => {
   const t = useT();
   const lang = useLang();
-  /* 悬停时才取「现在」：⚙️ 说明里的「已跑多久」在指上去那一刻算，不为它开计时器 */
+  /* 悬停时才取「现在」：🔄 说明里的「已跑多久」在指上去那一刻算，不为它开计时器 */
   const [hoverNow, setHoverNow] = useState(() => Date.now());
   const bgCount = bgJobs?.length ?? 0;
   const waitCount = replyWaits?.length ?? 0;
-  /* 主状态只决定状态灯（正忙 > 后台任务 > 等回复 > 空闲）；⚙️ / 📨 图标独立显示，正忙时也保留 */
+  /* 主状态只决定状态灯的悬停文字（正忙 > 后台任务 > 等回复 > 空闲），状态灯本身的样子不变；🔄 / 📨 图标独立显示，正忙时也保留 */
   const runState = sidebarRunState({ busy: sessionStatus === 'streaming' || sessionStatus === 'rebuilding', bgCount, replyWaits: waitCount });
   const crew = subagentTag(subagents, lang);
   const pendingTarget = usePendingTarget(session.id);
@@ -414,7 +414,7 @@ const SessionItem: React.FC<{
       */}
       {off ? (
         <span className={`session-offload-icon${off.restoring ? ' restoring' : ''}`} title={offTitle}>{off.restoring ? '⏳' : '☁'}</span>
-      ) : <span className={`session-dot ${sessionStatus}${runState === 'bg' || runState === 'waiting' ? ` run-${runState}` : ''}`} title={dotTip} data-run-state={runState}>
+      ) : <span className={`session-dot ${sessionStatus}`} title={dotTip}>
         {sessionStatus === 'streaming' && <><span /><span /><span /></>}
         {/* Rotating arc: unmistakably "work in progress on the history", and not
             the green idle light nor the green reply animation. */}
@@ -427,7 +427,7 @@ const SessionItem: React.FC<{
           它 flex-shrink: 0，长标题只会在自己那格里省略，挤不掉它。 */}
       {/*
         **后台任务 / 等回复**（2026-12-17「侧栏不能显示成和空闲一样」）：和 ⏰ 同一个做法 —— 标题左边一个 emoji 小图标，
-        顺序 ⚙️ 📨 ⏰；⚙️ 多于 1 个时右下角带数字。点它们打开会话（⚙️ 还展开顶部后台任务横幅），不冒泡成整行点击之外的事。
+        顺序 🔄 📨 ⏰；🔄 多于 1 个时右下角带数字。点它们打开会话（🔄 还展开顶部后台任务横幅），不冒泡成整行点击之外的事。
       */}
       {bgCount > 0 && (
         <span
@@ -436,7 +436,7 @@ const SessionItem: React.FC<{
           onMouseEnter={() => setHoverNow(Date.now())}
           onClick={(e) => { e.stopPropagation(); if (onOpenBg) onOpenBg(session.id); else onSwitch(session.id); }}
         >
-          ⚙️{bgCount > 1 && <span className="session-badge-count">{bgCount}</span>}
+          🔄{bgCount > 1 && <span className="session-badge-count">{bgCount}</span>}
         </span>
       )}
       {waitCount > 0 && (
@@ -523,7 +523,7 @@ const ProjectGroup: React.FC<{
   scheduleFor?: (id: string) => ScheduleSummary | null;
   /** kiro 原生子代理，按会话查 —— 行上那面 tag 就是它，同样是查函数而不是 map */
   subagentsFor?: (id: string) => SubagentRow[] | undefined;
-  /** 每条会话的后台任务（⚙️）—— 折叠时组标题上汇总 ⚙️N */
+  /** 每条会话的后台任务（🔄）—— 折叠时组标题上汇总 🔄N */
   bgFor?: (id: string) => BgJobRow[] | undefined;
   /** 每条会话在等的回复（📨） */
   replyWaitsFor?: (id: string) => ReplyWaitBadge[] | undefined;
@@ -579,11 +579,11 @@ const ProjectGroup: React.FC<{
         */}
         {actionable ? <ProjectFolderIcon /> : <span className="folder-icon-placeholder" aria-hidden />}
         <span className="folder-name">{name}</span>
-        {/* 折叠时汇总：组内有后台任务的会话数（展开时每行自己有 ⚙️，不重复） */}
+        {/* 折叠时汇总：组内有后台任务的会话数（展开时每行自己有 🔄，不重复） */}
         {collapsed && (() => {
           const n = collapsedBgCount(sessions.map((s) => s.id), new Map(sessions.map((s) => [s.id, bgFor?.(s.id) ?? []])));
           return n > 0 ? (
-            <span className="project-bg-sum" title={t('{n} chat(s) in this group have background tasks running', { n })}>⚙️{n}</span>
+            <span className="project-bg-sum" title={t('{n} chat(s) in this group have background tasks running', { n })}>🔄{n}</span>
           ) : null;
         })()}
         {showCount && <span className="project-count">{sessions.length}</span>}

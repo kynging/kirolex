@@ -99,7 +99,7 @@ const ZH_BASE: Record<string, string> = {
   'Split pane {n} · right-click, or the pane ✕, to remove':
     '分屏第 {n} 格 · 右键或该格的 ✕ 可移除',
   '{n} subagent(s) running:': '{n} 个子代理在跑：',
-  // 侧栏的 ⚙️ / 📨（sidebarRunState.ts）
+  // 侧栏的 🔄 / 📨（sidebarRunState.ts）
   '{n} background task(s):': '{n} 个后台任务：',
   'on this computer': '在本机',
   'on {machine}': '在 {machine}',

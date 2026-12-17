@@ -466,7 +466,7 @@ button, input, select, textarea {
   border-color: rgba(239, 83, 80, 0.32);
 }
 
-/* 后台任务 ⚙️ / 等回复 📨：和 ⏰ 同一套小图标（标题左边，顺序 ⚙️ 📨 ⏰）；⚙️ 多于 1 个时右下角带数字 */
+/* 后台任务 🔄 / 等回复 📨：和 ⏰ 同一套小图标（标题左边，顺序 🔄 📨 ⏰）；🔄 多于 1 个时右下角带数字 */
 .session-bg-badge,
 .session-reply-badge {
   position: relative;
@@ -501,7 +501,7 @@ button, input, select, textarea {
   background: #d9a02a;
   color: #1b1b1b;
 }
-/* 折叠的组标题上的汇总：⚙️N = 组内有后台任务的会话数 */
+/* 折叠的组标题上的汇总：🔄N = 组内有后台任务的会话数 */
 .project-bg-sum {
   flex-shrink: 0;
   margin-left: auto;
@@ -514,15 +514,6 @@ button, input, select, textarea {
   color: var(--text-secondary);
 }
 .project-bg-sum + .project-count { margin-left: 6px; }
-/* 状态灯的主状态（不忙时）：有后台任务 = 琥珀色外圈，在等回复 = 蓝色外圈 —— 不和空闲长得一样 */
-.session-item span.session-dot.run-bg {
-  opacity: 1;
-  box-shadow: 0 0 0 2px rgba(217, 160, 42, 0.75);
-}
-.session-item span.session-dot.run-waiting {
-  opacity: 1;
-  box-shadow: 0 0 0 2px rgba(64, 160, 220, 0.75);
-}
 
 /* Floating drag overlay (follows the cursor while dragging a session) */
 .drag-overlay-item {

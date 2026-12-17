@@ -1909,14 +1909,14 @@ const App: React.FC = () => {
       return cache.get(key)!;
     };
   }, [bgJobs, bgBannerNow, bgDismissed]);
-  /** 侧栏每行的 ⚙️：和顶部横幅同一套（本机在跑的 + 别的电脑上的，结束的 30 分钟规则 / 收起同上）。bg:changed 推送一来就重算 */
+  /** 侧栏每行的 🔄：和顶部横幅同一套（本机在跑的 + 别的电脑上的，结束的 30 分钟规则 / 收起同上）。bg:changed 推送一来就重算 */
   const sidebarBg = useMemo(() => sidebarBgBySession(bgJobs, bgBannerNow, new Set(Object.keys(bgDismissed))), [bgJobs, bgBannerNow, bgDismissed]);
-  /** 侧栏点 ⚙️：打开那条会话，并让它的顶部后台任务横幅展开（每点一次信号 +1） */
+  /** 侧栏点 🔄：打开那条会话，并让它的顶部后台任务横幅展开（每点一次信号 +1） */
   const [bgExpand, setBgExpand] = useState<{ sid: string; n: number } | null>(null);
   /* 切到别的会话就作废：回来时横幅照常收起，不再自动展开 */
   const bgExpandFocusRef = useRef(currentSessionId);
   useEffect(() => {
-    if (bgExpandFocusRef.current === currentSessionId) return;   // 只在焦点真的换了时判（点 ⚙️ 那一下焦点可能还没切过去）
+    if (bgExpandFocusRef.current === currentSessionId) return;   // 只在焦点真的换了时判（点 🔄 那一下焦点可能还没切过去）
     bgExpandFocusRef.current = currentSessionId;
     setBgExpand((p) => (p && p.sid !== currentSessionId ? null : p));
   }, [currentSessionId]);

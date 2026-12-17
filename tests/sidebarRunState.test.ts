@@ -10,9 +10,9 @@ import { sortSessionsForDisplay } from '../src/renderer/sessionOrder.ts';
 
 /**
  * 侧栏区分「有后台任务在跑」和空闲（2026-12-17）：
- *   · 一行的运行指示只有一个主状态：正忙 > 后台任务 > 等回复 > 空闲；⚙️ / 📨 图标独立显示（正忙时也不被替换）；
+ *   · 一行的运行指示只有一个主状态：正忙 > 后台任务 > 等回复 > 空闲（只决定状态灯的悬停文字）；🔄 / 📨 图标独立显示（正忙时也不被替换）；
  *   · 别的电脑上的后台任务也算（标电脑名），结束的只在 30 分钟内、结束消息还没同步过来时算（同会话顶部横幅）；
- *   · 折叠的组标题汇总 ⚙️N（N = 组内有后台任务的会话数）；
+ *   · 折叠的组标题汇总 🔄N（N = 组内有后台任务的会话数）；
  *   · 后台任务状态变化不触发侧栏重排（排序只看 lastActivityAt）。
  */
 
@@ -67,7 +67,7 @@ describe('每条会话的后台任务（本机 + 别的电脑）', () => {
 });
 
 describe('悬停说明', () => {
-  test('⚙️：几个、各自标签、已跑多久、在哪台电脑', () => {
+  test('🔄：几个、各自标签、已跑多久、在哪台电脑', () => {
     const tip = bgBadgeTooltip([
       row({ jobId: 'a', label: 'build', startedAt: 0 }),
       row({ jobId: 'b', label: 'tail log', kind: 'watch', startedAt: 0, elsewhere: away() }),
@@ -128,13 +128,13 @@ describe('后台任务状态变化不触发重排', () => {
     assert.ok(at > 0);
     const line = src.slice(at, src.indexOf('\n', at));
     assert.doesNotMatch(line, /bg|reply/i);
-    // 行上的 ⚙️ / 📨 来自查函数，不写进会话对象
+    // 行上的 🔄 / 📨 来自查函数，不写进会话对象
     assert.match(src, /bgFor\?\.\(s\.id\)/);
     assert.match(src, /replyWaitsFor\?\.\(s\.id\)/);
   });
 });
 
-describe('接线：点 ⚙️ 打开会话并展开顶部横幅；状态随推送更新', () => {
+describe('接线：点 🔄 打开会话并展开顶部横幅；状态随推送更新', () => {
   const read = (...p: string[]) => fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'renderer', ...p), 'utf8');
   test('App 把侧栏的表 / 等回复 / 展开信号接上', () => {
     const app = read('App.tsx');
@@ -152,5 +152,36 @@ describe('接线：点 ⚙️ 打开会话并展开顶部横幅；状态随推�
     assert.match(chat, /<BgExpandContext\.Provider value=\{bgExpandSignal \?\? 0\}>/);
     assert.match(chat, /const expandSignal = useContext\(BgExpandContext\);\s*useEffect\(\(\) => \{ if \(expandSignal\) setOpen\(true\); \}/);
     assert.match(chat, /<OpenOnBgExpand \/>\s*<FoldTail \/>\s*<\/details>/);
+  });
+});
+
+describe('状态灯恢复原样、后台任务图标用 🔄（不和设置的 ⚙️ 混）', () => {
+  const read = (...p: string[]) => fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'renderer', ...p), 'utf8');
+  test('Sidebar.tsx / global.css 不再有 run-bg / run-waiting', () => {
+    for (const src of [read('components', 'Sidebar.tsx'), read('styles', 'global.css')]) {
+      assert.doesNotMatch(src, /run-bg|run-waiting|run-\$\{runState\}/);
+    }
+    assert.doesNotMatch(read('components', 'Sidebar.tsx'), /data-run-state/);
+  });
+  test('行图标、数字角标、折叠组汇总都用 🔄', () => {
+    const src = read('components', 'Sidebar.tsx');
+    assert.match(src, /className="session-bg-badge"[\s\S]{0,400}🔄\{bgCount > 1 && <span className="session-badge-count">\{bgCount\}<\/span>\}/);
+    assert.match(src, /className="project-bg-sum"[^\n]*>🔄\{n\}<\/span>/);
+  });
+  test('Sidebar.tsx / sidebarRunState.ts 不再把 ⚙️ 当后台任务图标', () => {
+    const sb = read('components', 'Sidebar.tsx');
+    // 剩下的 ⚙️ 只能是设置入口那一个按钮
+    const lines = sb.split('\n').filter((l) => l.includes('⚙️'));
+    assert.ok(lines.every((l) => !/后台|bg|session-bg-badge|project-bg-sum/i.test(l)), lines.join('\n'));
+    assert.doesNotMatch(read('sidebarRunState.ts'), /⚙️/);
+  });
+  test('悬停说明：bg_run 一行 🔄，watch 一行 👀', () => {
+    const tip = bgBadgeTooltip([
+      row({ jobId: 'a', label: 'build' }),
+      row({ jobId: 'b', label: 'tail log', kind: 'watch' }),
+    ], MIN, 'zh');
+    assert.match(tip, /^🔄 build/m);
+    assert.match(tip, /^👀 tail log/m);
+    assert.doesNotMatch(tip, /⚙️/);
   });
 });

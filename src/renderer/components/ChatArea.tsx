@@ -4742,7 +4742,7 @@ const BgTail: React.FC<{ text: string }> = ({ text }) => {
   return <pre ref={ref} className="bg-job-tail">{text}</pre>;
 };
 
-/** 侧栏点了这条会话的 ⚙️（每点一次 +1，0 = 没点过）：横幅里的每一条都展开 */
+/** 侧栏点了这条会话的 🔄（每点一次 +1，0 = 没点过）：横幅里的每一条都展开 */
 const BgExpandContext = React.createContext(0);
 /** 挂在别的电脑那几条的 <details> 里：收到信号就把它打开（之后照样能自己收起） */
 const OpenOnBgExpand: React.FC = () => {
@@ -4763,7 +4763,7 @@ const OpenOnBgExpand: React.FC = () => {
 const LocalBgJob: React.FC<{ job: BgJobRow; now: number; lang: Lang; onStopBgJob?: (jobId: string) => void }> = ({ job, now, lang, onStopBgJob }) => {
   const t = useT();
   const [open, setOpen] = useState(false);
-  /* 侧栏点了 ⚙️：展开（之后照样能自己收起） */
+  /* 侧栏点了 🔄：展开（之后照样能自己收起） */
   const expandSignal = useContext(BgExpandContext);
   useEffect(() => { if (expandSignal) setOpen(true); }, [expandSignal]);
   const [detail, setDetail] = useState<BgJobDetailView | null>(null);
@@ -4974,7 +4974,7 @@ interface ChatAreaProps {
   scheduleSummary?: ScheduleSummary | null;
   /** 模型起的、**还在跑**的后台命令 / 监视 + 别的电脑上的（`bannerBgJobs` 过滤好的，后者带 `elsewhere`、只读）。空数组 = 那一行不出现。 */
   bgJobs?: BgJobRow[];
-  /** 侧栏点了这条会话的 ⚙️：每点一次加 1 —— 横幅里每一条都展开、滚到看得见（0 / 不传 = 没点过） */
+  /** 侧栏点了这条会话的 🔄：每点一次加 1 —— 横幅里每一条都展开、滚到看得见（0 / 不传 = 没点过） */
   bgExpandSignal?: number;
   /** 自动起名后的新名字（`autoTitleNoticeFor` 算好的）：有就在顶部出一条通知条，只有 ✕ / 改名才收起。null = 不出现 */
   autoTitleNotice?: string | null;
