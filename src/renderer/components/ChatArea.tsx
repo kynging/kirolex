@@ -67,6 +67,7 @@ import { userTurnBubbles } from '../steerSplit';
 import { uniqueKeys } from '../uniqueKeys';
 import { isControlMessageId } from '../../main/controlSessions';
 import { sessionSegments, type ReplyWaitBadge } from '../../main/sessionCalls';
+import { isExtMcpSource } from '../../main/extMcp';
 import { foreignDraftText, queueCardView } from '../foreignMessages';
 import type { SlashCommand, PermissionRequest } from '../hooks/useAcp';
 // Scheduling replaced loop mode. `schedule.ts` lives under src/main because the DRIVER
@@ -2406,20 +2407,21 @@ CollapsibleUserBlock.displayName = 'CollapsibleUserBlock';
 /** 别的会话经 session_send 发来的（或它回过来的）：每一行 📨 来源标记拆成一段（合并排队消息时一条里可能有好几个，见 sessionCalls.sessionSegments） */
 const sessionFromSegments = (text: string) => sessionSegments(text);
 
-/** 「📨 来自会话「A」」+ 跳回那条会话的按钮（App 收 `kirolex:open-session` 去切换）。 */
+/** 「📨 来自会话「A」」+ 跳回那条会话的按钮（App 收 `kirolex:open-session` 去切换）。
+ *  外部 MCP 客户端发来的（「📨 来自 Quick（外部 MCP）」，extMcp.ts）同样的标签，但没有会话可跳。 */
 const SessionFromChip: React.FC<{ label: string; sessionId: string }> = ({ label, sessionId }) => {
   const t = useT();
   return (
     <div className="session-from-chip">
       <span className="session-from-label">{label}</span>
-      <button
+      {!isExtMcpSource(sessionId) && <button
         type="button"
         className="session-from-open"
         title={t('Open that session')}
         onClick={() => window.dispatchEvent(new CustomEvent('kirolex:open-session', { detail: { sessionId } }))}
       >
         {t('↩ Open that session')}
-      </button>
+      </button>}
     </div>
   );
 };
@@ -2969,7 +2971,11 @@ const QueueStack = memo<{
                 />
               ) : (
                 <>
-                  {view.from && (
+                  {view.from && isExtMcpSource(view.from.sessionId) && (
+                    /* 外部 MCP 客户端发来的：只有标签，没有会话可跳 */
+                    <span className="queue-card-from">{view.from.label}</span>
+                  )}
+                  {view.from && !isExtMcpSource(view.from.sessionId) && (
                     /* 「📨 来自会话「X」」：点了跳到那条会话（同气泡上的 SessionFromChip，卡片窄，整个标签就是按钮） */
                     <button
                       type="button"

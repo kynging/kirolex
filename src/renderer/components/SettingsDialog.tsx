@@ -7,6 +7,7 @@ import { RemoteSettings } from './RemoteSettings';
 import { AgentProfileSettings } from './AgentProfileSettings';
 import { ForwardMcpSettings } from './ForwardMcpSettings';
 import { LocalBrowserSettings } from './LocalBrowserSettings';
+import { ExtMcpSettings } from './ExtMcpSettings';
 import { RedactSettings } from './RedactSettings';
 import { SecuritySettings } from './SecuritySettings';
 import { ThemeColorControls, ThemeFileControls } from './ThemeSettings.tsx';
@@ -85,11 +86,13 @@ const MONO_PRESETS: Array<{ label: string; value: string }> = [
  *  because that is the decision being made. */
 type SwitchStore = 'feature' | 'settings' | 'prop';
 /** 主进程 FEATURE_DEFAULTS 里默认关的那几个 */
-const DEFAULT_OFF_FEATURES = new Set(['controlSessionAccess']);
+const DEFAULT_OFF_FEATURES = new Set(['controlSessionAccess', 'extMcpRead', 'extMcpSend']);
 // group / label / help 都是英文 key，渲染时过 t()；中文在 i18nZh/shell.ts（测试扫不到这张表，加条目时手动补字典）。
 const SWITCH_GROUPS = ['Context & history', 'Conversation & input', 'Interface', 'Safety'] as const;
 const SWITCHES: Array<{
   key: string; store: SwitchStore; group: typeof SWITCH_GROUPS[number]; label: string; help: string;
+  /** 依赖的另一个开关：它关着时这个按钮置灰（主进程也按「两个都开」判） */
+  requires?: string;
 }> = [
   { key: 'rideAlongContext', store: 'feature', group: 'Context & history',
     label: 'Send history context along with the message (no extra turn)',
@@ -145,6 +148,13 @@ const SWITCHES: Array<{
   { key: 'sessionCalls', store: 'feature', group: 'Safety',
     label: 'Allow sessions to call each other',
     help: 'On: a chat can find your other chats, read their latest messages and send one a message (sessions_list / session_read / session_send), e.g. to hand a task over to the chat that owns it or to ask another chat for a fact it knows; the receiving chat shows "📨 From session …" with a link back, and the reply can come back automatically. Chains are limited to 3 hops and 10 messages a minute per pair. Off: those tools refuse with a clear error.' },
+  /* 外部 MCP 客户端（Amazon Quick 等经 kirolex-mcp，extMcp.ts）：两个都默认关，发消息依赖读 */
+  { key: 'extMcpRead', store: 'feature', group: 'Safety',
+    label: 'Allow external MCP clients to read chats',
+    help: 'On: an external MCP client on this computer (e.g. the Amazon Quick desktop app, through the bundled kirolex-mcp local connector) can list chats, read their messages and search their content. Tool output is never included. Off (default): its tools answer that access is turned off.' },
+  { key: 'extMcpSend', store: 'feature', group: 'Safety', requires: 'extMcpRead',
+    label: 'Allow external MCP clients to send messages',
+    help: 'On (needs the read switch too): the external MCP client can send a message into a chat, the same as pressing Enter there, and can wait for the reply; the message is marked "📨 From Quick (external MCP)". Slash commands, archived chats and KiroLex Advanced flow chats are refused. Off (default): sending is refused.' },
 ];
 
 /**
@@ -795,6 +805,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     <div className="settings-switch-group">{t(group)}</div>
                     {rows.map((sw) => {
                       const on = switchValue(sw.key, sw.store);
+                      const blocked = !!sw.requires && !switchValue(sw.requires, 'feature');
                       return (
                         <div key={sw.key} className="settings-control" style={{ justifyContent: 'space-between', gap: 12 }}>
                           <span className="settings-switch-label" title={t(sw.help)}>
@@ -806,7 +817,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             labels={[t('On'), t('Off')]}
                             ariaLabel={t(sw.label)}
                             title={t(sw.help)}
-                            disabled={featureBusy === sw.key}
+                            disabled={featureBusy === sw.key || blocked}
                             onChange={(next) => setSwitchValue(sw.key, sw.store, next)}
                           />
                         </div>
@@ -816,6 +827,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 );
               })}
             </div>
+            {/* 外部 MCP 客户端（Quick 本地连接器）：给可复制的命令 + 参数 */}
+            <ExtMcpSettings readOn={switchValue('extMcpRead', 'feature')} sendOn={switchValue('extMcpRead', 'feature') && switchValue('extMcpSend', 'feature')} />
             {/* local_browser：接管已登录的浏览器读页面（只读）。总开关默认关 */}
             <LocalBrowserSettings />
           </div>

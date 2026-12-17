@@ -227,6 +227,9 @@ docs/            设计文档（§1）
   等待退出期间 `quitPending` 为真，排队消息和定时 / 循环任务不开始新一轮（`control:pending-quit` 推给渲染端）。
 - 忙不忙由 `getBusySessions()`（`index.ts`）→ `collectBusySessions` 判定。
 - 外部调用方是 agent-board 的"拉取并重启"，不在本仓库。
+- **外部 MCP 客户端**（Amazon Quick 本地连接器）：stdio 服务器 `kirolexMcp.ts`（只用 node 内置模块，启动时拷到 `~/.kirolex/bin/`，`extMcpInstall.ts`；Windows 便携版路径不固定，Quick 里填 cmd.exe + 每次启动重写的 `kirolex-mcp.cmd`），
+  经新加的 `/ext-mcp/…` 路由（`handleExtMcp`，纯逻辑 `extMcp.ts`）读 / 搜 / 发；开关 `extMcpRead` / `extMcpSend` 默认关，和 `controlSessionAccess` 无关。
+  发出去的第一行是会话间同款来源标记，假会话 id `ext-mcp`（界面不给「打开那条会话」）。说明见 `docs/CONTROL_ENTRY.md` 末节。
 - **会话之间互相调用**不走这里的 HTTP：kirolex-local 上的 `sessions_list` / `session_read` / `session_send`（`sessionCalls.ts`，
   本地、远程会话都挂，开关 `sessionCalls` 默认开）在主进程里实现；`session_send` 借同一条 `control:send` IPC（`index.ts` 的 `forwardToUi`，
   `origin: 'xs'`）交给 `handleControlSend` 按 Enter 分流，id 带 `_xs_`（`isSessionMessageId`），界面显示「📨 来自会话」，transcript 里 `via: 'session'`。

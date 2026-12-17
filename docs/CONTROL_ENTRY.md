@@ -173,3 +173,25 @@ Invoke-RestMethod -Method Post -Headers $h -ContentType 'application/json' `
     会话间的这类待发唤醒落在 `~/.kirolex/wake-pending.json`，每条会话最近一轮是「做完了」还是「被打断」落在 `~/.kirolex/turn-outcomes.json`，重启后接着等；已知被打断的等待只在对方确实做完一轮后才算回复，光空着不算。
 - 限制：不能发给自己；来回转发最多 3 层；同一对会话 1 分钟最多 10 次；已删除 / 已归档的不能发；斜杠命令照旧拒绝。
 - 设置 → 开关 → 安全 →「允许会话之间互相调用」，默认开；关掉时三个工具都回一句清楚的错误。
+
+## 外部 MCP 客户端（Amazon Quick 等）：kirolex-mcp
+
+Amazon Quick 桌面版的「本地连接器」= 本机 stdio MCP 服务器。KiroLex 自带一个：`kirolex-mcp`（源码 `src/main/kirolexMcp.ts`，
+每次启动拷到 `~/.kirolex/bin/kirolex-mcp.js`，并写一份可导入的配置 `~/.kirolex/kirolex-mcp.json`）。
+用 KiroLex 自带的可执行文件当 node 跑（环境变量 `ELECTRON_RUN_AS_NODE=1`），不用另装 node。设置 → ⚙️ 其他功能 里有可复制的
+命令 / 参数 / 环境变量：在 Quick → Customize → Connectors → Create → Local connector 里粘贴（或 Import 那份配置文件）。
+**Windows**（发布的是便携版，每次启动解压到临时目录、退出后删掉）：Quick 里填的是系统的 `cmd.exe /d /c ~/.kirolex/bin/kirolex-mcp.cmd`，
+这个启动入口由 KiroLex 每次启动按当时的可执行文件重写；可执行文件不在了（KiroLex 没在运行）就用系统自带的 PowerShell 跑
+`kirolex-mcp-offline.ps1`，工具列表照常、每次调用回「KiroLex 未运行」。所以 Quick 里的配置填一次，重启 / 更新都不用改（extMcp.ts、extMcpInstall.ts）。
+
+- 工具：`list_sessions {query?}`、`read_session {id, n?, around?}`、`search_sessions {query, sessionId?, since?, limit?}`、
+  `send_to_session {id, text, mode?, waitReply?, timeoutSec?}`（waitReply 阻塞等这一轮结束，默认 600 s、上限 1800 s，超时返回已有部分（含还在流式生成、没落盘的那段）+「仍在运行」）。
+- 开关（都默认关）：「允许外部 MCP 客户端读取会话」（`features.extMcpRead`）、「允许外部 MCP 客户端发消息」（`features.extMcpSend`，依赖前者）。
+  和 `controlSessionAccess` 互不相干。关着时工具回错误、说怎么打开。
+- token：kirolex-mcp 每次调用自己读 `control.json`（连到的是当前 pid 那个 KiroLex —— 标准版 / advanced 谁在跑就是谁，`list_sessions` 结果带 `app`），
+  不出现在命令参数、Quick 配置、输出、日志里。KiroLex 没在运行 → 「KiroLex 未运行」。
+- 走的是这里新加的 `/ext-mcp/…` 路由（要 token，见 `controlServer.ts` 的 `handleExtMcp`）：`GET /ext-mcp/sessions?q=`、
+  `GET /ext-mcp/sessions/:id/read?n=&around=`、`GET /ext-mcp/search?query=&sessionId=&since=&limit=`、`POST /ext-mcp/sessions/:id/send`。
+- 发出去的消息第一行是和会话之间调用同一种来源标记：`📨 来自 Quick（外部 MCP） ⟨session:ext-mcp · depth:0 · call:…⟩`，界面显示成 📨 标签（没有「打开那条会话」）。
+  斜杠命令拒绝、单条 ≤ 20000 字；已归档、KiroLex Advanced flow 的会话只能读不能发。
+- 日志每次调用一行 `[ext-mcp] tool=… session=… -> …`，不记正文。

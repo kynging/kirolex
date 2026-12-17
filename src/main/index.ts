@@ -171,7 +171,9 @@ import { OriginTextCache, WriteLedger, contentHash, editCandidates, hashAndReadS
 import { writeViaCopy } from './scriptedWrite.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
-import { createControlServer, type ControlServer, type ControlSessionAccess, type ControlSendResult } from './controlServer.ts';
+import { createControlServer, type ControlServer, type ControlSessionAccess, type ControlSendResult, type ExtMcpAccess } from './controlServer.ts';
+import { type ExtMcpConnector, type ExtSessionSummary } from './extMcp.ts';
+import { extMcpConnectorFor, installKirolexMcpFiles } from './extMcpInstall.ts';
 import { controlMessageId, isControlMessageId, isSessionMessageId, tailEntries, type MarkOrigin } from './controlSessions.ts';
 import { PairRateLimiter, ReplyWatcher, callSessionTool, sessionSearchNote, splitSessionHeader, type ReplyWatch, type SessionCallsHost, type SessionInfo, TurnOutcomeStore } from './sessionCalls.ts';
 import { SearchIndexClient } from './searchIndexClient.ts';
@@ -6790,6 +6792,10 @@ const FEATURE_DEFAULTS: Record<string, boolean> = {
   /** 会话之间互相调用（kirolex-local 的 `sessions_list` / `session_read` / `session_send`，sessionCalls.ts）。默认开；
    *  关着时工具照样列出，调用时回一句清楚的错误（叫模型请用户自己转）。 */
   sessionCalls: true,
+  /** 外部 MCP 客户端（Amazon Quick 等经 kirolex-mcp，controlServer.ts 的 `/ext-mcp/…`）读 / 搜会话。**默认关** */
+  extMcpRead: false,
+  /** 外部 MCP 客户端发消息到会话。**默认关**；依赖 extMcpRead（两个都开才能发） */
+  extMcpSend: false,
 };
 function loadFeatureFlags(): Record<string, boolean> {
   const out = { ...FEATURE_DEFAULTS };
@@ -24836,6 +24842,78 @@ const controlSessionAccess: ControlSessionAccess = {
     }
   },
 };
+/*
+  **外部 MCP 客户端（Amazon Quick 桌面版等）读 / 搜 / 发消息**（controlServer.ts 的 `/ext-mcp/…`，纯逻辑在 extMcp.ts，
+  stdio 服务器 kirolexMcp.ts）。两个开关都默认关：`extMcpRead`、`extMcpSend`（发依赖读）。
+  发出去的第一行带「📨 来自 Quick（外部 MCP）」来源标记（和会话之间调用同一种），交给界面按 Enter 的同一套路由（`forwardToUi`，origin `xs`）。
+  删掉的（墓碑）当不存在；已归档、KiroLex Advanced flow 的会话只能读、不能发。
+*/
+const extMcpEdition = (): 'standard' | 'advanced' => (fs.existsSync(path.join(__dirname, 'flowTools.js')) ? 'advanced' : 'standard');
+function extMcpSummary(rec: store.SessionRecord, busy: Set<string>): ExtSessionSummary {
+  const host = rec.profile?.remote?.sshHost;
+  return {
+    id: rec.id,
+    title: rec.title || 'New Chat',
+    project: rec.profile?.projectId ?? null,
+    engine: rec.profile?.engine || 'kiro',
+    location: host ? (sessionRemoteLabel(rec.profile?.remote) || host) : 'local',
+    busy: busy.has(rec.id),
+    archived: !!rec.archived,
+    lastActivity: Number.isFinite(rec.updatedAt) ? new Date(rec.updatedAt).toISOString() : null,
+    ...(isAdvancedOnly(rec) ? { advancedFlow: true } : {}),
+  };
+}
+const extMcpAccess: ExtMcpAccess = {
+  readEnabled: () => isFeatureEnabled('extMcpRead'),
+  sendEnabled: () => isFeatureEnabled('extMcpRead') && isFeatureEnabled('extMcpSend'),
+  app: extMcpEdition,
+  list: () => {
+    const busy = controlBusyIds();
+    const tombstoned = new Set([...loadSessionTombstones(), ...deletedSessionIds]);
+    return store.listSessions().filter((rec) => !tombstoned.has(rec.id)).map((rec) => extMcpSummary(rec, busy));
+  },
+  /* 按 id 读：advanced 的会话也读得到（标记 advancedFlow，发不了） */
+  get: (id) => {
+    if (!id || deletedSessionIds.has(id) || loadSessionTombstones().includes(id)) return null;
+    const rec = store.readRecord(id);
+    return rec ? extMcpSummary(rec, controlBusyIds()) : null;
+  },
+  transcript: (id) => store.readTranscript(id),
+  transcriptAll: (id) => store.readTranscript(id, { raw: true }),
+  search: (q) => sessionCallsHost.search!(q),
+  send: (id, text, mode) => {
+    const rec = controlVisibleRecord(id);
+    if (!rec) return Promise.resolve({ ok: false, status: 404, error: 'not-found' });
+    if (rec.archived) return Promise.resolve({ ok: false, status: 409, error: 'archived' });
+    return forwardToUi(id, text, mode, 'xs');
+  },
+  isBusy: (id) => controlBusyIds().has(id),
+  /* 还在流式生成、没落盘的回答（整轮结束才由 flushAssistant 写进 transcript、同时清空）—— waitReply 超时时带上它 */
+  liveReply: (id) => sessionClients.get(id)?.assistantBuf || '',
+  log: (msg) => logger.info('ext-mcp', msg),
+};
+const KIROLEX_MCP_BIN = path.join(os.homedir(), '.kirolex', 'bin');
+const KIROLEX_MCP_CONFIG = path.join(os.homedir(), '.kirolex', 'kirolex-mcp.json');
+function kirolexMcpConnector(): ExtMcpConnector {
+  return extMcpConnectorFor({ platform: process.platform, execPath: process.execPath, binDir: KIROLEX_MCP_BIN, configFile: KIROLEX_MCP_CONFIG, comSpec: process.env.ComSpec });
+}
+/**
+ * 把随 KiroLex 分发的 kirolex-mcp（dist/main/kirolexMcp.js + extMcpTools.js）装到 `~/.kirolex/bin/`（路径固定：更新 / 换版本也不用重填 Quick 的配置），
+ * Windows 上再按这一次启动的可执行文件重写启动入口 kirolex-mcp.cmd（便携版每次解压的位置可能不同），并写可导入的配置 `~/.kirolex/kirolex-mcp.json`。
+ * 里面没有 token。见 extMcpInstall.ts。
+ */
+function installKirolexMcp(): void {
+  try {
+    installKirolexMcpFiles({
+      platform: process.platform, execPath: process.execPath, binDir: KIROLEX_MCP_BIN, configFile: KIROLEX_MCP_CONFIG, comSpec: process.env.ComSpec,
+      scriptSource: fs.readFileSync(path.join(__dirname, 'kirolexMcp.js'), 'utf8'),
+      toolsSource: fs.readFileSync(path.join(__dirname, 'extMcpTools.js'), 'utf8'),
+    });
+  } catch (err: any) {
+    logger.warn('ext-mcp', `kirolex-mcp 没装上: ${err?.message || err}`);
+  }
+}
+ipcMain.handle('ext-mcp:connector-info', () => kirolexMcpConnector());
 /**
  * **交给界面按 Enter 的同一套路由发**（`App.tsx` 的 `handleControlSend`）—— 控制入口的 `send` 和会话间的 `session_send` 共用。
  * `origin` 决定消息 id 带哪种来源标记（`ctl` = 经控制入口，`xs` = 来自别的会话，见 controlSessions.markOrigin）。
@@ -24864,6 +24942,7 @@ function forwardToUi(id: string, text: string, mode: 'auto' | 'next', origin: Ma
   });
 }
 app.whenReady().then(async () => {
+  installKirolexMcp();
   try {
     controlServer = await createControlServer({
       onQuit: () => { isQuitting = true; app.quit(); },
@@ -24881,6 +24960,7 @@ app.whenReady().then(async () => {
       },
       getBusy: getBusySessions,
       sessions: controlSessionAccess,
+      extMcp: extMcpAccess,
       s3: { migrate: (ids) => migrateCloudBackups(ids), exportSession: exportCloudSession, migrateEncrypted: (o) => migrateEncrypted(o) },
       redact: (o) => runRedactSweep(o.dryRun),
       onPendingChange: (pending) => {

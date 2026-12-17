@@ -744,4 +744,21 @@ export const ZH_SETTINGS_PANELS: Record<string, string> = {
   'On, but needs attention (see backup settings)': '已开启，但有问题（见备份设置）',
   'Open backup settings': '打开备份设置',
   'Cannot confirm (could not reach the cloud backup)': '无法确认（连不上云端备份）',
+  // ── 外部 MCP 客户端（ExtMcpSettings.tsx、SettingsDialog 的两个开关） ──
+  'Allow external MCP clients to read chats': '允许外部 MCP 客户端读取会话',
+  'On: an external MCP client on this computer (e.g. the Amazon Quick desktop app, through the bundled kirolex-mcp local connector) can list chats, read their messages and search their content. Tool output is never included. Off (default): its tools answer that access is turned off.':
+    '开：本机的外部 MCP 客户端（例如 Amazon Quick 桌面版，经 KiroLex 自带的 kirolex-mcp 本地连接器）可以列出会话、读消息、搜内容；不给工具输出原文。关（默认）：它的工具一律回答「没有允许」。',
+  'Allow external MCP clients to send messages': '允许外部 MCP 客户端发消息',
+  'On (needs the read switch too): the external MCP client can send a message into a chat, the same as pressing Enter there, and can wait for the reply; the message is marked "📨 From Quick (external MCP)". Slash commands, archived chats and KiroLex Advanced flow chats are refused. Off (default): sending is refused.':
+    '开（还要同时打开读取那个开关）：外部 MCP 客户端可以往会话里发消息（和在那条会话里按 Enter 一样），并可以等它回复；消息标「📨 来自 Quick（外部 MCP）」。斜杠命令、已归档的会话、KiroLex Advanced flow 的会话一律拒绝。关（默认）：拒绝发送。',
+  'External MCP clients (kirolex-mcp)': '外部 MCP 客户端（kirolex-mcp）',
+  'Paste these into the fields of the same name in Quick → Customize → Connectors → Create → Local connector. It runs on the node built into KiroLex; no separate install needed, and no token goes in the config.':
+    '在 Quick → Customize → Connectors → Create → Local connector 里粘贴到同名的栏里。用 KiroLex 自带的 node 运行，不用另装；配置里不需要也没有 token。',
+  'Arguments': '参数',
+  'Environment variables': '环境变量',
+  'Or import this config file': '或导入这个配置文件',
+  'Both switches above are off: Quick can connect, but every tool answers that access is turned off.': '上面两个开关都关着：Quick 能连上，但每个工具都会回答「没有允许」。',
+  'Quick can read, search and send messages; its messages are marked "📨 From Quick (external MCP)". Archived and KiroLex Advanced flow chats are read-only.':
+    'Quick 可以读、搜、发消息；它发的消息标「📨 来自 Quick（外部 MCP）」。已归档的、KiroLex Advanced flow 的会话只能读。',
+  'Quick can read and search chats, but not send messages.': 'Quick 可以读、搜会话，但不能发消息。',
 };

@@ -38,4 +38,10 @@ export const ZH_SESSION_CALLS: Record<string, string> = {
   '{label} has arrived; it will be sent to the model once this session is connected again.': '{label}已到，等这条会话连上后发给模型。',
   '⏳ A background result has arrived; it will be sent to the model once this session is connected again: {text}': '⏳ 后台结果已到，等这条会话连上后发给模型：{text}',
   '⚠️ This session stayed disconnected for 24 hours, so KiroLex gave up delivering this message to the model: {text}': '⚠️ 这条会话 24 小时都没连上，KiroLex 放弃了，这条没有发给模型：{text}',
+  // ── 外部 MCP 客户端发来的消息第一行（extMcp.ts） ──
+  '📨 From Quick (external MCP)': '📨 来自 Quick（外部 MCP）',
+  '— an external MCP client on this computer is waiting for your reply: answer in this turn and it goes back automatically (do not use session_send for it).':
+    '—— 本机的外部 MCP 客户端在等你回复：在这一轮里直接回答，回复会自动交回给它（不要用 session_send 回它）。',
+  '— an external MCP client on this computer sent this; it is not waiting for a reply (do not use session_send for it).':
+    '—— 这条来自本机的外部 MCP 客户端，它没有在等回复（不要用 session_send 回它）。',
 };

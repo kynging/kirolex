@@ -297,6 +297,7 @@ declare global {
       getExecutorCapInfo: () => Promise<{ cap: number; auto: number; overridden: boolean }>;
       prepareImageAttachment?: (filePath: string) => Promise<{ path: string; downscaled?: boolean; from?: string; to?: string }>;
       getFeatures?: () => Promise<{ flags: Record<string, boolean>; defaults: Record<string, boolean> }>;
+      getExtMcpConnector?: () => Promise<{ command: string; args: string[]; env: Record<string, string>; configFile: string }>;
       setFeature?: (key: string, enabled: boolean) => Promise<{ ok: boolean; flags?: Record<string, boolean>; error?: string }>;
       setExecutorCap: (n: number) => Promise<{ ok: boolean; cap: number }>;
       getWedgeTimeout: () => Promise<{ seconds: number; default: number; min: number; max: number }>;

@@ -38,6 +38,8 @@
  *     `deleteV1:true` = 全部核对通过后删 v1 明文（任何一个不通过就一个都不删）；回 `{ok, migrated, skipped, failed:[{key, why}], deleted?}`；
  *   - `GET /s3/sessions/:id/export` → 这条会话云上那份（快照 + log 重放、解压后）的明文 transcript JSONL（`text/plain`）；
  *     还是老格式 404 `{error:'old-format'}`。
+ * - **外部 MCP 客户端**（`/ext-mcp/…`，要 token；没传 `extMcp` = 404）：kirolex-mcp（Amazon Quick 本地连接器）读 / 搜 / 发消息，
+ *   开关 `extMcpRead` / `extMcpSend`（默认关），见 `handleExtMcp` 和 docs/CONTROL_ENTRY.md。
  * - `POST /redact` `{dryRun?: boolean}`（要 token；没传 `redact` = 404）→ 清理记录里的凭证（redactSweep.ts），缺省 / `dryRun:true` 只预览不改；
  *   回和设置页同一份汇总 `{ok, dryRun, scanned, files:[{rel, hits, samples}], totalFiles, totalHits, backupDir?, sessions, errors}`。
  * - 其它一律 404。
@@ -56,9 +58,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { blocksQuit, type BusySession } from './busySessions.ts';
 import {
-  checkAnswerBody, checkSendBody, filterByTitle, parseTailCount,
-  type AnswerBodyCheck, type ControlAnswerResult, type ControlRouted, type ControlSendMode, type ControlSessionSummary, type ControlTailEntry,
+  checkAnswerBody, checkSendBody, filterByTitle, parseTailCount, tailEntries,
+  type AnswerBodyCheck, type ControlAnswerResult, type ControlRouted, type ControlSendMode, type ControlSessionSummary, type ControlTailEntry, type TranscriptLike,
 } from './controlSessions.ts';
+import { searchSessions } from './sessionSearch.ts';
+import { contextWindow } from './contentSearch.ts';
+import { parseSince } from './sessionCalls.ts';
+import {
+  EXT_LIST_MAX, checkExtSendArgs, extMcpHeader, waitForExtReply,
+  type ExtApp, type ExtSessionSummary, type ExtWaitOutcome,
+} from './extMcp.ts';
 
 export const CONTROL_FILE = path.join(os.homedir(), '.kirolex', 'control.json');
 export const QUIT_POLL_MS = 1000;
@@ -227,6 +236,39 @@ export interface ControlS3Access {
   migrateEncrypted?: (o: { deleteV1?: boolean; onlyStray?: boolean }) => Promise<unknown>;
 }
 
+/**
+ * `/ext-mcp/…` 的数据来源（index.ts 注入）—— 外部 MCP 客户端（Amazon Quick 等经 kirolex-mcp）读 / 搜 / 发消息。
+ * 和 `/sessions…` 分开：开关不同（`extMcpRead` / `extMcpSend`，都默认关）、发出去的带「📨 来自 Quick（外部 MCP）」来源标记、
+ * 能阻塞等回复。会话不存在 / 删了的当不存在。
+ */
+export interface ExtMcpAccess {
+  /** 「允许外部 MCP 客户端读取会话」（默认关）。每次请求现读 */
+  readEnabled: () => boolean;
+  /** 「允许外部 MCP 客户端发消息」（默认关；依赖读，两个都开才算开） */
+  sendEnabled: () => boolean;
+  /** 这是哪一版 KiroLex */
+  app: () => ExtApp;
+  list: () => ExtSessionSummary[];
+  get: (id: string) => ExtSessionSummary | null;
+  transcript: (id: string) => TranscriptLike[];
+  /** 整份记录（含 /clear 之前的）—— read 带 around 时用；不给 = 同 transcript */
+  transcriptAll?: (id: string) => TranscriptLike[];
+  /** 本机 index.db 内容搜索（同 sessions_search）；不给 = 搜不了 */
+  search?: (q: { query: string; limit: number; sessions: string[]; since?: number }) => Promise<Array<{ sessionId: string; messageId: string; role: string; ts: number; snippet: string }>>;
+  /** 交给界面按 Enter 的同一套路由发 */
+  send: (id: string, text: string, mode: ControlSendMode) => Promise<ControlSendResult>;
+  /** 这条会话现在忙不忙（跑着一轮 / 有排队） */
+  isBusy: (id: string) => boolean;
+  /** 这条会话正在流式生成、还没落盘的回答（只读快照）—— waitReply 超时时带上已生成的部分 */
+  liveReply?: (id: string) => string;
+  /** `[ext-mcp] tool=… session=… -> …`（不记正文） */
+  log: (msg: string) => void;
+  now?: () => number;
+  /** 等回复时多久看一次（测试调小） */
+  pollMs?: number;
+  newCallId?: () => string;
+}
+
 export interface ControlServerOptions extends QuitCoordinatorOptions {
   /** 写 `{port, token, pid}` 的地方；默认 `~/.kirolex/control.json` */
   file?: string;
@@ -234,6 +276,8 @@ export interface ControlServerOptions extends QuitCoordinatorOptions {
   pid?: number;
   /** 不传 = 没有 `/sessions…` 路由（404） */
   sessions?: ControlSessionAccess;
+  /** 不传 = 没有 `/ext-mcp/…` 路由（404） */
+  extMcp?: ExtMcpAccess;
   /** 不传 = 没有 `/s3/…` 路由（404） */
   s3?: ControlS3Access;
   /** `POST /redact`：清理记录里的凭证（index.ts 注入 runRedactSweep）。不传 = 404 */
@@ -428,6 +472,13 @@ export function createControlServer(opts: ControlServerOptions): Promise<Control
       void handleRedact(req, res, opts.redact, opts.log ?? (() => {})).catch((err) => { if (!res.headersSent) send(res, 500, { ok: false, error: String(err?.message || err) }); });
       return;
     }
+    if (opts.extMcp && u.pathname.startsWith('/ext-mcp/')) {
+      if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
+      void handleExtMcp(req, res, u, opts.extMcp).then((handled) => {
+        if (!handled) send(res, 404, { ok: false, error: 'not found' });
+      }).catch(() => { if (!res.headersSent) send(res, 500, { ok: false, error: 'internal' }); });
+      return;
+    }
     if (opts.sessions && (u.pathname === '/sessions' || u.pathname.startsWith('/sessions/'))) {
       if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
       void handleSessions(req, res, u, opts.sessions, opts.log ?? (() => {})).then((handled) => {
@@ -461,6 +512,135 @@ export function createControlServer(opts: ControlServerOptions): Promise<Control
       resolve({ port, token, file, quit, close });
     });
   });
+}
+
+/* ───────────────────────── /ext-mcp/… ───────────────────────── */
+
+const EXT_SESSION_ROUTE_RE = /^\/ext-mcp\/sessions\/([^/]+)\/(read|send)$/;
+const EXT_SEARCH_DEFAULT = 20;
+const EXT_SEARCH_MAX = 100;
+const EXT_TOOL_OF: Record<string, string> = { list: 'list_sessions', read: 'read_session', search: 'search_sessions', send: 'send_to_session' };
+
+function countParam(raw: string | null, def: number, max: number): number {
+  const n = Math.floor(Number(raw));
+  if (raw == null || raw === '' || !Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(1, n));
+}
+
+/**
+ * `/ext-mcp/…`：已过 token。返回 false = 不是这几条路由。每次调用一行日志 `tool=… session=… -> …`，不记正文、不记 token。
+ *   - `GET  /ext-mcp/sessions?q=` → `{ok, app, sessions, more}`（list_sessions）
+ *   - `GET  /ext-mcp/sessions/:id/read?n=&around=` → `{ok, app, session, messages}`（read_session，格式同 tail）
+ *   - `GET  /ext-mcp/search?query=&sessionId=&since=&limit=` → `{ok, app, hits}`（search_sessions）
+ *   - `POST /ext-mcp/sessions/:id/send` `{text, mode?, waitReply?, timeoutSec?}` → `{ok, messageId, routed, wait?}`（send_to_session；
+ *     waitReply 时阻塞到这一轮结束 / 超时）
+ * 开关关着 403 `read-disabled` / `send-disabled`；已归档 / advanced flow 会话 409 `archived` / `advanced-flow`。
+ */
+async function handleExtMcp(req: http.IncomingMessage, res: http.ServerResponse, u: URL, access: ExtMcpAccess): Promise<boolean> {
+  const method = req.method || 'GET';
+  const m = EXT_SESSION_ROUTE_RE.exec(u.pathname);
+  const route = u.pathname === '/ext-mcp/sessions' ? 'list' : u.pathname === '/ext-mcp/search' ? 'search' : m ? m[2] : null;
+  if (!route) return false;
+  if (method !== (route === 'send' ? 'POST' : 'GET')) return false;
+  const tool = EXT_TOOL_OF[route];
+  const log = (session: string, result: string) => { try { access.log(`tool=${tool} session=${session} -> ${result}`); } catch { /* 日志不挡 */ } };
+  const on = (f: () => boolean) => { try { return f(); } catch { return false; } };
+  if (!on(access.readEnabled)) { log('-', '403 read-disabled'); send(res, 403, { ok: false, error: 'read-disabled' }); return true; }
+  const app = access.app();
+
+  if (route === 'list') {
+    const all = access.list();
+    const hits = searchSessions(all.map((s) => ({ ...s, projectId: s.project ?? undefined })), u.searchParams.get('q') || '').hits;
+    const shown = hits.slice(0, EXT_LIST_MAX).map(({ projectId: _p, ...s }) => s);
+    log('-', String(shown.length));
+    send(res, 200, { ok: true, app, sessions: shown, more: Math.max(0, hits.length - shown.length) });
+    return true;
+  }
+
+  if (route === 'search') {
+    const query = (u.searchParams.get('query') || '').trim();
+    const only = (u.searchParams.get('sessionId') || '').trim();
+    if (!query) { log(only || '-', '400 empty-query'); send(res, 400, { ok: false, error: 'empty-query' }); return true; }
+    if (!access.search) { log(only || '-', '501 search-unavailable'); send(res, 501, { ok: false, error: 'search-unavailable' }); return true; }
+    const since = parseSince(u.searchParams.get('since'));
+    if (since === 'bad') { log(only || '-', '400 bad-since'); send(res, 400, { ok: false, error: 'bad-since' }); return true; }
+    const limit = countParam(u.searchParams.get('limit'), EXT_SEARCH_DEFAULT, EXT_SEARCH_MAX);
+    const visible = access.list();
+    const byId = new Map(visible.map((s) => [s.id, s]));
+    if (only && !byId.has(only)) { log(only, '404 not-found'); send(res, 404, { ok: false, error: 'not-found' }); return true; }
+    const hits = await access.search({ query, limit, sessions: only ? [only] : visible.map((s) => s.id), ...(since !== undefined ? { since } : {}) });
+    const out = hits.slice(0, limit).map((h) => ({
+      sessionId: h.sessionId, title: byId.get(h.sessionId)?.title || 'New Chat', messageId: h.messageId,
+      role: h.role, ts: new Date(h.ts).toISOString(), snippet: h.snippet,
+    }));
+    log(only || '-', String(out.length));
+    send(res, 200, { ok: true, app, hits: out });
+    return true;
+  }
+
+  let id = '';
+  try { id = decodeURIComponent(m![1]); } catch { id = ''; }
+  const valid = SESSION_ID_RE.test(id);
+  const target = valid ? access.get(id) : null;
+  if (!target) { log(valid ? id : '<invalid>', '404 not-found'); send(res, 404, { ok: false, error: 'not-found' }); return true; }
+
+  if (route === 'read') {
+    const n = parseTailCount(u.searchParams.get('n'));
+    const around = (u.searchParams.get('around') || '').trim();
+    let messages: ControlTailEntry[];
+    if (around) {
+      const all = access.transcriptAll ? access.transcriptAll(id) : access.transcript(id);
+      const win = contextWindow(all as Array<TranscriptLike & { steerParts?: unknown }>, around, around, n);
+      if (!win) { log(id, '404 no-message'); send(res, 404, { ok: false, error: 'no-message' }); return true; }
+      messages = tailEntries(win.items, win.items.length);
+    } else {
+      messages = tailEntries(access.transcript(id), n);
+    }
+    log(id, String(messages.length));
+    send(res, 200, { ok: true, app, session: target, messages });
+    return true;
+  }
+
+  // send_to_session
+  if (!on(access.sendEnabled)) { log(id, '403 send-disabled'); send(res, 403, { ok: false, error: 'send-disabled' }); return true; }
+  if (target.archived) { log(id, '409 archived'); send(res, 409, { ok: false, error: 'archived' }); return true; }
+  if (target.advancedFlow) { log(id, '409 advanced-flow'); send(res, 409, { ok: false, error: 'advanced-flow' }); return true; }
+  const raw = await readBody(req);
+  if (raw === null) { log(id, '413 too-large'); send(res, 413, { ok: false, error: 'too-large' }); return true; }
+  let body: unknown = null;
+  try { body = JSON.parse(raw); } catch { body = null; }
+  const checked = checkExtSendArgs(body);
+  if (!checked.ok) { log(id, `400 ${checked.error}`); send(res, 400, { ok: false, error: checked.error }); return true; }
+  const a = checked.value;
+  const now = access.now ?? Date.now;
+  const callId = access.newCallId?.() ?? `${now().toString(36)}${crypto.randomBytes(4).toString('hex')}`;
+  /* 起点取在发出去之前：发送确认可能晚于落盘（同 session_send） */
+  const sentAt = now();
+  let r: ControlSendResult;
+  try { r = await access.send(id, `${extMcpHeader(callId, a.waitReply)}\n${a.text}`, a.mode); } catch { r = { ok: false, status: 500, error: 'send-failed' }; }
+  const meta = `chars=${a.text.length} mode=${a.mode}${a.waitReply ? ` wait=${a.timeoutSec}s` : ''}`;
+  if (!r.ok) { log(id, `${r.status} ${r.error} ${meta}`); send(res, r.status, { ok: false, error: r.error }); return true; }
+  if (r.steerFailed) {
+    log(id, `409 steer-failed ${meta}`);
+    send(res, 409, { ok: false, error: 'steer-failed', reason: r.steerFailed, messageId: r.messageId });
+    return true;
+  }
+  if (!a.waitReply) {
+    log(id, `${r.routed} ${meta}`);
+    send(res, 200, { ok: true, messageId: r.messageId, routed: r.routed });
+    return true;
+  }
+  /* 调用方断开（Quick 取消了这次调用 / kirolex-mcp 退出）就不再等 */
+  let gone = false;
+  res.on('close', () => { if (!res.writableEnded) gone = true; });
+  const outcome: ExtWaitOutcome = await waitForExtReply({
+    now, sleep: (ms) => new Promise((done) => { setTimeout(done, ms); }),
+    transcript: access.transcript, isBusy: access.isBusy, exists: (sid) => !!access.get(sid), aborted: () => gone,
+    ...(access.liveReply ? { liveReply: access.liveReply } : {}),
+  }, { id, callId, since: sentAt, timeoutSec: a.timeoutSec, ...(access.pollMs ? { pollMs: access.pollMs } : {}) });
+  log(id, `${r.routed} wait=${outcome.status} ${meta}`);
+  if (!gone) send(res, 200, { ok: true, messageId: r.messageId, routed: r.routed, wait: outcome });
+  return true;
 }
 
 async function handleS3(req: http.IncomingMessage, res: http.ServerResponse, u: URL, s3: ControlS3Access, log: (msg: string) => void): Promise<boolean> {
