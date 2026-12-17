@@ -222,6 +222,9 @@ import {
 } from './deckPreview.ts';
 import { ConvertOnce, LO_PROFILE_DIR, userInstallationArg } from './convertOnce.ts';
 import { logger } from './logger';
+import { REDACTED, redactDeep, redactString, setRedactionConfig } from './redact';
+import { redactSweep, type SweepSummary } from './redactSweep';
+import { migrateConfigSecrets, plaintextSecrets, revealSection, sealSection, type SecretBox } from './configSecrets';
 import { createLagMonitor, createSerialLane, lagPhases, yieldToLoop } from './mainLag';
 import { formatRerunTrace, formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
 import { sanitizeRendererDiag } from './rendererDiag.ts';
@@ -6564,7 +6567,7 @@ function saveDraftPastes(map: Record<string, any[]>) {
   try {
     fs.mkdirSync(path.dirname(DRAFT_PASTES_PATH), { recursive: true });
     const tmp = DRAFT_PASTES_PATH + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(redactDeep(map).value, null, 2));   // 凭证落盘前遮掉（redact.ts）
     fs.renameSync(tmp, DRAFT_PASTES_PATH);
   } catch { /* best-effort */ }
 }
@@ -7808,6 +7811,11 @@ function storedReplyFor(sessionId: string, messageId: string | undefined): Promi
   if (!messageId) return null;
   const text = store.completedReplyOnDisk(sessionId, messageId);
   if (text === null) return null;
+  /* 盘上那份落盘时遮过凭证（redact.ts）：拿它写回用户的文件会把 [已遮] 写进去 —— 这种照常重发，拿模型的原文 */
+  if (text.includes(REDACTED)) {
+    logger.info('revise', `messageId=${messageId} 盘上的回复里有遮掉的凭证，不用它，照常发给模型 sessionId=${sessionId}`);
+    return null;
+  }
   logger.info('revise', `messageId=${messageId} 盘上已经有完整回复 —— 用它，不再发给模型 sessionId=${sessionId}`);
   return Promise.resolve({ text, stopReason: 'end_turn', wedged: false });
 }
@@ -8015,6 +8023,60 @@ function decryptSecret(cipher?: string): string {
 /* SSH 密码和 S3 secret 同一套加解密（sshAuth.ts 拿不到 safeStorage，由这里注入） */
 setPasswordDecryptor((cipher) => decryptSecret(cipher));
 
+/** config.json 里凭证字段的加解密（configSecrets.ts）—— 同一个 safeStorage */
+const configSecretBox: SecretBox = {
+  available: () => { try { return safeStorage.isEncryptionAvailable(); } catch { return false; } },
+  encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
+  decrypt: (cipher) => decryptSecret(cipher),
+};
+
+/**
+ * 启动时把 config.json 里已有的明文凭证迁进钥匙串（configSecrets.ts）。safeStorage 不可用 → 原样不动，记一条 WARN，
+ * 设置页（s3:get-config 的 `plainSecrets`）提示。日志里只写字段名，不写值。
+ */
+function migrateConfigSecretsOnBoot(): void {
+  let cfg: any;
+  try { cfg = JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8')); } catch { return; }
+  const r = migrateConfigSecrets(cfg, configSecretBox);
+  if (r.changed) {
+    const tmp = `${KIROLEX_CONFIG_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(r.cfg, null, 2));
+    fs.renameSync(tmp, KIROLEX_CONFIG_PATH);
+    logger.info('config', `已把 config.json 里的明文凭证收进钥匙串：${r.migrated.join(', ')}`);
+  }
+  if (r.pending.length) logger.warn('config', `这台机器没有可用的加密存储（钥匙串），config.json 里的凭证保持原样：${r.pending.join(', ')}`);
+}
+
+/** config.json 的 `redaction.disabledRules`：关掉哪几条脱敏规则（redact.ts 的 REDACT_RULE_IDS；缺省全开） */
+function loadRedactionConfig(): void {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8'));
+    const off = cfg?.redaction?.disabledRules;
+    if (Array.isArray(off)) setRedactionConfig({ disabled: off });
+  } catch { /* 没有配置 = 全开 */ }
+}
+
+/**
+ * 存量清理：记录里的凭证（redactSweep.ts）。设置页 `app:redact-records` 和控制入口 `POST /redact` 共用。
+ * KiroLex Advanced 的会话不碰；同一时间只跑一次。汇总里只有前 6 个字符的预览，日志只记文件数 / 处数。
+ */
+let redactSweepRunning: Promise<unknown> = Promise.resolve();
+function runRedactSweep(dryRun: boolean): Promise<SweepSummary> {
+  /* 一次一个：前一次（预览 / 执行）跑完再开始这一次 */
+  const run = redactSweepRunning.catch(() => {}).then(async () => {
+    const s = await redactSweep(KIROLEX_HOME, {
+      dryRun,
+      skipSession: (id) => store.isAdvancedOnlySession(id),
+      yieldFn: () => new Promise<void>((r) => setImmediate(r)),
+    });
+    logger.info('redact', `${dryRun ? '预览' : '执行'}：看了 ${s.scanned} 个文件，${s.totalFiles} 个有凭证共 ${s.totalHits} 处`
+      + `${s.backupDir ? `，原文件备份在 ${s.backupDir}` : ''}${s.errors.length ? `，${s.errors.length} 个出错` : ''}`);
+    return s;
+  });
+  redactSweepRunning = run;
+  return run;
+}
+
 /**
  * 界面送来的密码字段 → 要存的密文。明文**只活在这一次调用里**。
  *   · `clearPassword: true` → 清掉（空串）
@@ -8125,14 +8187,16 @@ function thisDeviceManifest(deviceId: string, host: string, now: number) {
 function loadSyncConfig(): SyncConfig {
   try {
     const cfg = JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8'));
-    return (cfg?.s3Sync && typeof cfg.s3Sync === 'object') ? cfg.s3Sync as SyncConfig : {};
+    /* 凭证字段在 config.json 里是密文（configSecrets.ts），这里解回内存 —— 下游照旧读 accessKeyId */
+    return (cfg?.s3Sync && typeof cfg.s3Sync === 'object') ? revealSection('s3Sync', cfg.s3Sync as SyncConfig, configSecretBox) : {};
   } catch { return {}; }
 }
 
 function saveSyncConfig(next: SyncConfig): void {
   let cfg: any = {};
   try { cfg = JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8')); } catch {}
-  cfg.s3Sync = next;
+  /* 落盘前把凭证字段换成密文；没有加密存储时明文照旧留着（和以前一样能用），设置页会提示 */
+  cfg.s3Sync = sealSection('s3Sync', next, configSecretBox).value;
   try { fs.mkdirSync(path.dirname(KIROLEX_CONFIG_PATH), { recursive: true }); } catch {}
   fs.writeFileSync(KIROLEX_CONFIG_PATH, JSON.stringify(cfg, null, 2));
 }
@@ -12627,6 +12691,9 @@ app.whenReady().then(async () => {
   // renderer reload mid-run, and dropped here so they never survive a restart.
   try { clearRunScopedUiState(); } catch {}
   try { syncUiLangFromSettings(); } catch {}
+  /* config.json 里的明文凭证收进钥匙串；脱敏规则开关（redact.ts） */
+  try { migrateConfigSecretsOnBoot(); } catch (err) { logger.warn('config', '凭证迁移失败，config.json 保持原样', err); }
+  try { loadRedactionConfig(); } catch {}
   startupMark('ui-state migration done');
   // Age out trashed chats (30 days). Deliberately after the migration and before
   // anything else touches the sessions tree.
@@ -12872,6 +12939,8 @@ app.whenReady().then(async () => {
       /* 最近一次取凭证 SSO 过期了 → 界面给「打开终端登录」 */
       ssoLogin: credentialSourceOf(cfg) !== 'keys' ? lastSsoExpired : null,
       encryptionAvailable: safeStorage.isEncryptionAvailable(),
+      /* config.json 里还没能收进钥匙串的明文凭证（字段名；safeStorage 不可用时才会有）—— 设置页提示 */
+      plainSecrets: (() => { try { return plaintextSecrets(JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8'))); } catch { return []; } })(),
       last: lastSyncSummary,
       /* 同一个同步操作连续被看门狗放弃：备份状态里显示「备份卡住：<操作> 已 N 分钟」+「重试」（syncRound.ts 的 stuck） */
       stuck: syncRounds.stuck(),
@@ -22754,12 +22823,14 @@ ${hint}` : ''}` };
       fs.mkdirSync(dir, { recursive: true });
       const name = `paste_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`;
       const filePath = path.join(dir, name);
-      fs.writeFileSync(filePath, body, 'utf-8');
+      /* 盘上这份遮掉凭证（redact.ts）；这一轮输入框里的原文（content）照旧发给模型 */
+      const onDisk = redactString(body);
+      fs.writeFileSync(filePath, onDisk, 'utf-8');
       return {
         path: filePath,
         lines: body.split('\n').length,
         chars: body.length,
-        preview: body.slice(0, 200),
+        preview: onDisk.slice(0, 200),
       };
     } catch {
       return null;
@@ -22807,6 +22878,9 @@ ${hint}` : ''}` };
       return null;
     }
   });
+
+  /* 设置 → 会话 →「清理记录里的凭证」：先 dryRun 预览，确认后执行（redactSweep.ts；控制入口 POST /redact 同一份） */
+  ipcMain.handle('app:redact-records', (_event, opts?: { dryRun?: boolean }) => runRedactSweep(opts?.dryRun !== false));
 
   ipcMain.handle('acp:read-transcript', async (_event, sessionId: string) => {
     /* hydrate / attach 读整条历史（MB 级）：异步分片读，多条会话一起来时排成一条队（heavyLane），不一次把主进程叠满 */
@@ -24235,6 +24309,7 @@ app.whenReady().then(async () => {
       getBusy: getBusySessions,
       sessions: controlSessionAccess,
       s3: { migrate: (ids) => migrateCloudBackups(ids), exportSession: exportCloudSession, migrateEncrypted: (o) => migrateEncrypted(o) },
+      redact: (o) => runRedactSweep(o.dryRun),
       onPendingChange: (pending) => {
         quitPending = pending;
         mainWindow?.webContents.send('control:pending-quit', pending);

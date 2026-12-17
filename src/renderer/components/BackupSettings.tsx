@@ -52,6 +52,8 @@ interface Cfg {
   /** 最近一次取凭证 SSO 过期了（`profile` 缺 = 默认凭证链）→ 给「打开终端登录」。 */
   ssoLogin?: { profile?: string } | null;
   encryptionAvailable: boolean;
+  /** config.json 里还没能收进钥匙串的明文凭证字段（主进程 configSecrets.ts；safeStorage 不可用时才有） */
+  plainSecrets?: string[];
   last?: { at: number; uploaded: number; skipped: number; bytes: number; error?: string; cloudTrashed?: number; cloudPurged?: number;
     /* 云端清理探测出开着版本控制、凭证按版本删不了：不移任何会话，这里说缺哪些 action、给最小策略 */
     cloudCleanupNotice?: { code: string; actions: string[]; why: string; policy: string } } | null;
@@ -234,6 +236,12 @@ export const BackupSettings: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
       {!cfg.encryptionAvailable && (
         <div className="settings-warn backup-note">
           {t('No encrypted storage (keychain / keyring) is available on this machine, so the Secret Access Key cannot be saved. Writing it to the config file in plain text is not an option.')}
+        </div>
+      )}
+
+      {!!cfg.plainSecrets?.length && (
+        <div className="settings-warn backup-note" data-testid="plain-secrets-note">
+          {t('config.json still holds these credentials in plain text because no encrypted storage (keychain / keyring) is available on this machine: {fields}. They were left as they are so backup keeps working.', { fields: cfg.plainSecrets.join(', ') })}
         </div>
       )}
 

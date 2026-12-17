@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { redactString } from './redact.ts';
 
 /**
  * Minimal persistent logger for the Electron main process.
@@ -122,7 +123,7 @@ function write(level: Level, scope: string, message: string, extra?: unknown) {
     }
     line += ` :: ${extraStr}`;
   }
-  line += '\n';
+  line = redactString(line) + '\n';   // 日志里不留凭证明文（redact.ts）
   try { fs.appendFileSync(LOG_PATH, line); } catch {}
   const consoleFn = level === 'ERROR' ? console.error : level === 'WARN' ? console.warn : console.log;
   consoleFn(line.trimEnd());

@@ -9414,6 +9414,44 @@ button.chat-crew-item:hover b { text-decoration: underline; }
   line-height: 1.5;
 }
 
+/* 设置 → 会话 →「清理记录里的凭证」（RedactSettings.tsx）：预览列表 + 完成汇总 */
+.redact-btn {
+  padding: 4px 12px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.redact-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent); }
+.redact-btn:disabled { opacity: 0.55; cursor: default; }
+.redact-btn.danger { color: var(--danger, #e05252); border-color: var(--danger, #e05252); }
+.redact-summary { font-size: 13px; color: var(--text-primary); margin-bottom: 6px; }
+.redact-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  margin-bottom: 8px;
+}
+.redact-file { display: flex; flex-direction: column; gap: 2px; }
+.redact-file-head { display: flex; align-items: baseline; gap: 8px; font-size: 12px; min-width: 0; }
+.redact-file-kind { color: var(--text-secondary); flex-shrink: 0; }
+.redact-file-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.redact-file-hits { color: var(--text-secondary); flex-shrink: 0; }
+.redact-sample { display: flex; align-items: baseline; gap: 6px; font-size: 12px; padding-left: 12px; color: var(--text-secondary); }
+.redact-sample-rule { min-width: 140px; }
+.redact-sample code { color: var(--text-primary); }
+.redact-done .settings-hint { margin: 4px 0; }
+
 /*
   侧栏那个 ☁️ 备份按钮 —— 入口兼状态指示。
   没配过是默认灰（和"配过但失败"必须看得出区别：把两者画成一样，

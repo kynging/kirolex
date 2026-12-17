@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { useT } from '../hooks/useLang';
 import type { Settings } from '../App';
 import { PROTECTED_MARKERS } from '../../main/largeMemory.ts';
+import { findSecrets } from '../../main/redact.ts';
+import { REDACT_RULE_LABEL } from '../redactView';
 import { MEMORY_FULL_INTERVAL_MAX, MEMORY_FULL_INTERVAL_MIN, MEMORY_RULES_MAX_CHARS, normalizeMemoryFullInterval } from '../../main/injectionCadence.ts';
 
 interface MemoryDialogProps {
@@ -162,6 +164,8 @@ export const MemoryDialog: React.FC<MemoryDialogProps> = ({ projectId, sessionId
   ];
 
   const active = tabs.find((t) => t.scope === tab)!;
+  /* 记忆不脱敏（用户可能故意记了东西）—— 只在这里提示「这条像凭证」（redact.ts 的同一套规则） */
+  const memSecretKinds = tab !== 'snapshot' ? [...new Set(findSecrets(text[tab]).map((h) => t(REDACT_RULE_LABEL[h.rule] || h.rule)))] : [];
   const fullEveryTurn = settings.memoryFullEveryTurn === true;
   const interval = normalizeMemoryFullInterval(settings.memoryFullInterval);
   const lastFullText = !sessionId ? ''
@@ -289,6 +293,11 @@ export const MemoryDialog: React.FC<MemoryDialogProps> = ({ projectId, sessionId
                 readOnly={compacting === tab}
                 spellCheck={false}
               />
+              {memSecretKinds.length > 0 && (
+                <div className="settings-warn" data-testid="memory-secret-hint" style={{ marginTop: 6 }}>
+                  {t('⚠️ This looks like a credential ({kinds}). Memory is not masked: it is kept exactly as written and sent with every turn. Remove it if you did not mean to keep it here.', { kinds: memSecretKinds.join(', ') })}
+                </div>
+              )}
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 8 }}>
                 <button className="rename-popup-btn confirm" disabled={compacting === tab} onClick={() => save(tab)}>{t('Save')}</button>
                 {saved === tab && <span style={{ color: '#3fb950', fontSize: 12 }}>{`${t('Saved')} ✓`}</span>}

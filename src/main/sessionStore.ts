@@ -11,6 +11,7 @@ import { parseTranscriptText, parseTranscriptTextChunked, userLineAlreadyInTrans
 import { carryReplyMarks, completedReplyInText, messageIdStatusInText, type MessageIdStatus } from './promptDedupe.ts';
 import { carryBackendAnchors, remapAnchorsToFork } from './editFork.ts';
 import { planTranscriptRewrite } from './transcriptRewrite.ts';
+import { redactDeep, redactRecordLine, redactString } from './redact.ts';
 import { localizeRecordLocalDir } from './sessionLocalDir.ts';
 import { backfillLastActivity, lastActivityOfTranscriptText, nextLastActivity } from './sessionActivity.ts';
 import type { QuestionCard } from './elicitation.ts';
@@ -337,7 +338,7 @@ export function writeHistoryFile(id: string, text: string): string {
   const target = historyFilePath(id);
   ensureDir(id);
   const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, text, 'utf-8');
+  fs.writeFileSync(tmp, redactString(text), 'utf-8');   // 凭证落盘前遮掉（redact.ts）
   fs.renameSync(tmp, target);
   return target;
 }
@@ -348,7 +349,7 @@ export async function writeHistoryFileAsync(id: string, text: string): Promise<s
   ensureDir(id);
   const tmp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
-    await fs.promises.writeFile(tmp, text, 'utf-8');
+    await fs.promises.writeFile(tmp, redactString(text), 'utf-8');   // 凭证落盘前遮掉（redact.ts）
     await fs.promises.rename(tmp, target);
   } catch (err) {
     try { await fs.promises.rm(tmp, { force: true }); } catch { /* 下次启动的 .tmp 清扫会收 */ }
@@ -388,7 +389,7 @@ export function writeLastInjection(id: string, snapshot: string): void {
     + `# ${snapshot.length} 字符（不含 global / project 记忆，那些在各自的标签页里看）\n`
     + `${'='.repeat(70)}\n\n`;
   const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, header + snapshot, 'utf-8');
+  fs.writeFileSync(tmp, header + redactString(snapshot), 'utf-8');   // 快照是诊断用的存档：凭证遮掉（发出去的那份不受影响）
   fs.renameSync(tmp, target);
 }
 
@@ -808,7 +809,8 @@ export function appendMessage(id: string, msg: StoredMessage): void {
     logger.warn('transcript', `append skipped sessionId=${id} messageId=${msg.id}: 同 id 的用户消息已经在 transcript 里，不再追加第二行`);
     return;
   }
-  fs.appendFileSync(transcriptPath(id), JSON.stringify(msg) + '\n');
+  /* 落盘的这一行遮掉凭证（redact.ts）；`msg` 本身不改 —— 这一轮发给引擎 / 渲染层显示的仍是原值 */
+  fs.appendFileSync(transcriptPath(id), redactRecordLine(msg) + '\n');
   const rec = readRecord(id);
   if (!rec) return;
   /* 最近活跃跟着消息走（KiroLex 自己的提示 / 补记花费不算，见 sessionActivity.ts） */
@@ -1125,6 +1127,8 @@ export function rewriteTranscript(id: string, messages: StoredMessage[], opts?: 
   /* 回复的去重标记（replyTo / replyComplete）以盘上为准补回去 —— 渲染层那一份可能没带（`carryReplyMarks`） */
   let onDisk = '';
   try { onDisk = fs.readFileSync(file, 'utf-8'); } catch { /* 还没有这份文件 */ }
+  /* 渲染层那份可能还是这一轮的原值：先按落盘的样子遮掉凭证，再和盘上（已遮）那份比 —— 不然完整回复会被当成「内容不同」 */
+  messages = messages.map((m) => redactDeep(m).value);
   /* 盘上完整收尾的回复不改、盘上比这份列表更新的不丢（截断点 `cutAt` 之后的除外，见 `guardedRewriteList`） */
   messages = guardedRewriteList(id, onDisk, beforeIds, messages, opts);
   /* 分叉锚点同样以盘上为准补回去（`editFork.carryBackendAnchors`） */

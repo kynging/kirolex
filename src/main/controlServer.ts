@@ -38,6 +38,8 @@
  *     `deleteV1:true` = 全部核对通过后删 v1 明文（任何一个不通过就一个都不删）；回 `{ok, migrated, skipped, failed:[{key, why}], deleted?}`；
  *   - `GET /s3/sessions/:id/export` → 这条会话云上那份（快照 + log 重放、解压后）的明文 transcript JSONL（`text/plain`）；
  *     还是老格式 404 `{error:'old-format'}`。
+ * - `POST /redact` `{dryRun?: boolean}`（要 token；没传 `redact` = 404）→ 清理记录里的凭证（redactSweep.ts），缺省 / `dryRun:true` 只预览不改；
+ *   回和设置页同一份汇总 `{ok, dryRun, scanned, files:[{rel, hits, samples}], totalFiles, totalHits, backupDir?, sessions, errors}`。
  * - 其它一律 404。
  *
  * **用户正在用的会话不能被打断** —— 所以默认是等，不是退。
@@ -234,6 +236,8 @@ export interface ControlServerOptions extends QuitCoordinatorOptions {
   sessions?: ControlSessionAccess;
   /** 不传 = 没有 `/s3/…` 路由（404） */
   s3?: ControlS3Access;
+  /** `POST /redact`：清理记录里的凭证（index.ts 注入 runRedactSweep）。不传 = 404 */
+  redact?: (o: { dryRun: boolean }) => Promise<unknown>;
 }
 
 export interface ControlServer {
@@ -419,6 +423,11 @@ export function createControlServer(opts: ControlServerOptions): Promise<Control
       }).catch((err) => { if (!res.headersSent) send(res, 500, { ok: false, error: String(err?.message || err) }); });
       return;
     }
+    if (route === 'POST /redact' && opts.redact) {
+      if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
+      void handleRedact(req, res, opts.redact, opts.log ?? (() => {})).catch((err) => { if (!res.headersSent) send(res, 500, { ok: false, error: String(err?.message || err) }); });
+      return;
+    }
     if (opts.sessions && (u.pathname === '/sessions' || u.pathname.startsWith('/sessions/'))) {
       if (!tokenMatches(req.headers.authorization, token)) return send(res, 401, { ok: false, error: 'unauthorized' });
       void handleSessions(req, res, u, opts.sessions, opts.log ?? (() => {})).then((handled) => {
@@ -496,6 +505,21 @@ async function handleS3(req: http.IncomingMessage, res: http.ServerResponse, u: 
     return true;
   }
   return false;
+}
+
+/** `POST /redact`：body 可空；只有明确 `dryRun:false` 才真改（缺省预览，误调用不改任何文件） */
+async function handleRedact(req: http.IncomingMessage, res: http.ServerResponse, redact: (o: { dryRun: boolean }) => Promise<unknown>, log: (msg: string) => void): Promise<void> {
+  let body = '';
+  for await (const c of req) {
+    body += c;
+    if (body.length > 10_000) { send(res, 413, { ok: false, error: 'too large' }); return; }
+  }
+  let dryRun = true;
+  if (body.trim()) {
+    try { dryRun = JSON.parse(body)?.dryRun !== false; } catch { send(res, 400, { ok: false, error: 'invalid json' }); return; }
+  }
+  log(`POST /redact dryRun=${dryRun}`);
+  send(res, 200, await redact({ dryRun }));
 }
 
 /** 只删自己写的那份 —— 另一个实例（比如刚起来的新进程）已经覆盖了的话不动它 */

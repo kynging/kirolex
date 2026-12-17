@@ -5,6 +5,7 @@ import { RemoteSettings } from './RemoteSettings';
 import { AgentProfileSettings } from './AgentProfileSettings';
 import { ForwardMcpSettings } from './ForwardMcpSettings';
 import { LocalBrowserSettings } from './LocalBrowserSettings';
+import { RedactSettings } from './RedactSettings';
 import { ThemeColorControls, ThemeFileControls } from './ThemeSettings.tsx';
 import { useT } from '../hooks/useLang';
 import { fontSelectOptions } from '../fontOptions';
@@ -747,6 +748,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             {/* ONE list for every boolean behaviour switch, whoever stores it. All of
                 them apply to the next operation with no restart; grouping is by what
                 the switch affects, not by which file holds it. */}
+            {/* 清理记录里的凭证（预览 → 确认 → 执行，redactSweep.ts） */}
+            <RedactSettings />
           </div>
           )}
 

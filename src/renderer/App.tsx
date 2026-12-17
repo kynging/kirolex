@@ -382,6 +382,7 @@ declare global {
       openExternal: (target: string, sessionId?: string) => Promise<{ ok: boolean; error?: string }>;
       savePasteText: (text: string) => Promise<{ path: string; lines: number; chars: number; preview: string } | null>;
       readPaste: (filePath: string) => Promise<string | null>;
+      redactRecords?: (opts?: { dryRun?: boolean }) => Promise<import('./redactView').RedactSweepView>;
       getAutoResent: () => Promise<Record<string, string>>;
       setAutoResent: (sessionId: string, key: string) => Promise<{ ok: boolean }>;
       getDraftPastes: () => Promise<Record<string, any[]>>;

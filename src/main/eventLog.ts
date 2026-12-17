@@ -27,6 +27,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import { redactRecordLine } from './redact.ts';
 
 /** Keep this in sync with `RunEvent` in src/renderer/runTimeline.ts.
  *
@@ -91,7 +92,7 @@ export function appendEvent(sessionId: string, event: RunEvent): void {
         fs.renameSync(file, `${file}.1`);
       }
     } catch { /* no file yet */ }
-    fs.appendFileSync(file, `${JSON.stringify(event)}\n`);
+    fs.appendFileSync(file, `${redactRecordLine(event)}\n`);   // 凭证落盘前遮掉（redact.ts）
   } catch { /* instrumentation must never break a turn */ }
 }
 

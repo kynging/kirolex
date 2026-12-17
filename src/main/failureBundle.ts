@@ -24,6 +24,7 @@ import os from 'os';
 import path from 'path';
 import type { HostOps } from './hostOps.ts';
 import { kiroCliLogPath } from './kiroCliLog.ts';
+import { redactDeep, redactFileText, redactString } from './redact.ts';
 
 export const KEEP_PER_SESSION = 5;
 export const COOLDOWN_MS = 60_000;
@@ -90,8 +91,8 @@ export async function writeFailureBundle(input: BundleInput): Promise<string | n
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
     const dir = path.join(bundleRoot(input.home), input.sessionId, stamp);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'prompt.txt'), input.promptText ?? '');
-    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({
+    fs.writeFileSync(path.join(dir, 'prompt.txt'), redactString(input.promptText ?? ''));   // 诊断包里的凭证遮掉（redact.ts）
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(redactDeep({
       at: new Date(now).toISOString(),
       sessionId: input.sessionId,
       cliSessionId: input.cliSessionId,
@@ -101,7 +102,7 @@ export async function writeFailureBundle(input: BundleInput): Promise<string | n
       maxToolOutput: input.maxToolOutput ?? 0,
       promptChars: (input.promptText || '').length,
       error: String(input.error || '').slice(0, 2000),
-    }, null, 2));
+    }).value, null, 2));
     /* kiro-cli 自己那份会话（状态 + 历史）—— 这是唯一能看到"后端手里是什么"的东西。
        路径挂在**跑 kiro-cli 那台机器**的 HOME 下，所以 home 从 host 问，不是 os.homedir()。 */
     if (input.cliSessionId && !input.omitConversation) {
@@ -133,7 +134,7 @@ async function save(host: HostOps, from: string, to: string, bytes: number, how:
   try {
     const text = how === 'all' ? await host.readAll(from, bytes) : await host.readTail(from, bytes);
     if (text === null || text === '') return;
-    fs.writeFileSync(to, text);
+    fs.writeFileSync(to, redactFileText(to, text).text);   // 抄来的 kiro-cli 会话 / 日志同样遮掉凭证
   } catch { /* 没有就算了 */ }
 }
 
