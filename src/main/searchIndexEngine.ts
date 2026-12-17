@@ -14,6 +14,8 @@
 
 import path from 'path';
 import { SearchIndex, removeDbFiles, type SearchOptions, type SearchResult } from './searchIndex.ts';
+import type { DbStoreStatus } from './encryptedDb.ts';
+import type { UsageRow } from './usageRows.ts';
 
 /** 一次最多读这么多字节的新内容（一行更长就读完这一行） */
 export const SLICE_BYTES = 64 * 1024;
@@ -33,6 +35,8 @@ export interface IndexProgress {
   /** 上一次首次全量用了多久（毫秒） */
   lastBuildMs?: number;
   error?: string;
+  /** 盘上的样子（加没加密、大小、最后落盘）—— 设置 → 🔒 安全 */
+  store?: DbStoreStatus;
 }
 
 export interface EngineOptions {
@@ -41,6 +45,8 @@ export interface EngineOptions {
   sessionsDir: string;
   log?: (msg: string) => void;
   now?: () => number;
+  /** 落盘加密的密钥（encryptedDb.ts）；不给 = 明文 */
+  key?: Buffer | null;
 }
 
 const CORRUPT_RE = /corrupt|malformed|not a database|disk image|no such table/i;
@@ -58,6 +64,8 @@ export class IndexEngine {
   private buildStartedAt = 0;
   private lastBuildMs: number | undefined;
   private error: string | undefined;
+  /** 库是新开的（启动 / 重建）：下一次 usageUpdates 给全量 */
+  private usageFull = true;
 
   constructor(opts: EngineOptions) {
     this.opts = opts;
@@ -69,7 +77,8 @@ export class IndexEngine {
 
   private openDb(): void {
     try {
-      this.idx = SearchIndex.open(this.opts.dbFile, (reason) => this.log(`index.db 打不开，删掉重建：${reason}`));
+      this.idx = SearchIndex.open(this.opts.dbFile, (reason) => this.log(`index.db 打不开，删掉重建：${reason}`), { key: this.opts.key ?? null, log: (m) => this.log(m) });
+      this.usageFull = true;
       this.firstBuild = this.idx.stats().sessions === 0;
       this.error = undefined;
     } catch (err: any) {
@@ -82,7 +91,7 @@ export class IndexEngine {
   /** 库坏了 / 被删了：关掉、删掉、重开，名单里的全部重新排队 */
   private resetDb(reason: string): void {
     this.log(`index.db 重建：${reason}`);
-    this.idx?.close();
+    this.idx?.discard();
     removeDbFiles(this.opts.dbFile);
     this.openDb();
     this.requeueAll();
@@ -188,8 +197,41 @@ export class IndexEngine {
       ...s,
       ...(this.lastBuildMs !== undefined ? { lastBuildMs: this.lastBuildMs } : {}),
       ...(this.error ? { error: this.error } : {}),
+      ...(this.idx ? { store: this.idx.store.status() } : {}),
     };
   }
 
-  close(): void { this.idx?.close(); this.idx = null; }
+  /**
+   * 用量行的变化（推给主进程的内存副本，见 usageStore.ts）：库新开 / 重建过 → 全量；否则上次之后写过的那些；没有 → null。
+   */
+  usageUpdates(): { full: boolean; rows: UsageRow[] } | null {
+    if (!this.idx) return null;
+    if (this.usageFull) {
+      this.usageFull = false;
+      const rows = this.guard((idx) => idx.usageRows(), []);
+      this.guard((idx) => idx.drainUsage(), []);
+      return { full: true, rows };
+    }
+    const rows = this.guard((idx) => idx.drainUsage(), []);
+    return rows.length ? { full: false, rows } : null;
+  }
+
+  /** 加密模式下有没落盘的改动 */
+  get dirty(): boolean { return !!this.idx?.store.dirty; }
+
+  /** 落盘（serialize + 加密在本线程，写盘异步）。失败记日志，下次再试 */
+  async flush(): Promise<void> {
+    const idx = this.idx;
+    if (!idx) return;
+    try { await idx.store.flush(); } catch (err: any) { this.log(`index.db 落盘失败（下次再试）：${err?.message || err}`); }
+  }
+
+  /** 等正在写的那次写完、再关（加密模式下关之前落最后一次盘） */
+  async closeAsync(): Promise<void> {
+    const idx = this.idx;
+    if (idx) await idx.store.settled();
+    this.close();
+  }
+
+  close(): void { this.idx?.close((m) => this.log(m)); this.idx = null; }
 }

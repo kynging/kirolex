@@ -215,25 +215,28 @@ describe('本机用量表（index.db 的 usage，和全文索引一起增量维�
     const idx = SearchIndex.open(db);
     try {
       idx.syncSession('s1', t);
-      assert.deepEqual(readUsageRows(db).map((r) => [r.msgId, r.credits, r.device]), [['a1', 1.25, 'devA']]);
+      assert.deepEqual(readUsageRows(idx.db).map((r) => [r.msgId, r.credits, r.device]), [['a1', 1.25, 'devA']]);
       fs.appendFileSync(t, line({ id: 'usage_a1_9', role: 'assistant', content: '', ts: 9000, usageForMessageId: 'a1', turnUsage: { engine: 'kiro', credits: 2 } }) + '\n'
         + line({ id: 'a2', role: 'assistant', content: '第二轮', ts: 3000, turnUsage: { engine: 'kiro', credits: 0.5 } }) + '\n');
       assert.equal(idx.syncSession('s1', t).kind, 'appended');
-      const rows = readUsageRows(db);
+      const rows = readUsageRows(idx.db);
       assert.deepEqual(rows.map((r) => [r.msgId, r.credits, r.ts, r.device]), [['a1', 2, 2000, 'devA'], ['a2', 0.5, 3000, '']]);
       assert.deepEqual(rows.map((r) => r.rev), [9000, 3000]);   // 补记那一行的时间 = 这份数的版本
       /* 回滚：a2 被截掉 → 整条重建，用量行留着 */
       fs.writeFileSync(t, line({ id: 'u1', role: 'user', content: '问题', ts: 1000 }) + '\n');
       assert.equal(idx.syncSession('s1', t).kind, 'rebuilt');
-      assert.equal(readUsageRows(db).length, 2);
+      assert.equal(readUsageRows(idx.db).length, 2);
       idx.remove('s1');
-      assert.equal(readUsageRows(db).length, 2);
-      assert.equal(readUsageRows(db, { from: 2500, to: 3001 }).length, 1);
+      assert.equal(readUsageRows(idx.db).length, 2);
+      assert.equal(readUsageRows(idx.db, { from: 2500, to: 3001 }).length, 1);
     } finally { idx.close(); }
   });
 
-  test('库还没有 / 没有 usage 表：读出来是空的，不抛', () => {
-    assert.deepEqual(readUsageRows(path.join(dir, 'none.db')), []);
+  test('没有 usage 表（旧版本的库）：读出来是空的，不抛', () => {
+    /* index.db 落盘加密之后主进程不再自己开这个文件（encryptedDb.ts）：readUsageRows 只查一个已经打开的库 */
+    const { DatabaseSync } = (process as any).getBuiltinModule('node:sqlite');
+    const db = new DatabaseSync(':memory:');
+    try { assert.deepEqual(readUsageRows(db), []); } finally { db.close(); }
   });
 });
 

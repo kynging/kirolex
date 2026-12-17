@@ -25,3 +25,26 @@ export function s3EncSummary(configured: boolean, st: Pick<EncStatus, 'hasKey' |
   if (st.keyError || st.cloud === 'mismatch' || st.gate === 'mismatch' || st.gate === 'key-error' || st.gate === 'needs-migration') return 'problem';
   return 'on';
 }
+
+/** 本机一个库文件（main `security:local-data` 的一项） */
+export interface DbFileInfo { kind: 'missing' | 'empty' | 'encrypted' | 'plain' | 'unknown'; bytes: number; lastFlushAt: number }
+
+export type DbRowState = 'encrypted' | 'plain-no-key' | 'plain-pending' | 'missing' | 'unreadable';
+
+/**
+ * 安全页那一行：已加密 / 未加密（这台电脑没有可用的加密存储 → 'plain-no-key'；有钥匙但盘上还是明文 = 迁移还没做成，
+ * 下次启动再试 → 'plain-pending'）/ 还没有 / 认不出的文件。
+ */
+export function dbRowState(info: DbFileInfo | null | undefined, keyAvailable: boolean): DbRowState {
+  if (!info || info.kind === 'missing' || info.kind === 'empty') return 'missing';
+  if (info.kind === 'encrypted') return 'encrypted';
+  if (info.kind === 'plain') return keyAvailable ? 'plain-pending' : 'plain-no-key';
+  return 'unreadable';
+}
+
+export function fmtBytes(n: number): string {
+  if (!n) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}

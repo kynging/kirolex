@@ -2,8 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
-import { detectDiskEncryption, parseFdesetup, parseManageBde, parseWinPs } from '../src/main/diskEncryption.ts';
-import { needsCloudCheck, s3EncSummary } from '../src/renderer/securityStatus.ts';
+import { dbRowState, fmtBytes, needsCloudCheck, s3EncSummary } from '../src/renderer/securityStatus.ts';
 import { t } from '../src/renderer/i18n.ts';
 
 /*
@@ -112,44 +111,64 @@ describe('新电脑还没同步过，连上一个已加密的备份', () => {
     assert.equal(t('zh', 'Cannot confirm (could not reach the cloud backup)'), '无法确认（连不上云端备份）');
   });
 });
-
-describe('磁盘加密检测（只读、不提权）', () => {
-  test('macOS fdesetup', () => {
-    assert.deepEqual(parseFdesetup('FileVault is On.\n'), { state: 'on', via: 'FileVault', detail: '' });
-    assert.deepEqual(parseFdesetup('FileVault is Off.\n'), { state: 'off', via: 'FileVault', detail: '' });
-    assert.equal(parseFdesetup('Encryption in progress: Percent completed = 12').state, 'on');
-    assert.equal(parseFdesetup('').state, 'unknown');
-  });
-  test('Windows PowerShell：Get-BitLockerVolume 优先，被拒时看 Shell 属性', () => {
-    assert.equal(parseWinPs('BLV:On\nSHELL:2')?.state, 'on');
-    assert.equal(parseWinPs('BLV:Off\nSHELL:1')?.state, 'off');
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:1')?.state, 'on');
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:3')?.detail, 'encrypting');
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:2')?.state, 'off');
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:5')?.detail, 'suspended');
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:0'), null);
-    assert.equal(parseWinPs('BLV:ERR\nSHELL:'), null);
-  });
-  test('manage-bde 英文 / 中文', () => {
-    assert.equal(parseManageBde('    Protection Status:    Protection On')?.state, 'on');
-    assert.equal(parseManageBde('    Protection Status:    Protection Off')?.state, 'off');
-    assert.equal(parseManageBde('    保护状态:    保护已打开')?.state, 'on');
-    assert.equal(parseManageBde('ERROR: An attempt to access a required resource was denied.'), null);
-  });
-  test('命令被拒 / 不存在 / 其他平台 → unknown，不抛', async () => {
-    const deny = async () => { throw new Error('Access denied'); };
-    assert.equal((await detectDiskEncryption('win32', deny)).state, 'unknown');
-    assert.equal((await detectDiskEncryption('darwin', deny)).state, 'unknown');
-    assert.equal((await detectDiskEncryption('linux', deny)).state, 'unknown');
-    const calls: string[] = [];
-    const r = await detectDiskEncryption('win32', async (f) => { calls.push(f); return f === 'manage-bde' ? 'Protection On' : 'BLV:ERR\nSHELL:0'; });
-    assert.deepEqual(calls, ['powershell.exe', 'manage-bde']);
-    assert.equal(r.state, 'on');
-  });
-  test('主进程接线：IPC 只读，跑命令走异步 execFile（不阻塞主进程）', () => {
-    const M = read('src', 'main', 'index.ts');
-    assert.match(M, /ipcMain\.handle\('security:disk-encryption', \(\) => detectDiskEncryption\(process\.platform, \(file, args\) => execFileText\(file, args, \{ timeout: 10000, windowsHide: true \}\)\)\)/);
+describe('安全页：逐项列出 KiroLex 自己的文件和数据库加没加密（不再查磁盘加密）', () => {
+  const S = read('src', 'renderer', 'components', 'SecuritySettings.tsx');
+  test('两个库一行一项：已加密 / 未加密（含原因）、大小、最后落盘', () => {
+    assert.match(S, /localDataSecurity/);
+    assert.match(S, /dbRow\('index\.db', local\.index/);
+    assert.match(S, /local\.sync\.map/);
+    assert.match(S, /fmtBytes\(info\.bytes\)/);
+    assert.match(S, /lastFlushAt/);
+    assert.match(S, /safe-storage-unavailable/);
     const P = read('src', 'main', 'preload.ts');
-    assert.match(P, /diskEncryptionStatus: \(\) => ipcRenderer\.invoke\('security:disk-encryption'\)/);
+    assert.match(P, /localDataSecurity: \(\) => ipcRenderer\.invoke\('security:local-data'\)/);
+    const M = read('src', 'main', 'index.ts');
+    assert.match(M, /ipcMain\.handle\('security:local-data'/);
+  });
+  test('会话记录 / history.md / 记忆 / 日志 / config.json：明文，注明写入前脱敏，链到同页的脱敏设置', () => {
+    for (const k of ['transcript.jsonl', 'history.md', "'memory'", "'logs'", "'config.json'"]) assert.ok(S.includes(k), k);
+    assert.match(S, /t\('Plain text'\)/);
+    assert.match(S, /t\('credentials are masked before writing'\)/);
+    assert.match(S, /querySelector<HTMLElement>\('\[data-testid="redact-settings"\]'\)/);
+    assert.equal(t('zh', 'credentials are masked before writing'), '写入前做凭证脱敏');
+    assert.equal(t('zh', 'Encrypted'), '已加密');
+    assert.equal(t('zh', 'Not encrypted'), '未加密');
+  });
+  test('配置凭证、S3 备份加密那两栏还在', () => {
+    assert.match(S, /security-config-secrets/);
+    assert.match(S, /security-s3/);
+  });
+  test('行状态', () => {
+    assert.equal(dbRowState({ kind: 'encrypted', bytes: 10, lastFlushAt: 1 }, true), 'encrypted');
+    assert.equal(dbRowState({ kind: 'plain', bytes: 10, lastFlushAt: 1 }, false), 'plain-no-key');
+    assert.equal(dbRowState({ kind: 'plain', bytes: 10, lastFlushAt: 1 }, true), 'plain-pending');
+    assert.equal(dbRowState({ kind: 'missing', bytes: 0, lastFlushAt: 0 }, true), 'missing');
+    assert.equal(dbRowState(null, true), 'missing');
+    assert.equal(dbRowState({ kind: 'unknown', bytes: 3, lastFlushAt: 1 }, true), 'unreadable');
+    assert.equal(fmtBytes(111 * 1024 * 1024), '111.0 MB');
+  });
+});
+
+describe('磁盘加密检测已经整个去掉', () => {
+  test('仓库里（src / tests / 文档）不再有磁盘加密检测的代码和文案', () => {
+    /* 词拼起来写，免得这条测试自己就命中 */
+    const words = ['disk' + 'Encryption', 'File' + 'Vault', 'Bit' + 'Locker', 'fde' + 'setup', 'manage' + '-bde', 'security:' + 'disk-encryption'];
+    const root = path.join(import.meta.dirname, '..');
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (['node_modules', 'dist', 'release', 'out', '.git', '.agent-board'].includes(e.name)) continue;
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (/\.(ts|tsx|md|json|css|mjs|js)$/.test(e.name) && e.name !== 'package-lock.json') {
+          const txt = fs.readFileSync(p, 'utf8');
+          for (const w of words) if (txt.includes(w)) hits.push(`${path.relative(root, p)}: ${w}`);
+        }
+      }
+    };
+    for (const d of ['src', 'tests']) walk(path.join(root, d));
+    for (const f of fs.readdirSync(root)) if (f.endsWith('.md')) { const txt = fs.readFileSync(path.join(root, f), 'utf8'); for (const w of words) if (txt.includes(w)) hits.push(`${f}: ${w}`); }
+    assert.deepEqual(hits, []);
+    assert.equal(fs.existsSync(path.join(root, 'src', 'main', 'disk' + 'Encryption.ts')), false);
   });
 });

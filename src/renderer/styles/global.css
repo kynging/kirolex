@@ -10107,6 +10107,30 @@ button.chat-crew-item:hover b { text-decoration: underline; }
   color: var(--success);
 }
 
+/* 设置 → 🔒 安全：逐项列出 KiroLex 的文件和数据库（名字 · 状态 · 大小 / 时间） */
+.security-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+.security-row-name {
+  min-width: 140px;
+}
+.security-row-why {
+  flex-basis: 100%;
+}
+.security-redact-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent, inherit);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
 /*
   ☁️ 备份那个弹窗的两个 tab（同步 / 恢复）——「云那里分同步和恢复两个tab好了」。
   复用 `.memory-tab`：同一个弹窗里的 tab 长得一样才不会让人以为是两种不同的东西。

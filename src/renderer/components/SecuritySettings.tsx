@@ -1,21 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import { useT } from '../hooks/useLang';
 import { backupConfigured } from '../backupGroups.ts';
-import { needsCloudCheck, s3EncSummary } from '../securityStatus.ts';
+import { dbRowState, fmtBytes, needsCloudCheck, s3EncSummary, type DbFileInfo } from '../securityStatus.ts';
 import type { EncStatus } from './BackupEncryption.tsx';
-import type { DiskEncStatus } from '../../main/diskEncryption.ts';
 
 const api = (): any => (window as any).kiroApi;
 
+interface LocalData { keyAvailable: boolean; keyReason: string; index: DbFileInfo; sync: Array<DbFileInfo & { name: string }> }
+
 /**
- * 设置 → 🔒 安全（2026-12-17「本机的加密和安全还需要作为一个单独的 tab 显示在设置中」）的只读状态区：
- * 配置凭证是否进了钥匙串、系统磁盘加密、S3 备份加密。凭证脱敏（RedactSettings）在 SettingsDialog 里紧跟其后。
+ * 设置 → 🔒 安全（2026-12-17「本机的加密和安全还需要作为一个单独的 tab 显示在设置中」）的只读状态区。
+ * **逐项列出 KiroLex 自己的文件和数据库加没加密**（2026-12-17「KiroLex 不管磁盘加不加密，只管 KiroLex 自己的文件和数据库」）：
+ * 两个 SQLite 库（index.db / sync-*.db，encryptedDb.ts）落盘加密；会话记录 / history.md / 记忆 / 日志 / config.json 保持明文
+ * （跨会话查历史、外部工具要能读），写入前做凭证脱敏；配置凭证在钥匙串；S3 备份加密。凭证脱敏（RedactSettings）在 SettingsDialog 里紧跟其后。
  * S3 加密的开启 / 恢复码 / 导出导入只在 ☁️ 备份对话框里做，这里只给一句状态 +「打开备份设置」。
  */
 export function SecuritySettings({ onOpenBackupConfig }: { onOpenBackupConfig?: () => void }): React.ReactElement {
   const t = useT();
   const [cfg, setCfg] = useState<{ plainSecrets?: string[]; encryptionAvailable?: boolean; configured: boolean } | null>(null);
-  const [disk, setDisk] = useState<DiskEncStatus | null>(null);
+  const [local, setLocal] = useState<LocalData | null>(null);
   const [enc, setEnc] = useState<EncStatus | null>(null);
 
   useEffect(() => {
@@ -37,10 +40,7 @@ export function SecuritySettings({ onOpenBackupConfig }: { onOpenBackupConfig?: 
       } catch { if (!cancelled) setCfg({ plainSecrets: [], configured: false }); }
     })();
     void (async () => {
-      try {
-        const d = await api()?.diskEncryptionStatus?.();
-        if (!cancelled) setDisk(d || { state: 'unknown', via: '', detail: '' });
-      } catch { if (!cancelled) setDisk({ state: 'unknown', via: '', detail: '' }); }
+      try { const d = await api()?.localDataSecurity?.(); if (!cancelled && d) setLocal(d); } catch { /* 读不到就一直是「检查中」 */ }
     })();
     return () => { cancelled = true; };
   }, []);
@@ -62,13 +62,76 @@ export function SecuritySettings({ onOpenBackupConfig }: { onOpenBackupConfig?: 
   };
   const s3Class = s3 === 'on' ? 'backup-ok' : s3 === 'need-key' || s3 === 'problem' ? 'settings-warn' : 'settings-hint';
 
-  const diskText = !disk ? t('Checking…')
-    : disk.state === 'on' ? `${t('On')}${disk.via ? ` (${disk.via}${disk.detail === 'encrypting' ? ` · ${t('encrypting')}` : ''})` : ''}`
-      : disk.state === 'off' ? `${t('Off')}${disk.via ? ` (${disk.via}${disk.detail === 'suspended' ? ` · ${t('suspended')}` : ''})` : ''}`
-        : t('Cannot detect');
+  const noKeyWhy = local?.keyReason === 'safe-storage-unavailable'
+    ? t('No encrypted storage (keychain / DPAPI) is available on this computer, so the databases stay in plain text.')
+    : t('The database key could not be saved ({why}), so the databases stay in plain text.', { why: local?.keyReason || '' });
+  const dbRow = (label: string, info: DbFileInfo | null, testId: string) => {
+    const st = dbRowState(info, !!local?.keyAvailable);
+    const text = {
+      encrypted: t('Encrypted'),
+      'plain-no-key': t('Not encrypted'),
+      'plain-pending': t('Not encrypted yet (moved to the encrypted format the next time KiroLex starts)'),
+      missing: t('Not created yet'),
+      unreadable: t('Unrecognized file'),
+    }[st];
+    return (
+      <div className="security-row" data-testid={testId} key={testId}>
+        <code className="security-row-name">{label}</code>
+        <span className={st === 'encrypted' ? 'backup-ok' : st === 'missing' ? 'settings-hint' : 'settings-warn'}>{text}</span>
+        {info && st !== 'missing' && (
+          <span className="settings-hint">
+            {fmtBytes(info.bytes)}{info.lastFlushAt ? ` · ${t('last written {at}', { at: new Date(info.lastFlushAt).toLocaleString() })}` : ''}
+          </span>
+        )}
+        {st === 'plain-no-key' && <span className="settings-hint security-row-why">{noKeyWhy}</span>}
+      </div>
+    );
+  };
+  /* 「写入前做凭证脱敏」链到同页下面的「清理记录里的凭证」 */
+  const goRedact = () => {
+    /* 只滚设置对话框自己那一栏（scrollIntoView 会连外面的布局一起滚，见 tests/scrollIsolation.test.ts） */
+    const el = document.querySelector<HTMLElement>('[data-testid="redact-settings"]');
+    const box = el?.closest<HTMLElement>('.settings-body');
+    if (!el || !box) return;
+    box.scrollTo({ top: box.scrollTop + el.getBoundingClientRect().top - box.getBoundingClientRect().top, behavior: 'smooth' });
+  };
+  const PLAIN_FILES: Array<[string, string]> = [
+    ['sessions/<id>/transcript.jsonl', t('Chat records')],
+    ['sessions/<id>/history.md', 'history.md'],
+    ['memory', t('Memory')],
+    ['logs', t('Logs')],
+    ['config.json', 'config.json'],
+  ];
 
   return (
     <>
+      <div className="settings-item settings-item-wide security-local-dbs" data-testid="security-local-dbs" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+        <label className="settings-label">{t('KiroLex databases on this computer')}</label>
+        {!local ? <span className="settings-hint">{t('Checking…')}</span> : (
+          <>
+            {dbRow('index.db', local.index, 'security-db-index')}
+            {local.sync.length
+              ? local.sync.map((d) => dbRow(d.name, d, `security-db-${d.name}`))
+              : dbRow('sync-*.db', null, 'security-db-sync')}
+          </>
+        )}
+        <p className="settings-hint">{t('The content-search index (index.db) and the backup sync state (sync-*.db) are encrypted on disk (AES-256-GCM) with a key kept in the system keychain, so they can only be read on this computer.')}</p>
+      </div>
+
+      <div className="settings-item settings-item-wide security-plain-files" data-testid="security-plain-files" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+        <label className="settings-label">{t('KiroLex files on this computer')}</label>
+        {PLAIN_FILES.map(([file, label]) => (
+          <div className="security-row" key={file}>
+            <code className="security-row-name" title={`~/.kirolex/${file}`}>{label}</code>
+            <span className="settings-hint">{t('Plain text')}</span>
+            <span className="settings-hint">
+              <button className="security-redact-link" onClick={goRedact}>{t('credentials are masked before writing')}</button>
+            </span>
+          </div>
+        ))}
+        <p className="settings-hint">{t('These stay readable so that searching past chats and outside tools keep working.')}</p>
+      </div>
+
       <div className="settings-item settings-item-wide security-config-secrets" data-testid="security-config-secrets" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
         <div className="settings-control" style={{ justifyContent: 'space-between', gap: 12 }}>
           <label className="settings-label">{t('Credentials in config.json')}</label>
@@ -82,18 +145,6 @@ export function SecuritySettings({ onOpenBackupConfig }: { onOpenBackupConfig?: 
           </div>
         )}
         <p className="settings-hint">{t('Credential fields in ~/.kirolex/config.json are encrypted with the system keychain (macOS Keychain / Windows DPAPI / Linux keyring) and can only be read on this computer.')}</p>
-      </div>
-
-      <div className="settings-item settings-item-wide security-disk" data-testid="security-disk" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
-        <div className="settings-control" style={{ justifyContent: 'space-between', gap: 12 }}>
-          <label className="settings-label">{t('Disk encryption')}</label>
-          <span className={disk?.state === 'on' ? 'backup-ok' : disk?.state === 'off' ? 'settings-warn' : 'settings-hint'} title={disk?.state === 'unknown' ? disk.detail : undefined}>{diskText}</span>
-        </div>
-        <p className="settings-hint">
-          {disk?.state === 'unknown'
-            ? t('Could not read the system disk encryption status (it may need administrator rights, or this system does not support it). KiroLex does not ask for elevated rights.')
-            : t('Read-only: whether the system disk is encrypted (FileVault on Mac, BitLocker on Windows). Change it in the system settings.')}
-        </p>
       </div>
 
       <div className="settings-item settings-item-wide security-s3" data-testid="security-s3" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>

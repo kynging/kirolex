@@ -179,7 +179,6 @@ import { controlMessageId, isControlMessageId, isSessionMessageId, tailEntries, 
 import { PairRateLimiter, ReplyWatcher, callSessionTool, sessionSearchNote, splitSessionHeader, type ReplyWatch, type SessionCallsHost, type SessionInfo, TurnOutcomeStore } from './sessionCalls.ts';
 import { SearchIndexClient } from './searchIndexClient.ts';
 import { INDEX_DB_FILE, SEARCH_PAGE_MAX } from './searchIndex.ts';
-import { readUsageRows } from './usageStore.ts';
 import { resolveDevice, mergeUsageRows, rangeFor, monthKey, type UsageRow } from './usageRows.ts';
 import { filterRows, type SessionMeta as UsageSessionMeta } from './usageReport.ts';
 import { uploadOwnUsage, fetchOthersUsage, pendingMonths, remoteRows, type RemoteCache, type UploadState } from './usageSync.ts';
@@ -243,7 +242,7 @@ import { formatRerunTrace, formatSendTrace, sanitizeSendTrace } from './sendLog.
 import { sanitizeRendererDiag } from './rendererDiag.ts';
 import { PrepHolds, canEvict, prepOnExecutor, queuedHandoffRefusal } from './sendPrep.ts';
 import { execFileText, execShellText } from './asyncExec';
-import { detectDiskEncryption } from './diskEncryption.ts';
+import { loadDbKey, describeDbFile, type DbKeyState } from './encryptedDb.ts';
 import { applyDockIcon, dockIconPath } from './dockIcon';
 import { detachFromConsole, probeConsoleAttached, readParentCommandLine, scrubDetachEnv, shouldDetachFromConsole } from './consoleDetach';
 import { readClipboardImageBytes } from './clipboardImage';
@@ -7867,7 +7866,21 @@ const searchIndex = new SearchIndexClient({
   sessionsDir: path.join(os.homedir(), '.kirolex', 'sessions'),
   workerFile: path.join(__dirname, 'searchIndexWorker.js'),
   log: (m) => logger.info('search-index', m),
+  /* worker 刚打开库（或重建了）时推来整份用量：用量页刷新一下 */
+  onUsageReset: () => { try { mainWindow?.webContents.send('usage:changed'); } catch { /* 窗口没了 */ } },
 });
+/*
+  **本机两个库落盘加密**（index.db、sync-<hash>.db；encryptedDb.ts）。密钥 ~/.kirolex/db-encryption-key.bin（safeStorage 加密，
+  和 S3 加密主密钥分开）。safeStorage 要等 app ready（macOS），所以第一次用到时才取。不可用 → 不加密，安全页说明原因。
+*/
+let dbKeyCache: DbKeyState | null = null;
+function dbKeyNow(): DbKeyState {
+  if (!dbKeyCache) {
+    dbKeyCache = loadDbKey(KIROLEX_HOME, safeStorage, (m) => logger.warn('db-crypt', m));
+    logger.info('db-crypt', dbKeyCache.key ? '本机库落盘加密：开' : `本机库落盘加密：关（${dbKeyCache.reason}）`);
+  }
+  return dbKeyCache;
+}
 let searchIndexTimer: ReturnType<typeof setInterval> | null = null;
 let searchVisibleCache: { at: number; recs: store.SessionRecord[] } | null = null;
 function searchVisibleRecords(): store.SessionRecord[] {
@@ -7882,6 +7895,7 @@ function feedSearchIndex(): void {
 }
 function ensureSearchIndex(): void {
   if (searchIndex.mode !== 'off') return;
+  searchIndex.setKey(dbKeyNow().key);
   searchIndex.start();
   feedSearchIndex();
   logger.info('search-index', `started mode=${searchIndex.mode}`);
@@ -7945,6 +7959,15 @@ ipcMain.handle('search:context', (_e, sessionId: string, messageId: string, anch
 ipcMain.handle('search:index-status', () => ({ ...searchIndex.progress(), mode: searchIndex.mode }));
 app.whenReady().then(() => { setTimeout(ensureSearchIndex, 10_000).unref?.(); });
 app.on('before-quit', () => { if (searchIndexTimer) clearInterval(searchIndexTimer); void searchIndex.close(); });
+/* index.db 加密时整库在 worker 内存里：退出要等 worker 落完最后一次盘（searchIndexClient.close 返回同一个 Promise） */
+const searchIndexQuitGuard = createQuitGuard({
+  needed: () => searchIndex.closingInFlight,
+  cleanup: () => searchIndex.close(),
+  quit: () => { isQuitting = true; app.quit(); },
+  timeoutMs: 25_000,
+  log: (m) => logger.info('search-index', `退出前落盘：${m}`),
+});
+app.on('before-quit', searchIndexQuitGuard);
 
 /** 等对方回复的登记落在这里（重启后接着等）。tmp + rename 写。 */
 const SESSION_CALLS_FILE = path.join(os.homedir(), '.kirolex', 'session-calls.json');
@@ -9280,7 +9303,7 @@ function syncDbNow(creds: Pick<S3Creds, 'endpoint' | 'region' | 'bucket'>, prefi
   const file = syncDbFileFor(target);
   const hit = syncDbCache.get(file);
   if (hit) return hit;
-  try { const db = openSyncDb(KIROLEX_HOME, target); syncDbCache.set(file, db); syncDbProblem = ''; return db; } catch (err: any) {
+  try { const db = openSyncDb(KIROLEX_HOME, target, dbKeyNow().key, (m) => logger.info('s3', m)); syncDbCache.set(file, db); syncDbProblem = ''; return db; } catch (err: any) {
     const why = String(err?.message || err);
     if (why !== syncDbProblem) logger.warn('s3', `sync.db 打不开（对话的增量同步这一轮停用）：${why}`);
     syncDbProblem = why;
@@ -10155,12 +10178,12 @@ async function syncBgJobsNow(): Promise<void> {
 
 /*
   **用量统计**（设置 → 用量；usageRows.ts / usageReport.ts / usageSync.ts / usageBudget.ts）。
-  · 本机：index.db 的 `usage` 表（内容搜索的 worker 读 transcript 时一起维护），这里每次只读打开（usageStore.ts）。
+  · 本机：index.db 的 `usage` 表（内容搜索的 worker 读 transcript 时一起维护）。index.db 落盘加密，主进程不打开它：
+    worker 推来的副本（searchIndexClient.usageRows，usageStore.ts）。
   · 跨电脑：开了 S3 备份时，每小时 + 退出前把**本机跑的**那些轮按月传到 `v1/usage/<设备>/<年-月>.jsonl.zst`
     （只有数字和会话 id / 标题 / 项目；凭证过加密门禁 —— 开了客户端加密就是密文），顺便拉别的电脑的回来缓存在本机。
   · 预算：`config.json` 的 `usageBudget`，默认没有 = 不提醒；设了按本月合并后的数，80% / 100% 各提醒一次（应用内）。
 */
-const USAGE_DB_FILE = path.join(KIROLEX_HOME, INDEX_DB_FILE);
 const USAGE_SYNC_STATE_PATH = path.join(KIROLEX_HOME, 'usage-sync-state.json');
 const USAGE_REMOTE_CACHE_PATH = path.join(KIROLEX_HOME, 'usage-remote-cache.json');
 /** 会话标题 / 项目（会话删了也留着：月度合计里还有它） */
@@ -10190,7 +10213,7 @@ function writeJsonAtomicTo(file: string, value: unknown): void {
 
 /** 本机的用量行：不知道是哪台跑的（老消息）算本机 */
 function localUsageRows(o: { from?: number; to?: number } = {}): UsageRow[] {
-  return resolveDevice(readUsageRows(USAGE_DB_FILE, o), usageSelfId());
+  return resolveDevice(searchIndex.usageRows(o), usageSelfId());
 }
 
 /** 会话标题 / 项目：现在的记录盖在以前记下的上面（删掉的会话保留最后一次的） */
@@ -23506,8 +23529,25 @@ ${hint}` : ''}` };
   /* 设置 → 会话 →「清理记录里的凭证」：先 dryRun 预览，确认后执行（redactSweep.ts；控制入口 POST /redact 同一份） */
   ipcMain.handle('app:redact-records', (_event, opts?: { dryRun?: boolean }) => runRedactSweep(opts?.dryRun !== false));
 
-  /* 设置 → 🔒 安全：本机磁盘加密是否开启（FileVault / BitLocker），只读、不提权；查不到 = unknown（diskEncryption.ts） */
-  ipcMain.handle('security:disk-encryption', () => detectDiskEncryption(process.platform, (file, args) => execFileText(file, args, { timeout: 10000, windowsHide: true })));
+  /*
+   * 设置 → 🔒 安全：KiroLex 自己的两个库在盘上加没加密（只读：看文件头 / 大小 / 修改时间，不打开库）。
+   * 会话记录 / history.md / 记忆 / 日志 / config.json 是明文（写入前脱敏），界面上固定写明，不在这里查。
+   */
+  ipcMain.handle('security:local-data', () => {
+    const key = dbKeyNow();
+    const sync: Array<{ name: string } & ReturnType<typeof describeDbFile>> = [];
+    try {
+      for (const name of fs.readdirSync(KIROLEX_HOME)) {
+        if (/^sync(-[0-9a-f]+)?\.db$/.test(name)) sync.push({ name, ...describeDbFile(path.join(KIROLEX_HOME, name)) });
+      }
+    } catch { /* 目录还没有 */ }
+    return {
+      keyAvailable: !!key.key,
+      keyReason: key.reason,
+      index: describeDbFile(path.join(KIROLEX_HOME, INDEX_DB_FILE)),
+      sync,
+    };
+  });
 
   /*
    * **files/ 里的编程环境**（envFiles.ts）：会话里那条「files 里有 N MB 编程环境，已不备份」提示用。

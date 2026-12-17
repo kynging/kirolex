@@ -27,6 +27,8 @@ import crypto from 'crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isKirolexNote } from './kirolexNote.ts';
 import { usageFromLine, type UsageRow } from './usageRows.ts';
+import { DbUnreadableError, PersistedDb, type PersistedDbOptions } from './encryptedDb.ts';
+import { readUsageRows, usageRowOf } from './usageStore.ts';
 
 export const INDEX_DB_FILE = 'index.db';
 /** 表结构变了就加一：打开时对不上 → 整库删掉重建 */
@@ -291,32 +293,38 @@ const sha1 = (b: Buffer): string => crypto.createHash('sha1').update(b).digest('
 export class SearchIndex {
   readonly file: string;
   db: DatabaseSync;
+  /** 落盘方式（加密：整库在内存里，worker 防抖 flush；明文：sqlite 自己写），见 encryptedDb.ts */
+  readonly store: PersistedDb;
+  /** 上次 `drainUsage` 之后写过的用量行 (session, msg_id) */
+  private usageTouched = new Map<string, [string, string]>();
 
-  private constructor(file: string, db: DatabaseSync) {
+  private constructor(file: string, store: PersistedDb) {
     this.file = file;
-    this.db = db;
+    this.store = store;
+    this.db = store.db;
   }
 
   /**
    * 打开（没有就建）。打不开、版本不对、校验不过 → 删掉整个库（连同 -wal / -shm）重建：它只是派生数据。
-   * `onReset(reason)`：重建了（调用方记一行日志）。
+   * 加密的库解不开（密钥丢了 / 文件坏了）→ 坏文件已经改名留底（encryptedDb.moveAside），当空库重建。
+   * `onReset(reason)`：重建了（调用方记一行日志）。`crypt.key`：落盘加密的密钥（不给 = 明文，和以前一样）。
    */
-  static open(file: string, onReset?: (reason: string) => void): SearchIndex {
+  static open(file: string, onReset?: (reason: string) => void, crypt: PersistedDbOptions = {}): SearchIndex {
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
     try {
-      return SearchIndex.openOnce(file);
+      return SearchIndex.openOnce(file, crypt);
     } catch (err: any) {
-      onReset?.(String(err?.message || err));
-      removeDbFiles(file);
-      return SearchIndex.openOnce(file);
+      onReset?.(err instanceof DbUnreadableError ? `${err.message}（坏文件留底：${path.basename(err.movedTo)}）` : String(err?.message || err));
+      if (!(err instanceof DbUnreadableError)) removeDbFiles(file);
+      return SearchIndex.openOnce(file, crypt);
     }
   }
 
-  private static openOnce(file: string): SearchIndex {
-    const { DatabaseSync: Db } = sqliteModule();
-    const db = new Db(file);
+  private static openOnce(file: string, crypt: PersistedDbOptions): SearchIndex {
+    const store = PersistedDb.open(file, crypt);
+    const db = store.db;
     try {
-      if (file !== ':memory:') db.exec('PRAGMA journal_mode=WAL');
+      if (file !== ':memory:' && !store.encrypted) db.exec('PRAGMA journal_mode=WAL');
       db.exec('PRAGMA synchronous=NORMAL');
       const has = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
       if (has) {
@@ -331,18 +339,38 @@ export class SearchIndex {
          FTS 倒排里的真删见 dropRows —— 索引里只有落盘后（脱敏后）的文本 */
       db.exec('PRAGMA secure_delete=ON');
       db.prepare("INSERT INTO meta(k, v) VALUES('schema', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(String(INDEX_SCHEMA_VERSION));
-      return new SearchIndex(file, db);
+      return new SearchIndex(file, store);
     } catch (err) {
+      /* 不经 store.close()：坏的 / 版本不对的库不落盘 */
       try { db.close(); } catch { /* 已关 */ }
       throw err;
     }
   }
 
-  close(): void { try { this.db.close(); } catch { /* 已关 */ } }
+  /** 关掉（加密模式下先落一次盘） */
+  close(log?: (m: string) => void): void { this.store.close(log); }
+  /** 不落盘关掉（要整库重建） */
+  discard(): void { this.store.discard(); }
 
-  /** 库文件还在不在（被人删了 → 调用方关掉重开 = 重建） */
+  /** 库文件还在不在（被人删了 → 调用方关掉重开 = 重建；加密模式下还没落过盘的不算） */
   fileMissing(): boolean {
-    return this.file !== ':memory:' && !fs.existsSync(this.file);
+    return this.store.fileMissing();
+  }
+
+  /** 用量表 `[from, to)` 里的行（usageStore.readUsageRows） */
+  usageRows(o: { from?: number; to?: number } = {}): UsageRow[] {
+    return readUsageRows(this.db, o);
+  }
+
+  /** 上次调用之后写过的用量行（最新的值）—— worker 推给主进程的增量 */
+  drainUsage(): UsageRow[] {
+    if (!this.usageTouched.size) return [];
+    const keys = [...this.usageTouched.values()];
+    this.usageTouched.clear();
+    const q = this.db.prepare('SELECT device, session, msg_id, ts, engine, model, credits, usd, ctx_pct, ctx_delta, rev FROM usage WHERE session = ? AND msg_id = ?');
+    const out: UsageRow[] = [];
+    for (const [s, m] of keys) { const r = q.get(s, m); if (r) out.push(usageRowOf(r)); }
+    return out;
   }
 
   private tx<T>(fn: () => T): T {
@@ -455,7 +483,11 @@ export class SearchIndex {
             device = CASE WHEN excluded.device != '' THEN excluded.device ELSE usage.device END,
             engine = excluded.engine, model = excluded.model, credits = excluded.credits, usd = excluded.usd,
             ctx_pct = excluded.ctx_pct, ctx_delta = excluded.ctx_delta, rev = excluded.rev`);
-          for (const u of usage) insUsage.run(u.device, session, u.msgId, u.ts, u.engine, u.model, u.credits, u.usd, u.ctxPct, u.ctxDelta, u.rev ?? u.ts);
+          for (const u of usage) {
+            insUsage.run(u.device, session, u.msgId, u.ts, u.engine, u.model, u.credits, u.usd, u.ctxPct, u.ctxDelta, u.rev ?? u.ts);
+            this.usageTouched.set(`${session}
+${u.msgId}`, [session, u.msgId]);
+          }
         }
         const prevRows = rebuild || !row ? 0 : row.rows;
         const keepTail = !lastLine && !rebuild && row;

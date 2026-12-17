@@ -11,6 +11,9 @@
  *   · `meta(k, v)` —— 混合逻辑时钟的最后一个值等。
  *
  * 每轮的改动在一个事务里（`tx`）：写失败整轮回滚，下轮重来。
+ * **落盘加密**（encryptedDb.ts，给了 `key` 时）：整库在内存里，每次提交（最外层 `tx` 提交、事务外的单条写）之后立刻
+ * serialize + 加密 + 原子写一次 —— pending_ops / 游标不能因为没落盘而丢。解不开 → 坏文件改名留底、构造函数抛，
+ * 调用方走「打不开」那条路（这一轮不同步对话），下一轮是一份新的（当第一次同步）。
  * `node:sqlite` 用 `process.getBuiltinModule` 取 —— 运行时没有它（太老的 Node）就 `openSyncDb` 抛，调用方据此停用增量同步，不影响启动。
  */
 
@@ -19,6 +22,7 @@ import path from 'path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CutMarks, IndexRow, LogOp } from './sessionLog.ts';
 import { syncTargetId, type SyncTarget } from './s3Sync.ts';
+import { PersistedDb, type DbStoreStatus } from './encryptedDb.ts';
 
 export type { SyncTarget };
 
@@ -53,44 +57,50 @@ CREATE TABLE IF NOT EXISTS cut_marks(session TEXT NOT NULL, msg_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS gc(key TEXT PRIMARY KEY, session TEXT NOT NULL, due_at INTEGER NOT NULL);
 `;
 
-function sqliteModule(): typeof import('node:sqlite') {
-  const get = (process as any).getBuiltinModule as ((id: string) => any) | undefined;
-  const m = get?.('node:sqlite');
-  if (!m?.DatabaseSync) throw new Error('node:sqlite is not available in this runtime');
-  return m;
-}
-
 export class SyncDb {
   readonly db: DatabaseSync;
   private depth = 0;
 
   readonly file: string;
 
-  constructor(file: string) {
+  private readonly store: PersistedDb;
+
+  constructor(file: string, key: Buffer | null = null, log?: (m: string) => void) {
     this.file = file;
     if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-    const { DatabaseSync: Db } = sqliteModule();
-    this.db = new Db(file);
-    if (file !== ':memory:') this.db.exec('PRAGMA journal_mode=WAL');
+    this.store = PersistedDb.open(file, { key, log });
+    this.db = this.store.db;
+    if (file !== ':memory:' && !this.store.encrypted) this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA synchronous=NORMAL');
     this.db.exec(SCHEMA);
+    this.store.flushSync();
   }
 
-  close(): void { try { this.db.close(); } catch { /* 已关 */ } }
+  close(): void { this.store.close(); }
+
+  /** 盘上的样子（设置 → 🔒 安全） */
+  status(): DbStoreStatus { return this.store.status(); }
+
+  /** 提交之后（不在事务里时）立刻落盘；明文模式 / 没改过什么都不做 */
+  private committed(): void {
+    if (this.depth === 0) this.store.flushSync();
+  }
 
   /** 一个事务：fn 抛 → 回滚、原样抛出。嵌套调用并进外层事务。 */
   tx<T>(fn: () => T): T {
     if (this.depth > 0) { this.depth++; try { return fn(); } finally { this.depth--; } }
     this.db.exec('BEGIN IMMEDIATE');
     this.depth = 1;
+    let r: T;
     try {
-      const r = fn();
+      r = fn();
       this.db.exec('COMMIT');
-      return r;
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* 已经回滚 */ }
       throw err;
     } finally { this.depth = 0; }
+    this.committed();
+    return r;
   }
 
   /* ---------------------------------------------------------------- meta */
@@ -101,6 +111,7 @@ export class SyncDb {
   }
   setMeta(k: string, v: string): void {
     this.db.prepare('INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v);
+    this.committed();
   }
 
   /* ---------------------------------------------------------------- session_state */
@@ -124,6 +135,7 @@ export class SyncDb {
       VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET t_size = excluded.t_size, t_mtime = excluded.t_mtime,
       own_seq = excluded.own_seq, own_blocks = excluded.own_blocks, own_bytes = excluded.own_bytes, established = excluded.established, updated_at = excluded.updated_at`)
       .run(session, s.tSize, s.tMtime, s.ownSeq, s.ownBlocks, s.ownBytes, s.established ? 1 : 0, s.updatedAt);
+    this.committed();
   }
   establishedSessions(): string[] {
     return (this.db.prepare('SELECT session FROM session_state WHERE established = 1').all() as any[]).map((r) => String(r.session));
@@ -166,6 +178,7 @@ export class SyncDb {
   setCursor(session: string, c: Cursor): void {
     this.db.prepare('INSERT INTO log_cursor(session, device, last_seq, last_key) VALUES(?, ?, ?, ?) ON CONFLICT(session, device) DO UPDATE SET last_seq = excluded.last_seq, last_key = excluded.last_key')
       .run(session, c.device, c.lastSeq, c.lastKey);
+    this.committed();
   }
 
   /* ---------------------------------------------------------------- snapshot_seen */
@@ -180,6 +193,7 @@ export class SyncDb {
   setSnapshotSeen(session: string, s: { key: string; covers: Record<string, number>; etag: string; at: number }): void {
     this.db.prepare('INSERT INTO snapshot_seen(session, key, covers_json, etag, at) VALUES(?, ?, ?, ?, ?) ON CONFLICT(session) DO UPDATE SET key = excluded.key, covers_json = excluded.covers_json, etag = excluded.etag, at = excluded.at')
       .run(session, s.key, JSON.stringify(s.covers), s.etag, s.at);
+    this.committed();
   }
 
   /* ---------------------------------------------------------------- pending_ops */
@@ -233,7 +247,7 @@ export class SyncDb {
     return (this.db.prepare('SELECT key, session FROM gc WHERE due_at <= ? ORDER BY due_at LIMIT ?').all(now, limit) as any[])
       .map((r) => ({ key: String(r.key), session: String(r.session) }));
   }
-  doneGc(key: string): void { this.db.prepare('DELETE FROM gc WHERE key = ?').run(key); }
+  doneGc(key: string): void { this.db.prepare('DELETE FROM gc WHERE key = ?').run(key); this.committed(); }
 
   /* ---------------------------------------------------------------- 整条会话 */
 
@@ -258,6 +272,7 @@ export function syncDbFileFor(target: SyncTarget): string {
   return `sync-${syncTargetId(target)}.db`;
 }
 
-export function openSyncDb(home: string, target?: SyncTarget): SyncDb {
-  return new SyncDb(path.join(home, target ? syncDbFileFor(target) : SYNC_DB_FILE));
+/** `key`：落盘加密的密钥（encryptedDb.loadDbKey；null = 明文）。解不开 → 抛（坏文件已改名留底） */
+export function openSyncDb(home: string, target?: SyncTarget, key: Buffer | null = null, log?: (m: string) => void): SyncDb {
+  return new SyncDb(path.join(home, target ? syncDbFileFor(target) : SYNC_DB_FILE), key, log);
 }
