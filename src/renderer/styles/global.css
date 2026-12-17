@@ -11669,3 +11669,67 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .usage-meter.near > span { background: var(--warning); }
 .usage-meter.over > span { background: var(--error); }
 .usage-budget-actions { display: flex; align-items: center; gap: 10px; }
+
+/* ── 右侧预览栏「📦 产出」（OutputsPanel.tsx）+ 聊天区标题栏「📦 N」 ── */
+.chat-pane-btn.outputs-btn {
+  font-size: 12px;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  padding: 2px 7px;
+  border-radius: 10px;
+  white-space: nowrap;
+}
+.chat-pane-btn.outputs-btn:hover { border-color: var(--accent); color: var(--text-primary); }
+/* 单格没有标题栏：浮在聊天区右上角 */
+.chat-pane-solo { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+.chat-pane-btn.outputs-btn.corner {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  z-index: 15;
+  background: var(--bg-secondary);
+  -webkit-app-region: no-drag;
+}
+.file-tab.outputs-tab .file-tab-name { font-weight: 600; }
+/* 显示产出列表时，文件正文那块照样挂着（滚动位置 / 批注 / 改动标记都留着），只是藏到列表底下 */
+.workspace-file-modal-body[data-outputs-covered] {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.outputs-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
+.outputs-panel { display: flex; flex-direction: column; gap: 2px; }
+.outputs-row {
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.outputs-row:hover { background: var(--bg-hover); }
+.outputs-row-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.outputs-name { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.outputs-note { font-size: 12px; color: var(--text-secondary); }
+.outputs-meta { display: flex; gap: 10px; font-size: 11px; color: var(--text-tertiary); min-width: 0; }
+.outputs-dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.outputs-row.muted .outputs-name,
+.outputs-row.muted .outputs-note { color: var(--text-tertiary); }
+.outputs-row.missing { cursor: default; }
+.outputs-row.missing .outputs-name { text-decoration: line-through; color: var(--text-tertiary); }
+.outputs-gone { font-size: 11px; color: var(--error); flex: 0 0 auto; }
+.outputs-more {
+  margin-top: 6px;
+  align-self: flex-start;
+  background: none;
+  border: none;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 4px 10px;
+}
+.outputs-more:hover { color: var(--text-primary); }

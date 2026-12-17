@@ -46,6 +46,7 @@ import { tr } from './uiText.ts';
 import { browserToolDefs, isBrowserTool } from './localBrowser.ts';
 import { isWakeTool, wakeToolDefs } from './wakeTools.ts';
 import { isSessionTool, sessionToolDefs } from './sessionCalls.ts';
+import { isOutputsTool, outputsToolDefs } from './sessionOutputs.ts';
 import { CMD_UTF8_VAR, cmdUtf8Args, decodeLocalOutput, powershellArgs } from './winShell.ts';
 import { taskkillTree } from './procTree.ts';
 import { commandMissingReason, resolveCommand } from './commandResolve.ts';
@@ -242,6 +243,14 @@ export interface LocalMcpDeps {
     call(name: string, args: any, sessionId: string): Promise<{ text: string; isError?: boolean }>;
   };
   /**
+   * 「📦 产出」（`outputs_mark`，见 `sessionOutputs.ts`）：模型把交付物标为关键。不给 = 不列、调到了说没有。
+   * 本地会话和远程会话都列（`browserOnly` 也列）。`wrote`：`local_write` 写成功之后调（远程会话写回本机的文件也算这条会话的产出）。
+   */
+  outputs?: {
+    call(name: string, args: any, sessionId: string, workdir: string): Promise<{ text: string; isError?: boolean }>;
+    wrote(sessionId: string, file: string): void;
+  };
+  /**
    * 一个 HTTP 转发拿到了上游的正常答复（不是 JSON-RPC error）。主进程据此把探测失败记下的「当前不可用」清掉 ——
    * 探测失败不摘代理，远端下次调用 / 重连时的 initialize 照样转过去，成功了就算恢复。
    */
@@ -280,12 +289,13 @@ export interface ToolResult {
  * 工具清单 —— 给模型看的描述里要写清"这是用户那台机器"。
  * `browser`：总开关开着才把 `local_browser_*` 列进去；`browserOnly`：本地会话只列那几个。
  */
-export function toolDefs(opts: { browser?: boolean; browserOnly?: boolean; wake?: boolean; sessions?: boolean; outputCapBytes?: number } = {}): Array<{ name: string; description: string; inputSchema: any }> {
+export function toolDefs(opts: { browser?: boolean; browserOnly?: boolean; wake?: boolean; sessions?: boolean; outputs?: boolean; outputCapBytes?: number } = {}): Array<{ name: string; description: string; inputSchema: any }> {
   const browser = opts.browser ? browserToolDefs() : [];
   const wake = opts.wake ? wakeToolDefs() : [];
   const sessions = opts.sessions ? sessionToolDefs() : [];
-  if (opts.browserOnly) return [...browser, ...wake, ...sessions];
-  return [...fileToolDefs(opts.outputCapBytes ?? MAX_OUTPUT_BYTES), ...browser, ...wake, ...sessions];
+  const outputs = opts.outputs ? outputsToolDefs() : [];
+  if (opts.browserOnly) return [...browser, ...wake, ...sessions, ...outputs];
+  return [...fileToolDefs(opts.outputCapBytes ?? MAX_OUTPUT_BYTES), ...browser, ...wake, ...sessions, ...outputs];
 }
 
 /** 工具说明里的截断规则（跟着设置里的上限走）—— 模型得知道被截了、完整的在哪、怎么去读。 */
@@ -545,6 +555,11 @@ export async function callTool(
     const r = await deps.sessions.call(name, args, session.sessionId);
     return text(r.text, !!r.isError);
   }
+  if (isOutputsTool(name)) {
+    if (!deps.outputs) return text(`没有这个工具：${name}`, true);
+    const r = await deps.outputs.call(name, args, session.sessionId, session.workdir);
+    return text(r.text, !!r.isError);
+  }
   if (session.browserOnly) return text(`没有这个工具：${name}`, true);
   switch (name) {
     case 'local_read': {
@@ -634,6 +649,8 @@ export async function callTool(
       }
       deps.notice(session.sessionId, tr('The remote session changed `{file}` on this machine.', { file: f }));
       deps.log('info', `local_write ${f} sessionId=${session.sessionId}`);
+      /* 「📦 产出」：写回本机的文件记进这条会话的 outputs.json（记不上不影响写入本身） */
+      try { deps.outputs?.wrote(session.sessionId, f); } catch { /* 同上 */ }
       return text(`已写入 ${f}（${Buffer.byteLength(String(args?.content ?? ''))} 字节）`);
     }
     case 'local_glob': {
@@ -742,7 +759,7 @@ export async function handleRpc(
     case 'notifications/cancelled':
       return null;
     case 'tools/list':
-      return reply({ tools: toolDefs({ browser: !!deps.browser?.enabled(), browserOnly: session.browserOnly, wake: !!deps.wake, sessions: !!deps.sessions, outputCapBytes: outputCap(deps) }) });
+      return reply({ tools: toolDefs({ browser: !!deps.browser?.enabled(), browserOnly: session.browserOnly, wake: !!deps.wake, sessions: !!deps.sessions, outputs: !!deps.outputs, outputCapBytes: outputCap(deps) }) });
     case 'tools/call': {
       const r = await callTool(String(msg?.params?.name || ''), msg?.params?.arguments || {}, session, deps);
       return reply(r);

@@ -46,8 +46,9 @@ export const SESSION_FILES = ['record.json', 'transcript.jsonl', 'history.md'];
 /**
  * **整份上传的会话文件**：只有 record.json（几 KB，字段级「谁后改听谁」）。对话走增量日志（sessionLog.ts / sessionLogSync.ts）——
  * 每轮只传新增 / 改动的那几行，不再整份传 transcript.jsonl / history.md。
+ * `outputs.json`：右侧「📦 产出」的记录和标记（sessionOutputs.ts，几 KB）—— 别的电脑合并 / 恢复时取并集（index.ts 的 mergeBucketSession / s3:restore）。
  */
-export const SESSION_UPLOAD_FILES = ['record.json'];
+export const SESSION_UPLOAD_FILES = ['record.json', 'outputs.json'];
 
 /**
  * 会话生成的文件放在 `sessions/<id>/<这个目录>/` 下 ——「这样这个文件夹也可以和会话的内容一起被同步、

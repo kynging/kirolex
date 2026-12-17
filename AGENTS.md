@@ -208,6 +208,7 @@ docs/            设计文档（§1）
 | `renderer/aiChanges.ts`、`aiMarkStore.ts` | "AI 刚改过"高亮 + 逐段撤销（`diffChanges`、`revertChange`、`planUndo`、`beginAiRound`） |
 | `src/main/reviseBlock.ts`、`reviewApply.ts` | 纯：改写 prompt / 回复解析（`parseRevised`、`parsePatchReply`、`replyUsable`）、行拼接与 `applyPatch` |
 | `src/main/deckPreview.ts` | pptx/docx → PDF 只走 LibreOffice；python-pptx 改讲稿 / 文字 |
+| `src/main/sessionOutputs.ts`、`renderer/outputsView.ts`、`components/OutputsPanel.tsx` | **「📦 产出」**（2026-12-17）：模型写过的本机文件记进 `sessions/<id>/outputs.json`（本机会话从写文件工具的 tool_call 更新、远程会话从 `local_write`；老会话第一次列时从 transcript 回填），按 用户右键 > 模型 `outputs_mark` > 默认规则（文档 / 图片算关键）决定显示；IPC `outputs:list / outputs:mark`、推 `outputs:changed`；outputs.json 在 `SESSION_UPLOAD_FILES` 里，合并 / 恢复取并集。预览栏最左边的标签 + 标题栏「📦 N」，设置开关 `showOutputs`。只记只列，不删不挪文件 |
 | `index.ts` | `review:revise-in-session`（会话忙就排队不拒绝；patch 范围只在主进程写盘，文件中途被改报 `conflict`——渲染端重载也不会丢写）、`review:write-file`（写前备份） |
 
 ### 3.11 控制入口 controlServer

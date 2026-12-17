@@ -268,6 +268,14 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /* files/ 里的编程环境（envFiles.ts）：扫描大小 / 用户点了才移到 ~/.kirolex/envs/<id>/ */
   envFilesScan: (sessionId: string, opts?: { fresh?: boolean }) => ipcRenderer.invoke('acp:env-files-scan', sessionId, opts),
   envFilesMove: (sessionId: string, rels: string[]) => ipcRenderer.invoke('acp:env-files-move', sessionId, rels),
+  /* 右侧预览栏「📦 产出」（sessionOutputs.ts）：列表、右键标记（true / false / null = 去掉用户标记）、outputs.json 变了 */
+  outputsList: (sessionId: string) => ipcRenderer.invoke('outputs:list', sessionId),
+  outputsMark: (sessionId: string, key: string, mark: boolean | null) => ipcRenderer.invoke('outputs:mark', sessionId, key, mark),
+  onOutputsChanged: (callback: (d: { sessionId: string }) => void) => {
+    const handler = (_event: any, data: any) => callback(data);
+    ipcRenderer.on('outputs:changed', handler);
+    return () => ipcRenderer.removeListener('outputs:changed', handler);
+  },
   /** Store a pasted text blob on disk (composer keeps only a placeholder). */
   savePasteText: (text: string) => ipcRenderer.invoke('app:save-paste-text', text),
   /** Read a stored paste blob back (used when expanding a placeholder). */

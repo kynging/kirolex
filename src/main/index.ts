@@ -96,6 +96,7 @@ import {
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
 } from './catalogStore.ts';
 import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
+import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
@@ -3698,6 +3699,7 @@ function ensureLocalMcpServer(): Promise<LocalMcpServer> {
     },
     wake: wakeMcpTools,   /* schedule_* / bg_* / watch（见 wakeTools.ts） */
     sessions: sessionMcpTools,
+    outputs: outputsMcpTools,   /* outputs_mark + local_write 写回本机的文件（「📦 产出」，sessionOutputs.ts） */
     /* 交给模型的工具输出上限（设置 → 会话「本机工具输出上限」，默认 24KB）；截断时完整输出落到会话 files 目录（toolOutputCap.ts） */
     outputCapBytes: () => normalizeToolOutputKb(readUiSettings().toolOutputKb) * 1024,
     outputDir: (sid) => sessionFilesDir(sid),
@@ -7670,6 +7672,91 @@ const sessionMcpTools = {
 };
 
 /*
+  **「📦 产出」**（sessionOutputs.ts）：模型写过的文件记进会话目录的 outputs.json，右侧预览栏按会话列出关键的那些。
+  本机会话从写文件工具的调用更新里记（远程会话自己的写文件工具写在那台机器上，不记），远程会话写回本机的从 local_write 记；
+  模型用 outputs_mark 标关键 / 不显示，用户右键标的永远优先。只记、只列 —— 不删、不挪任何文件。
+*/
+/** 恢复（s3:restore）时本机已有这条会话：outputs.json 和桶里那份合并（两边的产出和标记都留着） */
+function restoreMergeOutputs(localDir: string, body: Buffer): void {
+  writeOutputs(localDir, mergeOutputs(readOutputs(localDir), parseOutputs(body.toString('utf-8'))));
+}
+function outputsCtxFor(sessionId: string): OutputsCtx {
+  return { filesDir: path.join(sessionsBaseDir, sessionId, SESSION_FILES_DIR), kirolexHome: KIROLEX_HOME };
+}
+/** 会话目录（不在 = 删了 / 还没建：不写，免得把删掉的会话建回来） */
+function outputsDirOf(sessionId: string): string | null {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(String(sessionId || ''))) return null;
+  const dir = path.join(sessionsBaseDir, sessionId);
+  return fs.existsSync(dir) ? dir : null;
+}
+/** 改一份 outputs.json：读 → 改 → 真变了才写盘并告诉界面 */
+function updateOutputs(sessionId: string, change: (doc: OutputsDoc) => OutputsDoc): boolean {
+  const dir = outputsDirOf(sessionId);
+  if (!dir) return false;
+  try {
+    const doc = readOutputs(dir);
+    const next = change(doc);
+    if (next === doc) return false;
+    writeOutputs(dir, next);
+    mainWindow?.webContents.send('outputs:changed', { sessionId });
+    return true;
+  } catch (err: any) {
+    logger.warn('outputs', `outputs.json 没写成 sessionId=${sessionId}: ${err?.message || err}`);
+    return false;
+  }
+}
+function noteOutputWrites(sessionId: string, paths: string[], callId?: string): void {
+  if (!paths.length) return;
+  const ctx = outputsCtxFor(sessionId);
+  const device = usageSelfId();
+  const at = Date.now();
+  updateOutputs(sessionId, (doc) => paths.reduce((d, p) => recordWrite(d, { path: p, at, ...(callId ? { callId } : {}), ...(device ? { device } : {}) }, ctx), doc));
+}
+/**
+ * 功能上线前的老会话：第一次列的时候从 transcript 的工具调用记录回填一次（含 `/clear` 之前的）。
+ * 别的电脑上写的（路径在那台的 files 目录里，见 `filesDirs`）换算到本机的 files 目录。
+ */
+const outputsBackfills = new Map<string, Promise<void>>();
+function backfillOutputs(sessionId: string): Promise<void> {
+  const running = outputsBackfills.get(sessionId);
+  if (running) return running;
+  const p = (async () => {
+    const rec = store.readRecord(sessionId);
+    const msgs = await heavyLane(() => store.readTranscriptAsync(sessionId, { raw: true }));
+    const ctx = outputsCtxFor(sessionId);
+    const oldDirs = (Array.isArray(rec?.filesDirs) ? rec!.filesDirs : []).filter((d: unknown): d is string => typeof d === 'string' && !!d);
+    const here = (p: string): string => {
+      for (const d of oldDirs) { const rel = relInFiles(p, d); if (rel) return path.join(ctx.filesDir, ...rel.split('/')); }
+      return p;
+    };
+    const moved = msgs.map((m) => (m.toolCalls?.length ? { ...m, toolCalls: m.toolCalls.map((c) => ({
+      ...c, locations: c.locations?.map(here), diffs: c.diffs?.map((d) => ({ ...d, path: here(d.path) })),
+    })) } : m));
+    updateOutputs(sessionId, (doc) => outputsFromTranscript(moved, { ...ctx, remote: !!rec?.profile?.remote?.sshHost }, doc));
+  })().catch((err: any) => { logger.warn('outputs', `回填没做成 sessionId=${sessionId}: ${err?.message || err}`); })
+    .finally(() => { outputsBackfills.delete(sessionId); });
+  outputsBackfills.set(sessionId, p);
+  return p;
+}
+const outputsMcpTools = {
+  /* outputs_mark：模型把交付物标为关键 / 不显示（文件得在；KiroLex 自己的文件不收） */
+  call: async (_name: string, args: any, sid: string, workdir: string): Promise<{ text: string; isError?: boolean }> => {
+    const a = parseMarkArgs(args);
+    if (!a.ok) return { text: a.error, isError: true };
+    const ctx = outputsCtxFor(sid);
+    const abs = path.isAbsolute(a.path) ? path.resolve(a.path) : path.resolve(workdir || ctx.filesDir, a.path);
+    if (!fs.existsSync(abs)) return { text: `没有这个文件：${abs}（先写好再标）`, isError: true };
+    if (relInFiles(abs, KIROLEX_HOME) && !relInFiles(abs, ctx.filesDir)) return { text: `${abs} 是 KiroLex 自己的文件，不收进产出列表`, isError: true };
+    const ok = updateOutputs(sid, (doc) => markOutput(doc, 'model', abs, { key: a.key, at: Date.now(), ...(a.note ? { note: a.note } : {}) }, ctx, usageSelfId()));
+    logger.info('outputs', `outputs_mark sessionId=${sid} key=${a.key} ${abs}${ok ? '' : ' (没变)'}`);
+    return { text: a.key
+      ? `已标为关键产出：${abs}${a.note ? `（${a.note}）` : ''}。用户在右侧「📦 产出」里能直接打开，不用在回复里再打印路径。`
+      : `已设为不在「📦 产出」里显示：${abs}` };
+  },
+  wrote: (sid: string, file: string) => noteOutputWrites(sid, [file]),
+};
+
+/*
   **跨会话内容搜索**：本机索引 `~/.kirolex/index.db`（FTS5 trigram，searchIndex.ts），只从各会话的 transcript.jsonl 派生，
   可删可重建、不进 S3。建索引 / 查询在 worker 线程里（起不来就在主进程里按小片跑，searchIndexClient.ts）。
   启动后 10 秒开始在后台建（首次全量的进度在设置 → 会话里看），之后每分钟对一遍；查询前先跟上要搜的那些会话。
@@ -8938,6 +9025,24 @@ function notifyRecordMerged(sessionId: string, changes: string[], opts?: { withM
   if (!opts?.withMessages && changes.some((c) => c.startsWith('profile.'))) pushProfileSync([sessionId], 's3-merge-record');   // 完整合并那条路已经推过
 }
 
+/**
+ * 「📦 产出」（sessionOutputs.ts）：桶里别的电脑传的 outputs.json 并进本机这份（mergeOutputs：并集、次数取大、标记谁后标听谁）。
+ * 只写这一个文件，真变了才写；读不到 / 看不懂就跳过，不影响这条会话别的合并。
+ */
+async function mergeBucketOutputs(creds: S3Creds, prefix: string | undefined, sessionId: string, sdir: string, round?: SyncRound): Promise<void> {
+  try {
+    const ob = await getObjectIfExists(creds, keyFor(prefix, path.join('sessions', sessionId, OUTPUTS_FILE)));
+    if (!ob || round?.abandoned || sessionDeleted(sessionId) || !fs.existsSync(sdir)) return;
+    const mine = readOutputs(sdir);
+    const both = mergeOutputs(mine, parseOutputs(ob.toString('utf-8')));
+    if (JSON.stringify(both) === JSON.stringify(mine)) return;
+    writeOutputs(sdir, both);
+    mainWindow?.webContents.send('outputs:changed', { sessionId });
+  } catch (err: any) {
+    logger.warn('s3', `合并 ${sessionId} 的 outputs.json 没成：${err?.message || err}`);
+  }
+}
+
 async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, sessionId: string, round?: SyncRound): Promise<BucketMergeResult> {
   /* 删掉的会话不合并（等网络期间删的，runBucketMerge 每次等完再问 —— isDeleted） */
   if (sessionDeleted(sessionId)) return { added: 0, pulledFiles: 0, gone: true };
@@ -8978,6 +9083,8 @@ async function mergeBucketSession(creds: S3Creds, prefix: string | undefined, se
         if (!abs || fs.existsSync(abs)) continue;
         toPull.push({ key: o.key, abs });
       }
+      /* 「📦 产出」的 outputs.json：两边取并集，只改这一个文件、不碰执行器和对话 —— 所以在这里就合，不等下面的忙闲判断 */
+      await mergeBucketOutputs(creds, prefix, sessionId, sdir, round);
       return { transcript: null, missingFiles: toPull.length };
     },
     countNew: (theirs) => mergeTranscripts(readMine(), theirs).added,
@@ -11847,6 +11954,8 @@ function wireSession(sessionId: string, entry: SessionEntry) {
         Object.assign(next, subagentCallFields(entry, data, previous, status));
         /* 右侧预览：记下这次调用写完之后文件应有内容的哈希（对得上才算 KiroLex 写的）；远程会话的工作目录不在本机，只认绝对路径 */
         noteToolWriteOrigin(`${sessionId}:${toolCallId}`, { diffs }, u?.rawInput, remoteHost ? '' : String(entry.cwd || ''));
+        /* 「📦 产出」：本机会话写成的文件记进 outputs.json（远程会话自己的写文件工具写在那台机器上；写回本机的走 local_write） */
+        if (!remoteHost && status === 'completed') noteOutputWrites(sessionId, writtenPaths(next, { cwd: String(entry.cwd || '') }), toolCallId);
         // Outstanding-tool bookkeeping for wedge detection (see openToolCalls).
         // `lastUpdate` is rewritten on every update, so it measures STALENESS, not
         // age: a tool that keeps reporting keeps its session protected. `startedAt`
@@ -14038,6 +14147,7 @@ ${hint}` : ''}` };
 
         /* 会话记录一律走 sessionStore 写（写盘那道关：不进 advanced 专属项目），不在这里直接写文件 */
         const isRecord = abs === path.join(localDir, 'record.json');
+        if (existed && abs === path.join(localDir, OUTPUTS_FILE)) { restoreMergeOutputs(localDir, body); restored += 1; continue; }   // 「📦 产出」合并，不整份覆盖
         if (existed && base === 'record.json') {
           let mine: any;
           try { mine = JSON.parse(fs.readFileSync(abs, 'utf-8')); } catch { mine = undefined; }
@@ -15136,6 +15246,8 @@ ${hint}` : ''}` };
       /* 跨会话内容：先 sessions_search 再 session_read around（本机 / 远程会话都说；关掉会话互相调用就不说） */
       const xs = sessionSearchNote(isFeatureEnabled('sessionCalls'));
       if (xs) prompt = [{ type: 'text', text: xs }, ...prompt];
+      /* 「📦 产出」：交付物用 outputs_mark 标为关键（本机 / 远程会话都说；设置里关了「显示 📦 产出」就不说） */
+      if (injectSettings.showOutputs !== false) prompt = [{ type: 'text', text: outputsNote() }, ...prompt];
     } catch {}
     try {
       if (rc) {
@@ -23290,6 +23402,24 @@ ${hint}` : ''}` };
     if (!/^[A-Za-z0-9_-]{1,120}$/.test(id)) return null;
     return path.join(sessionsBaseDir, id, SESSION_FILES_DIR);
   };
+  /*
+    **「📦 产出」**（sessionOutputs.ts）：右侧预览栏的列表（第一次列时从工具调用记录回填）和右键「设为关键 / 不显示在列表」。
+    mark：true / false = 用户标记（永远优先），null = 取消用户标记（带时间记成一条取消，同步合并时旧标记不会复活）。只改 outputs.json，不动文件本身。
+  */
+  ipcMain.handle('outputs:list', async (_event, sessionId: string) => {
+    const dir = outputsDirOf(sessionId);
+    if (!dir) return { rows: [], shown: 0, hidden: 0 };
+    if (!readOutputs(dir).scanned) await backfillOutputs(sessionId);
+    return outputRows(readOutputs(dir), {
+      ...outputsCtxFor(sessionId), device: usageSelfId(), home: os.homedir(),
+      stat: (p) => { try { const st = fs.statSync(p); return st.isFile() ? { mtimeMs: st.mtimeMs } : null; } catch { return null; } },
+    });
+  });
+  ipcMain.handle('outputs:mark', (_event, sessionId: string, key: string, mark: boolean | null) => {
+    if (typeof key !== 'string' || !key || (mark !== null && typeof mark !== 'boolean')) return false;
+    return updateOutputs(sessionId, (doc) => markOutputKey(doc, 'user', key, mark === null ? { key: false, at: Date.now(), cleared: true } : { key: mark, at: Date.now() }));
+  });
+
   ipcMain.handle('acp:env-files-scan', async (_event, sessionId: string, opts?: { fresh?: boolean }) => {
     const dir = sessionFilesPathOf(sessionId);
     if (!dir) return { entries: [], bytes: 0, files: 0 };
