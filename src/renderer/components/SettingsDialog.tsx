@@ -1,3 +1,4 @@
+import { SearchIndexSettings } from './SearchIndexSettings';
 import { LANG_OPTIONS, normalizeLang } from '../i18n';
 import { normalizeUiZoom, stepUiZoom, UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN } from '../uiZoom';
 import { ToggleButton } from './ToggleButton.tsx';
@@ -588,6 +589,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </div>
               <p className="settings-hint">{t('Output of local_bash and the other local tools that goes back to the model is cut to this size: the first third and the last two thirds are kept, the full output is saved under the chat’s files folder (kept 7 days) and the model is told where to read it. What you see in the chat is not cut. Range {min}–{max} KB, default {def} KB.', { min: TOOL_OUTPUT_MIN_KB, max: TOOL_OUTPUT_MAX_KB, def: TOOL_OUTPUT_DEFAULT_KB })}</p>
             </div>
+            {/* 内容搜索索引（~/.kirolex/index.db）的状态 / 首次建立进度 */}
+            <SearchIndexSettings />
             <div className="settings-item">
               <label className="settings-label">{t('Split grid (click a chat in the sidebar to add it; every pane has its own composer)')}</label>
               <div className="settings-control">

@@ -82,6 +82,7 @@ import { pickNewChatEngine, kiroListsAllowed, showNoSessionState } from './engin
 import { placeholderRows, offloadSummary, offloadFailureText, type OffloadPlaceholderRow, type OffloadedMark } from './offloadView.ts';
 import { noteEngineSwitchResult } from './engineSwitch';
 import { cleanIpcError } from './sessionRequestStatus.ts';
+import type { ContentSearchRequest, ContentSearchReply, IndexProgressView, SearchContextReply } from './contentSearch.ts';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
 const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
@@ -493,6 +494,9 @@ declare global {
         => Promise<{ ok: boolean; changed?: number; error?: string }>;
       /** 在某条会话里留一行 KiroLex 自己说的话（显示，但不发给模型）—— 改写落盘之后报一句。 */
       sessionNote?: (sessionId: string, text: string, variants?: { zh: string; en: string }) => Promise<{ ok: boolean; error?: string }>;
+      searchContent?: (req: ContentSearchRequest) => Promise<ContentSearchReply>;
+      searchIndexStatus?: () => Promise<IndexProgressView>;
+      searchContext?: (sessionId: string, messageId: string, anchorId?: string) => Promise<SearchContextReply>;
       /** 「停止并立即切换」接着做这一轮期间：等这条会话回复的别当成已经结束（main `turnRecoveryHolds`） */
       holdTurnRecovery?: (sessionId: string, on: boolean) => Promise<{ ok: boolean }>;
       /** 「停止并立即切换」的结局告诉等这条会话回复的发起方：continued = 切换成了、接着做（main `replyWatcher.turnStopped`） */

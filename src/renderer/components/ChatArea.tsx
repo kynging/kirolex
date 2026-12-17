@@ -89,6 +89,7 @@ import { revealPendingAsk } from '../askReveal.ts';
 import { slashIntent, resolveChoice, type SlashIntent } from '../slashPicker.ts';
 import { browserActionsOf } from '../localBrowserView.ts';
 import { ScrollMemory, PaneScroll, snapshotPosition, planRestore, restoreGate, anchorScrollTop, type AnchorBox, type ScrollMemo } from '../scrollMemory.ts';
+import { findRevealGroup, revealStore, takeReveal } from '../contentSearch.ts';
 import { showToast } from './Toasts';
 import { runSessionRequest, setErr, statusFor, dismissErr, clearErrOnReady, switchFailureNotice, cleanIpcError, type RequestStatusMap, type SwitchWhat } from '../sessionRequestStatus.ts';
 import { comboSelectView, type ComboListView } from '../comboPick.ts';
@@ -6385,6 +6386,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     stickToBottomRef.current = atBottom;
     setShowJumpToBottom(!atBottom);
     let userMoved = false;
+    /* 期间点了「搜内容」的结果、定位到别处了：不再往回拉 */
+    const gen = revealGenRef.current;
     const onUser = () => { userMoved = true; };
     const intents = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
     for (const ev of intents) el.addEventListener(ev, onUser, { passive: true });
@@ -6392,7 +6395,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     let until = 0;
     const settle = () => {
       if (!until) until = performance.now() + 1000;
-      if (!userMoved && sessionIdRef.current === sid && node.isConnected && !stickToBottomRef.current && performance.now() < until) {
+      if (!userMoved && revealGenRef.current === gen && sessionIdRef.current === sid && node.isConnected && !stickToBottomRef.current && performance.now() < until) {
         apply();
         requestAnimationFrame(settle);
         return;
@@ -6401,6 +6404,60 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     };
     requestAnimationFrame(settle);
   }, [currentSessionId, historyLoading, renderGroups, renderLimit]);
+
+  /*
+    侧栏「搜内容」点了一条结果（contentSearch.requestReveal）：要的会话就在这一格里 → 放大窗口直到那一组挂上、
+    滚到它（只写这一格的 scrollTop）、短暂高亮。记录还在加载就等；加载完了找不到（回滚 / 改写过）就放弃，不动视口。
+    「上次看到的位置」的恢复让开，也不再贴底（不然马上被拉回去）。
+  */
+  const reveal = useSyncExternalStore(revealStore.subscribe, revealStore.snapshot);
+  const revealGenRef = useRef(0);
+  useLayoutEffect(() => {
+    const req = reveal;
+    const el = chatMessagesRef.current;
+    if (!req || !el || !currentSessionId || req.sessionId !== currentSessionId) return;
+    pendingRestoreRef.current = null;
+    stickToBottomRef.current = false;
+    if (restoreGate(historyLoading) === 'wait' || !renderGroups.length) return;
+    const groupIds = (g: RenderGroup): string[] => g.kind === 'user'
+      ? [g.base.id, ...g.steers.map((m) => m.id), ...(((g.base as any).steerParts || []) as Array<{ id: string }>).map((p) => p.id)]
+      : g.kind === 'assistant' ? g.segments.map((m) => m.id) : [g.message.id];
+    const idx = findRevealGroup(renderGroups.map((g) => ({ ids: groupIds(g) })), req.messageId, req.anchorId);
+    if (idx < 0) { takeReveal(req.nonce, true); return; }
+    const need = renderGroups.length - idx;
+    if (renderLimit < need) { setRenderLimit(need); return; }
+    const node = findAnchorNode(el, groupAnchorId(renderGroups[idx]));
+    /* 挂不上（/clear 分界线把它挡在窗口外）：交给侧栏的上下文查看 */
+    takeReveal(req.nonce, !node);
+    if (!node) return;
+    const box = anchorBox(node, el.getBoundingClientRect().top);
+    const gen = ++revealGenRef.current;
+    const apply = () => {
+      const b = anchorBox(node, el.getBoundingClientRect().top);
+      if (b) el.scrollTop += b.top - 48;
+    };
+    apply();
+    setShowJumpToBottom(el.scrollHeight - el.scrollTop - el.clientHeight > 60);
+    /* 上面刚挂上的那些组晚一点才定高（markdown / 高亮 / 往上加载更早的）：约一秒内每帧再对一次；你一动就不管了 */
+    let userMoved = false;
+    const onUser = () => { userMoved = true; };
+    const intents = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
+    for (const ev of intents) el.addEventListener(ev, onUser, { passive: true });
+    const until = performance.now() + 1000;
+    const settle = () => {
+      if (!userMoved && revealGenRef.current === gen && node.isConnected && sessionIdRef.current === req.sessionId && performance.now() < until) {
+        apply();
+        requestAnimationFrame(settle);
+        return;
+      }
+      for (const ev of intents) el.removeEventListener(ev, onUser);
+    };
+    requestAnimationFrame(settle);
+    const targets = Array.from(node.children) as HTMLElement[];
+    for (const t of targets) t.classList.add('search-reveal-fade', 'search-reveal-flash');
+    window.setTimeout(() => { for (const t of targets) t.classList.remove('search-reveal-flash'); }, 2000);
+    window.setTimeout(() => { for (const t of targets) t.classList.remove('search-reveal-fade'); }, 2800);
+  }, [reveal, currentSessionId, historyLoading, renderGroups, renderLimit]);
 
   /**
    * 重新算这一格的命中。

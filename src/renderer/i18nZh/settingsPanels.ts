@@ -715,4 +715,12 @@ export const ZH_SETTINGS_PANELS: Record<string, string> = {
   'config.json still holds these credentials in plain text because no encrypted storage (keychain / keyring) is available on this machine: {fields}. They were left as they are so backup keeps working.': '这台机器没有可用的加密存储（钥匙串），config.json 里这些凭证仍是明文：{fields}。为了不影响备份，保持原样没动。',
   // ── MemoryDialog.tsx（记忆里像凭证的提示）──
   '⚠️ This looks like a credential ({kinds}). Memory is not masked: it is kept exactly as written and sent with every turn. Remove it if you did not mean to keep it here.': '⚠️ 这条像凭证（{kinds}）。记忆不会被遮：按原样保存、每轮都会发给模型。不是有意记在这里的话请删掉。',
+  // ── 设置 → 会话：内容搜索索引（SearchIndexSettings.tsx）──
+  'Content search index': '内容搜索索引',
+  'Not started yet (starts about 10 seconds after launch)': '还没开始（启动后约 10 秒开始）',
+  'Unavailable: {reason}': '不可用：{reason}',
+  'Building in the background: {done} / {total} chats': '正在后台建立：{done} / {total} 条会话',
+  'Ready: {sessions} chats, {rows} messages ({mb} of transcripts)': '已就绪：{sessions} 条会话、{rows} 条消息（记录共 {mb}）',
+  'Used by “Content” search in the sidebar and by the sessions_search tool. Built on this computer from the chat transcripts (tool output: first 8 KB of each call; files and attachments are not indexed), stored in ~/.kirolex/index.db; not backed up or synced. It can be deleted at any time and is rebuilt automatically.': '侧栏「搜内容」和模型的 sessions_search 工具用它。在本机从各会话的记录建立（工具输出每条只取前 8 KB；files 和附件的内容不索引），存在 ~/.kirolex/index.db；不备份、不跨电脑同步。随时可以删，会自动重建。',
+  'Last full build took {s} s.': '上次完整建立用了 {s} 秒。',
 };

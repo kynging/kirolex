@@ -172,7 +172,10 @@ import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBr
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
 import { createControlServer, type ControlServer, type ControlSessionAccess, type ControlSendResult } from './controlServer.ts';
 import { controlMessageId, isControlMessageId, isSessionMessageId, tailEntries, type MarkOrigin } from './controlSessions.ts';
-import { PairRateLimiter, ReplyWatcher, callSessionTool, splitSessionHeader, type ReplyWatch, type SessionCallsHost, type SessionInfo, TurnOutcomeStore } from './sessionCalls.ts';
+import { PairRateLimiter, ReplyWatcher, callSessionTool, sessionSearchNote, splitSessionHeader, type ReplyWatch, type SessionCallsHost, type SessionInfo, TurnOutcomeStore } from './sessionCalls.ts';
+import { SearchIndexClient } from './searchIndexClient.ts';
+import { INDEX_DB_FILE, SEARCH_PAGE_MAX } from './searchIndex.ts';
+import { contextWindow, filterSessionsForSearch, type ContentSearchFilters } from './contentSearch.ts';
 import { blocksQuit, collectBusySessions, queueCounts, type BusySession } from './busySessions.ts';
 import { SessionMountLock, mountDrift, adoptRecordFields, MountDriftError } from './attachGate.ts';
 import { profileAfterReconnect, recordPermission } from './reconnectRecord.ts';
@@ -7625,6 +7628,8 @@ const sessionCallsHost: SessionCallsHost = {
     return rec ? sessionCallInfo(rec, controlBusyIds()) : null;
   },
   transcript: (id) => store.readTranscript(id),
+  /* session_read around：sessions_search 能搜到 /clear 之前的消息，上下文按整份记录读 */
+  transcriptAll: (id) => store.readTranscript(id, { raw: true }),
   send: async ({ from, to, text, mode }) => {
     const r = await forwardToUi(to, text, mode, 'xs');
     logger.info('sessions', `session_send ${from} -> ${to} chars=${text.length} mode=${mode} -> ${r.ok ? r.routed : `${r.status} ${r.error}`}`);
@@ -7644,6 +7649,12 @@ const sessionCallsHost: SessionCallsHost = {
     };
     return { ok: false, error: why[r.error] || r.error };
   },
+  /* 内容搜索（本机 index.db）：查之前先跟上要搜的这些会话；messageId 给 session_read 认的那条（追加指令给它并进的那条） */
+  search: async (q) => {
+    ensureSearchIndex();
+    const r = await searchIndex.search({ query: q.query, limit: q.limit, sessions: q.sessions, ...(q.since !== undefined ? { since: q.since } : {}) }, q.sessions);
+    return r.hits.map((h) => ({ sessionId: h.sessionId, messageId: h.anchorId, role: h.role, ts: h.ts, snippet: h.snippet }));
+  },
   /* 发起方会话里的记录行：KiroLex 提示，落盘（noteInSession）；不发给模型 */
   note: (sid, text) => { noteInSession(sid, text); },
   watchReply: (w) => replyWatcher.add(w),
@@ -7651,6 +7662,96 @@ const sessionCallsHost: SessionCallsHost = {
 const sessionMcpTools = {
   call: (name: string, args: any, sid: string) => callSessionTool(name, args, sid, sessionCallsHost, sessionCallLimiter),
 };
+
+/*
+  **跨会话内容搜索**：本机索引 `~/.kirolex/index.db`（FTS5 trigram，searchIndex.ts），只从各会话的 transcript.jsonl 派生，
+  可删可重建、不进 S3。建索引 / 查询在 worker 线程里（起不来就在主进程里按小片跑，searchIndexClient.ts）。
+  启动后 10 秒开始在后台建（首次全量的进度在设置 → 会话里看），之后每分钟对一遍；查询前先跟上要搜的那些会话。
+  能搜哪些会话 = 侧栏 / sessions_list 能看见的（去掉墓碑；advanced 专属的不在 listSessions 里），归档的也算。
+*/
+const searchIndex = new SearchIndexClient({
+  dbFile: path.join(os.homedir(), '.kirolex', INDEX_DB_FILE),
+  sessionsDir: path.join(os.homedir(), '.kirolex', 'sessions'),
+  workerFile: path.join(__dirname, 'searchIndexWorker.js'),
+  log: (m) => logger.info('search-index', m),
+});
+let searchIndexTimer: ReturnType<typeof setInterval> | null = null;
+let searchVisibleCache: { at: number; recs: store.SessionRecord[] } | null = null;
+function searchVisibleRecords(): store.SessionRecord[] {
+  if (searchVisibleCache && Date.now() - searchVisibleCache.at < 3000) return searchVisibleCache.recs;
+  const tombstoned = new Set([...loadSessionTombstones(), ...deletedSessionIds]);
+  const recs = store.listSessions().filter((rec) => !tombstoned.has(rec.id));
+  searchVisibleCache = { at: Date.now(), recs };
+  return recs;
+}
+function feedSearchIndex(): void {
+  try { searchIndex.setSessions(searchVisibleRecords().map((r) => r.id)); } catch (e: any) { logger.warn('search-index', `会话名单没交上：${e?.message || e}`); }
+}
+function ensureSearchIndex(): void {
+  if (searchIndex.mode !== 'off') return;
+  searchIndex.start();
+  feedSearchIndex();
+  logger.info('search-index', `started mode=${searchIndex.mode}`);
+  if (!searchIndexTimer) {
+    searchIndexTimer = setInterval(feedSearchIndex, 60_000);
+    searchIndexTimer.unref?.();
+  }
+}
+/** 侧栏「搜内容」：按项目 / 引擎 / 时间 / 归档筛，按时间倒序，一页最多 SEARCH_PAGE_MAX 条 */
+ipcMain.handle('search:content', async (_e, req: ContentSearchFilters & { query?: string; offset?: number; since?: number; until?: number }) => {
+  ensureSearchIndex();
+  const query = String(req?.query || '').trim();
+  if (!query) return { ok: true, hits: [], more: false, tookMs: 0, progress: searchIndex.progress() };
+  try {
+    const recs = searchVisibleRecords();
+    const byId = new Map(recs.map((r) => [r.id, r]));
+    const ids = filterSessionsForSearch(recs.map((r) => ({ id: r.id, projectId: r.profile?.projectId ?? null, engine: r.profile?.engine || 'kiro', archived: !!r.archived })), req || {});
+    const r = await searchIndex.search({
+      query, limit: SEARCH_PAGE_MAX, offset: Number(req?.offset) || 0, sessions: ids,
+      ...(Number.isFinite(Number(req?.since)) && req?.since ? { since: Number(req.since) } : {}),
+      ...(Number.isFinite(Number(req?.until)) && req?.until ? { until: Number(req.until) } : {}),
+    }, ids);
+    const hits = r.hits.map((h) => {
+      const rec = byId.get(h.sessionId);
+      /* /clear 之前的：聊天里默认不显示（模型也不记得了），界面点它时走上下文查看（search:context），不在聊天里定位 */
+      const cleared = Number(rec?.clearedAt);
+      const beforeClear = Number.isFinite(cleared) && cleared > 0 && h.ts <= cleared;
+      return { ...h, title: rec?.title || 'New Chat', projectId: rec?.profile?.projectId ?? null, engine: rec?.profile?.engine || 'kiro', archived: !!rec?.archived, beforeClear };
+    });
+    logger.info('search-index', `content query chars=${query.length} sessions=${ids.length} hits=${hits.length} more=${r.more} took=${r.tookMs}ms`);
+    return { ok: true, hits, more: r.more, tookMs: r.tookMs, progress: searchIndex.progress() };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message || e), hits: [], more: false, tookMs: 0, progress: searchIndex.progress() };
+  }
+});
+/**
+ * 搜索结果的上下文查看：命中那条前后的几条，按**整份**记录读（`/clear` 之前的也在 —— 聊天视图和发给模型的历史照旧不含它们）。
+ * 只给能看见的会话（没删、不是 advanced 专属）。
+ */
+ipcMain.handle('search:context', (_e, sessionId: string, messageId: string, anchorId?: string) => {
+  const rec = controlVisibleRecord(String(sessionId || ''));
+  if (!rec) return { ok: false, error: 'not-found' };
+  const win = contextWindow(store.readTranscript(rec.id, { raw: true }), String(messageId || ''), String(anchorId || ''), 15);
+  if (!win) return { ok: false, error: 'message-not-found' };
+  const cleared = Number(rec.clearedAt);
+  const clip = (t: string) => (t.length > 6000 ? `${t.slice(0, 6000)}…` : t);
+  return {
+    ok: true,
+    title: rec.title || 'New Chat',
+    at: win.at,
+    clearedAt: Number.isFinite(cleared) && cleared > 0 ? cleared : null,
+    messages: win.items.map((m) => ({
+      id: m.id,
+      role: isKirolexNote(m) ? 'kirolex' : m.role,
+      ts: Number(m.ts) || 0,
+      content: clip(String(m.content || '')),
+      tools: (m.toolCalls || []).map((c) => String(c?.command || c?.title || c?.toolName || 'tool')).slice(0, 20),
+    })),
+  };
+});
+ipcMain.handle('search:index-status', () => ({ ...searchIndex.progress(), mode: searchIndex.mode }));
+app.whenReady().then(() => { setTimeout(ensureSearchIndex, 10_000).unref?.(); });
+app.on('before-quit', () => { if (searchIndexTimer) clearInterval(searchIndexTimer); void searchIndex.close(); });
 
 /** 等对方回复的登记落在这里（重启后接着等）。tmp + rename 写。 */
 const SESSION_CALLS_FILE = path.join(os.homedir(), '.kirolex', 'session-calls.json');
@@ -14808,6 +14909,9 @@ ${hint}` : ''}` };
       /* Claude Code / Codex：定时用 schedule_create，别用后端自带的 CronCreate / ScheduleWakeup（它们只活在后端进程里，见 wakeTools.ts） */
       const sched = adapterScheduleNote(engineOf(entry.profile));
       if (sched) prompt = [{ type: 'text', text: sched }, ...prompt];
+      /* 跨会话内容：先 sessions_search 再 session_read around（本机 / 远程会话都说；关掉会话互相调用就不说） */
+      const xs = sessionSearchNote(isFeatureEnabled('sessionCalls'));
+      if (xs) prompt = [{ type: 'text', text: xs }, ...prompt];
     } catch {}
     try {
       if (rc) {

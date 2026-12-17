@@ -598,6 +598,256 @@ button, input, select, textarea {
   color: var(--text-muted);
 }
 
+/* 「搜内容」开关：在框的右边；开着时框里的字搜所有会话的消息（ContentSearchResults） */
+.sidebar-search.has-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.sidebar-search.has-toggle .sidebar-search-input {
+  flex: 1;
+  min-width: 0;
+}
+.sidebar-search.has-toggle .sidebar-search-clear {
+  right: 58px;
+}
+.sidebar-search-mode {
+  flex-shrink: 0;
+  width: 50px;
+  height: 26px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sidebar-search-mode:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.sidebar-search-mode.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+/* 搜内容的结果：按会话分组，每条 = 角色 · 时间 + 高亮片段 */
+.content-search {
+  padding: 0 8px 12px;
+}
+.content-search-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0 4px 6px;
+}
+.content-search-filters select {
+  flex: 1 1 40%;
+  min-width: 0;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 11px;
+  padding: 2px 4px;
+}
+.content-search-archived {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex: 1 1 40%;
+}
+.content-search-status {
+  margin: 0 4px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.content-search-group {
+  margin-bottom: 8px;
+}
+.content-search-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.content-search-group-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.content-search-tag {
+  font-size: 10px;
+  font-weight: normal;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 3px;
+}
+.content-search-count {
+  font-size: 10px;
+  font-weight: normal;
+  color: var(--text-muted);
+}
+.content-search-hit {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  border-radius: 4px;
+  padding: 4px 6px 5px 10px;
+  margin: 0;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font: inherit;
+}
+.content-search-hit:hover {
+  background: var(--bg-hover);
+}
+.content-search-meta {
+  display: flex;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-bottom: 1px;
+}
+.content-search-role {
+  font-weight: 600;
+}
+.content-search-role.role-user {
+  color: var(--accent);
+}
+.content-search-snippet {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.content-search-snippet mark {
+  background: color-mix(in srgb, #f5c542 55%, transparent);
+  color: var(--text-primary);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.content-search-more {
+  display: block;
+  margin: 6px auto 0;
+  padding: 3px 12px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+/* 设置 → 会话：内容搜索索引的首次建立进度 */
+.search-index-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.search-index-bar > div {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s ease;
+}
+
+/* 搜内容的上下文查看（ContentContextDialog）：/clear 之前等聊天里定位不了的命中，只读地看前后几条 */
+.content-context-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(720px, 90vw);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  z-index: 2000;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.content-context-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.content-context-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.content-context-note {
+  margin: 10px 16px 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+}
+.content-context-list {
+  overflow-y: auto;
+  padding: 10px 16px 16px;
+}
+.content-context-msg {
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+}
+.content-context-msg.role-user {
+  background: var(--bg-tertiary);
+}
+.content-context-text {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+.content-context-text mark, .content-context-tool mark {
+  background: color-mix(in srgb, #f5c542 55%, transparent);
+  color: var(--text-primary);
+  border-radius: 2px;
+}
+.content-context-tool {
+  font-family: var(--mono-font);
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+/* 点了一条结果、定位到那条消息：短暂高亮（ChatArea 加上 flash，2 秒后去掉、fade 负责淡出） */
+.search-reveal-fade {
+  transition: box-shadow 0.7s ease-out, background-color 0.7s ease-out;
+  border-radius: 6px;
+}
+.search-reveal-flash {
+  box-shadow: 0 0 0 2px var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
 /* Folders */
 .folder-group {
   margin-bottom: 2px;

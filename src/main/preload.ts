@@ -772,6 +772,12 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /** 按 run 地址直接写一页的文字（`地址` 形如 `2.0.0`）。 */
   deckWriteSlideText: (sessionId: string | null | undefined, filePath: string, page: number, edits: Array<{ at: string; text: string }>) =>
     ipcRenderer.invoke('deck:write-slide-text', sessionId, filePath, page, edits),
+  /** 跨会话内容搜索（本机 index.db，main `search:content`）：按项目 / 引擎 / 时间 / 归档筛，一页最多 200 条 */
+  searchContent: (req: { query: string; offset?: number; project?: string | null; engine?: string | null; archived?: 'include' | 'exclude' | 'only'; since?: number; until?: number }) => ipcRenderer.invoke('search:content', req),
+  /** 搜索结果的上下文：命中那条前后的几条（整份记录，含 /clear 之前的） */
+  searchContext: (sessionId: string, messageId: string, anchorId?: string) => ipcRenderer.invoke('search:context', sessionId, messageId, anchorId),
+  /** 内容搜索索引的进度（设置 → 会话） */
+  searchIndexStatus: () => ipcRenderer.invoke('search:index-status'),
   /** 在某条会话里留一行 KiroLex 自己说的话（显示，但不发给模型）。 */
   sessionNote: (sessionId: string, text: string, variants?: { zh: string; en: string }) => ipcRenderer.invoke('session:note', sessionId, text, variants),
   /** 「停止并立即切换」接着做这一轮期间：等这条会话回复的别把它当成已经结束（main `turnRecoveryHolds`） */

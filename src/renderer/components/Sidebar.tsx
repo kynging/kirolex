@@ -5,12 +5,16 @@ const COLLAPSED_KEY = 'kirolex-sidebar-collapsed';
 import { kiroTraceOn, setKiroTrace } from '../hooks/useFeatureFlags';
 import { useRemoteTargets } from '../hooks/useRemoteTargets';
 import { searchSessions, firstShown } from '../sessionSearch';
+import { uiGet, uiSet } from '../uiStore';
+import { CONTENT_SEARCH_KEY, requestReveal, revealMissStore, type ContentHit } from '../contentSearch';
+import { ContentSearchResults } from './ContentSearchResults';
+import { ContentContextDialog } from './ContentContextDialog';
 import { noteEngineSwitchResult } from '../engineSwitch';
 import { requestRecovery, showTroubleshootItem } from '../recoveryRequest';
 import { sessionInfoRows, sessionInfoText, type SessionInfo } from '../sessionInfo';
 import { placeMenu, placeSubmenu } from '../menuPlacement';
 import { subagentTag, type SubagentRow } from '../../main/subagents.ts';
-import React, { useState, useRef, useEffect, useLayoutEffect, useReducer } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useReducer, useSyncExternalStore } from 'react';
 import { useLang, useT } from '../hooks/useLang';
 import { displayTitle } from '../i18n';
 import {
@@ -695,6 +699,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
    * 空串时 `searchSessions` 返回 `idle`：侧栏是完整列表、折叠规则照旧；有字时只留命中的会话和它们所在的组。
    */
   const [query, setQuery] = useState('');
+  /** 「搜内容」开关：开着时框里的字在所有会话的消息里搜（ContentSearchResults），关着照旧按标题 / 项目 / id 过滤。记住上次的选择（ui-state） */
+  const [contentMode, setContentMode] = useState(() => uiGet(CONTENT_SEARCH_KEY) === '1');
+  const toggleContentMode = () => setContentMode((on) => { uiSet(CONTENT_SEARCH_KEY, on ? '0' : '1'); return !on; });
+  const contentActive = contentMode && !!query.trim();
+  /**
+   * 搜内容结果的上下文查看（ContentContextDialog）：`/clear` 之前的命中（聊天里默认不显示，也不该因为搜索就塞回去）直接用它；
+   * 其余的先在聊天里定位，聊天里找不到那条（revealMissStore）再退到它 —— 点了总能看到那条消息。
+   */
+  const [contextFor, setContextFor] = useState<{ sessionId: string; messageId: string; anchorId: string; query: string } | null>(null);
+  const revealMiss = useSyncExternalStore(revealMissStore.subscribe, revealMissStore.snapshot);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  useEffect(() => {
+    if (revealMiss) setContextFor({ sessionId: revealMiss.sessionId, messageId: revealMiss.messageId, anchorId: revealMiss.anchorId, query: queryRef.current });
+  }, [revealMiss]);
+  const openContentHit = (hit: ContentHit) => {
+    if (hit.beforeClear) {
+      onSwitchSession(hit.sessionId);
+      setContextFor({ sessionId: hit.sessionId, messageId: hit.messageId, anchorId: hit.anchorId, query });
+      return;
+    }
+    requestReveal(hit.sessionId, hit.messageId, hit.anchorId);
+    onSwitchSession(hit.sessionId);
+  };
   /** 「会话信息」弹框：开着的是哪条会话，以及主进程 `acp:session-info` 回来的东西 */
   const [infoFor, setInfoFor] = useState<string | null>(null);
   const [info, setInfo] = useState<{ ok: boolean; error?: string; info?: SessionInfo } | null>(null);
@@ -1139,7 +1167,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           ＋ {t('New Project')}
         </button>
       </div>
-      <div className="sidebar-search">
+      <div className="sidebar-search has-toggle">
         {/*
           搜会话 ——「找会话应该新建会话下面显示一个搜索框就完了」（2026-10-22，替掉左下角的 🔍 弹框）。
           输入即过滤（`searchSessions`：标题 / 项目名 / id 的整串、前缀、最后 6 位），命中的组自己展开；
@@ -1148,12 +1176,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <input
           className="sidebar-search-input no-drag"
           value={query}
-          placeholder={t('Search chats (title / project / id)')}
-          aria-label={t('Search chats (title / project / id)')}
+          placeholder={contentMode ? t('Search message content in all chats') : t('Search chats (title / project / id)')}
+          aria-label={contentMode ? t('Search message content in all chats') : t('Search chats (title / project / id)')}
           spellCheck={false}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && firstHit) onSwitchSession(firstHit.id);
+            if (e.key === 'Enter' && firstHit && !contentActive) onSwitchSession(firstHit.id);
             else if (e.key === 'Escape') { setQuery(''); e.currentTarget.blur(); }
           }}
         />
@@ -1167,12 +1195,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
             ✕
           </button>
         )}
+        <button
+          className={`sidebar-search-mode no-drag${contentMode ? ' on' : ''}`}
+          onClick={toggleContentMode}
+          aria-pressed={contentMode}
+          title={t('Search message content in all chats on this computer (off: titles / projects / ids only)')}
+        >
+          {t('Content')}
+        </button>
       </div>
       {/* 拖拽被拒的原因：静默不动会被当成「拖不动」 */}
       {dropRefusal && (
         <div className="sb-refusal" onClick={() => setDropRefusal(null)} title={t('Dismiss')}>⚠ {dropRefusal}</div>
       )}
-      <div className="session-list">
+      {contentActive && (
+        <div className="session-list">
+          <ContentSearchResults
+            query={query}
+            projects={projects.filter((p) => p && p !== UNASSIGNED && p !== ARCHIVED)}
+            onOpen={openContentHit}
+          />
+        </div>
+      )}
+      {contextFor && (
+        <ContentContextDialog
+          sessionId={contextFor.sessionId}
+          messageId={contextFor.messageId}
+          anchorId={contextFor.anchorId}
+          query={contextFor.query}
+          onClose={() => setContextFor(null)}
+        />
+      )}
+      <div className="session-list" style={contentActive ? { display: 'none' } : undefined}>
         <DndContext
           sensors={sensors}
           collisionDetection={pointerWithin}

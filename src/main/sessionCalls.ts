@@ -1,5 +1,6 @@
 /**
- * **会话之间互相调用** —— kirolex-local 上的 `sessions_list` / `session_read` / `session_send`（本地会话、远程会话都挂）。
+ * **会话之间互相调用** —— kirolex-local 上的 `sessions_list` / `sessions_search` / `session_read` / `session_send`（本地会话、远程会话都挂）。
+ * `sessions_search` 搜的是本机所有会话的内容（`~/.kirolex/index.db`，见 searchIndex.ts），找到之后用 `session_read` 的 `around` 看上下文。
  *
  * 为什么要有：一条会话想把某件事「转交给专管它的会话」，或者「问另一个会话要它掌握的事实」，原来只能走控制入口的 HTTP
  * （给外部工具用、默认关、要模型自己去读 control.json 里的 token），发了也拿不到对方的回复。这里走主进程，不经控制入口、不要 token。
@@ -16,6 +17,7 @@
  */
 
 import { searchSessions } from './sessionSearch.ts';
+import { contextWindow } from './contentSearch.ts';
 import { CONTROL_SEND_MAX, CONTROL_TAIL_DEFAULT, CONTROL_TAIL_MAX, CONTROL_TEXT_MAX, isAutoContinueMessageId, tailEntries, type ControlRouted, type ControlSendMode, type TranscriptLike } from './controlSessions.ts';
 import { tr } from './uiText.ts';
 
@@ -27,6 +29,9 @@ export const REPLY_DEFAULT_TIMEOUT_SEC = 30 * 60;
 export const REPLY_MAX_TIMEOUT_SEC = 2 * 60 * 60;
 /** `sessions_list` 最多列几条 */
 export const LIST_MAX = 50;
+/** `sessions_search` 默认 / 最多返回几条 */
+export const SEARCH_DEFAULT = 20;
+export const SEARCH_MAX = 100;
 /** 唤醒发起方的那条回复最多带多少字 */
 export const REPLY_TEXT_MAX = CONTROL_TEXT_MAX;
 /** 看到对方空下来以后，再确认几次（每次一拍）才算这一轮真的结束了 —— 别在排队消息接上之前的空档里抢跑 */
@@ -56,9 +61,16 @@ export interface SessionCallsHost {
   /** 同上，单条；删了 / 不存在 / advanced 的是 null */
   get(id: string): SessionInfo | null;
   transcript(id: string): TranscriptLike[];
+  /** 整份记录（含 `/clear` 之前的）—— `session_read` 带 around 时用：sessions_search 搜得到清空之前的消息，上下文也得读得到。不给 = 同 transcript */
+  transcriptAll?(id: string): TranscriptLike[];
   /** 按 Enter 的路由发给对方 */
   /** `steerFailed`：要追加进对方正在跑的那一轮，没追加进去 —— 消息在对方会话里标红、等用户选（对方模型**没收到**） */
   send(input: { from: string; to: string; text: string; mode: ControlSendMode }): Promise<{ ok: true; routed: SendRouted; messageId: string; steerFailed?: string } | { ok: false; error: string }>;
+  /**
+   * 内容搜索（本机索引，按时间倒序）：`sessions` = 只在这些会话里找（调用方按可见性给）。没有这一项 = 搜不了。
+   * `ts` 是毫秒；`snippet` 是命中处的一段。
+   */
+  search?(q: { query: string; limit: number; sessions: string[]; since?: number }): Promise<Array<{ sessionId: string; messageId: string; role: string; ts: number; snippet: string }>>;
   /** 在发起方会话里留一行记录（落盘） */
   note(sessionId: string, text: string): void;
   /** 登记「等对方回复」 */
@@ -675,14 +687,32 @@ export function sessionToolDefs(): Array<{ name: string; description: string; in
       },
     },
     {
+      name: 'sessions_search',
+      description: '在用户**本机所有 KiroLex 会话的内容**里搜（正文、工具调用的命令 / 参数、工具输出的开头 8 KB；含已归档的，不含当前这条会话，'
+        + '除非 sessionId 就是它）。中文按子串匹配；多个词用空格分开 = 都要有。按时间倒序。'
+        + '**要找其他会话里说过 / 做过的事，先用它找到是哪条会话的哪条消息，再用 session_read 的 around 看那条消息前后的上下文。**\n'
+        + `返回 JSON 数组 [{sessionId, title, messageId, role, ts, snippet}]，ts 是 ISO 时间；默认 ${SEARCH_DEFAULT} 条，最多 ${SEARCH_MAX} 条。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '要找的文字（子串；空格分开的几个词都要出现）' },
+          limit: { type: 'number', description: `最多返回几条，默认 ${SEARCH_DEFAULT}，最多 ${SEARCH_MAX}` },
+          sessionId: { type: 'string', description: '只在这条会话里找（会话 id）' },
+          since: { type: 'string', description: '只要这个时间之后的消息：ISO 日期 / 时间（如 2026-12-01），或毫秒时间戳' },
+        },
+        required: ['query'],
+      },
+    },
+    {
       name: 'session_read',
-      description: `读另一条会话最近的几条消息（默认 ${CONTROL_TAIL_DEFAULT} 条，最多 ${CONTROL_TAIL_MAX} 条）。`
+      description: `读另一条会话最近的几条消息（默认 ${CONTROL_TAIL_DEFAULT} 条，最多 ${CONTROL_TAIL_MAX} 条）；给 around（消息 id，sessions_search 返回的 messageId）就读那条消息前后的几条。`
         + `每条正文最多 ${CONTROL_TEXT_MAX} 字，超出的截断并注明；工具调用只给一行标题，不给工具输出原文。${PURPOSE}`,
       inputSchema: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: '对方会话的 id（用 sessions_list 找）' },
-          n: { type: 'number', description: `读最近几条，默认 ${CONTROL_TAIL_DEFAULT}，最多 ${CONTROL_TAIL_MAX}` },
+          id: { type: 'string', description: '对方会话的 id（用 sessions_list / sessions_search 找）' },
+          n: { type: 'number', description: `读几条，默认 ${CONTROL_TAIL_DEFAULT}，最多 ${CONTROL_TAIL_MAX}` },
+          around: { type: 'string', description: '消息 id：读这条消息前后的 n 条（它在中间），而不是最近的 n 条' },
         },
         required: ['id'],
       },
@@ -709,7 +739,7 @@ export function sessionToolDefs(): Array<{ name: string; description: string; in
   ];
 }
 
-const NAMES = new Set(['sessions_list', 'session_read', 'session_send']);
+const NAMES = new Set(['sessions_list', 'sessions_search', 'session_read', 'session_send']);
 export function isSessionTool(name: string): boolean {
   return NAMES.has(name);
 }
@@ -749,16 +779,48 @@ export async function callSessionTool(
           + (hits.length > shown.length ? `\n…还有 ${hits.length - shown.length} 条没列，给 query 缩小范围。` : ''),
       };
     }
+    case 'sessions_search': {
+      const query = typeof args?.query === 'string' ? args.query.trim() : '';
+      if (!query) return err('sessions_search 需要 query（要找的文字）');
+      if (!host.search) return err('这台机器上的内容搜索现在不可用。');
+      const limit = searchLimit(args?.limit);
+      const since = parseSince(args?.since);
+      if (since === 'bad') return err('since 看不懂：给 ISO 日期 / 时间（如 2026-12-01 或 2026-12-01T08:00），或毫秒时间戳。');
+      const only = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
+      const visible = host.list();
+      const byId = new Map(visible.map((s) => [s.id, s]));
+      if (only && !byId.has(only)) return err(`没有这条会话：${only}（不存在或已删除）。用 sessions_list 找。`);
+      const sessions = only ? [only] : visible.map((s) => s.id).filter((id) => id !== sessionId);
+      const hits = await host.search({ query, limit, sessions, ...(since !== undefined ? { since } : {}) });
+      return {
+        text: JSON.stringify(hits.slice(0, limit).map((h) => ({
+          sessionId: h.sessionId,
+          title: byId.get(h.sessionId)?.title || 'New Chat',
+          messageId: h.messageId,
+          role: h.role,
+          ts: new Date(h.ts).toISOString(),
+          snippet: h.snippet,
+        }))),
+      };
+    }
     case 'session_read': {
       const id = typeof args?.id === 'string' ? args.id.trim() : '';
       if (!id) return err('session_read 需要 id（对方会话的 id，用 sessions_list 找）');
       const target = host.get(id);
       if (!target) return err(`没有这条会话：${id}（不存在或已删除）。用 sessions_list 找。`);
       const n = readCount(args?.n);
-      const rows = tailEntries(host.transcript(id), n);
+      const around = typeof args?.around === 'string' ? args.around.trim() : '';
+      const all = around && host.transcriptAll ? host.transcriptAll(id) : host.transcript(id);
+      let picked = all;
+      if (around) {
+        const win = contextWindow(all as Array<TranscriptLike & { steerParts?: unknown }>, around, around, n);
+        if (!win) return err(`会话「${oneLine(target.title)}」里没有 id 为 ${around} 的消息（可能被回滚了）。不给 around 就读最近的。`);
+        picked = win.items;
+      }
+      const rows = tailEntries(picked, around ? picked.length : n);
       if (!rows.length) return { text: `会话「${oneLine(target.title)}」还没有消息。` };
       return {
-        text: `会话「${oneLine(target.title)}」（${target.busy ? '正忙' : '空闲'}）最近 ${rows.length} 条：\n`
+        text: `会话「${oneLine(target.title)}」（${target.busy ? '正忙' : '空闲'}）${around ? `消息 ${around} 前后的 ${rows.length} 条` : `最近 ${rows.length} 条`}：\n`
           + rows.map((r) => {
             const cut = r.text.length > CONTROL_TEXT_MAX && r.text.endsWith('…');
             const body = cut ? `${r.text.slice(0, CONTROL_TEXT_MAX)}\n[已截断：这条太长，只给了前 ${CONTROL_TEXT_MAX} 字]` : r.text;
@@ -819,6 +881,32 @@ export async function callSessionTool(
     default:
       return err(`没有这个工具：${name}`);
   }
+}
+
+function searchLimit(raw: unknown): number {
+  const n = Math.floor(Number(raw));
+  if (raw === undefined || raw === null || raw === '' || !Number.isFinite(n)) return SEARCH_DEFAULT;
+  return Math.min(SEARCH_MAX, Math.max(1, n));
+}
+
+/** `since`：ISO 日期 / 时间或毫秒时间戳；不给 = undefined，看不懂 = 'bad' */
+export function parseSince(raw: unknown): number | undefined | 'bad' {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 'bad';
+  const s = String(raw).trim();
+  if (/^\d{10,}$/.test(s)) return Number(s);
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : 'bad';
+}
+
+/**
+ * 每轮拼在 prompt 前面的那一句（index.ts `sendPromptOnce`，本机 / 远程会话都拼）：要找别的会话里的内容，先搜再读。
+ * 设置里关掉了会话互相调用就不说（工具调了也只会报错）。
+ */
+export function sessionSearchNote(enabled: boolean): string {
+  return enabled
+    ? '[跨会话] 要找用户其他会话里说过 / 做过的内容，先用 kirolex-local 的 sessions_search 搜，再用 session_read（带 around: 命中的 messageId）看上下文。'
+    : '';
 }
 
 /** 发起方记录行里的「怎么发的」（中文在 uiTextZh/sessionCalls.ts） */
