@@ -14,6 +14,10 @@
  *     多个词 = 都要有。按时间倒序，`limit` + `offset` 分页。
  *
  * 存的是落盘后的文本：凭证脱敏（redact.ts）之后写进 transcript 的就是脱敏版，这里读到的也是。
+ *
+ * **用量表** `usage`（设置 → 用量，usageRows.ts）：同一趟读 transcript 时顺手把每条带 `turnUsage` 的助手消息记一行
+ * （只有数字和 id，不含正文）。和全文索引不同，用量行**不随整条重建 / 会话删掉而删**：回滚、编辑重跑截掉的那几轮、
+ * 删掉的会话，钱已经花了，月度合计里照样要算。同一 (会话, msg_id) 再读到 = 覆盖成最新的数（压缩的补记就是这样）。
  * 纯逻辑，不 import electron；`node:sqlite` 用 `process.getBuiltinModule` 取（同 syncDb.ts）。
  */
 
@@ -22,10 +26,11 @@ import path from 'path';
 import crypto from 'crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isKirolexNote } from './kirolexNote.ts';
+import { usageFromLine, type UsageRow } from './usageRows.ts';
 
 export const INDEX_DB_FILE = 'index.db';
 /** 表结构变了就加一：打开时对不上 → 整库删掉重建 */
-export const INDEX_SCHEMA_VERSION = 2;
+export const INDEX_SCHEMA_VERSION = 4;
 /** 工具输出每条最多索引这么多字节 */
 export const TOOL_OUTPUT_INDEX_BYTES = 8 * 1024;
 /** 一次查询最多返回几条（界面一页 / 工具上限） */
@@ -43,6 +48,9 @@ CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY, session TEXT NOT NULL, ms
 CREATE INDEX IF NOT EXISTS msg_session ON msg(session);
 CREATE INDEX IF NOT EXISTS msg_ts ON msg(ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS doc USING fts5(body, tool, output, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS usage(device TEXT NOT NULL DEFAULT '', session TEXT NOT NULL, msg_id TEXT NOT NULL, ts INTEGER NOT NULL,
+  engine TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', credits REAL, usd REAL, ctx_pct REAL, ctx_delta REAL, rev INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session, msg_id));
+CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 `;
 
 function sqliteModule(): typeof import('node:sqlite') {
@@ -416,6 +424,7 @@ export class SearchIndex {
       const chunk = readCompleteLines(fd, start, size, limit);
       const pHash = extendPrefixHash(rebuild || !row ? PREFIX_HASH_EMPTY : (row.p_hash || PREFIX_HASH_EMPTY), chunk.raw);
       const docs: IndexDoc[] = [];
+      const usage: Array<Omit<UsageRow, 'session'>> = [];
       let lastLine: Buffer | null = null;
       let lastId = '';
       for (const lineBuf of chunk.lines) {
@@ -423,6 +432,8 @@ export class SearchIndex {
         const line = lineBuf.toString('utf-8');
         const d = docFromLine(line);
         if (d) docs.push(d);
+        const u = usageFromLine(line);
+        if (u) usage.push(u);
         lastId = idOfLine(line) || lastId;
       }
       const end = start + chunk.bytes;
@@ -436,6 +447,15 @@ export class SearchIndex {
         for (const d of docs) {
           const r = insMsg.run(session, d.msgId, d.anchor, d.role, d.ts);
           insDoc.run(Number(r.lastInsertRowid), d.body, d.tool, d.output);
+        }
+        if (usage.length) {
+          /* 已有的那一行：数字换成最新的（补记覆盖），时间留第一次的；知道是哪台跑的就记上 */
+          const insUsage = this.db.prepare(`INSERT INTO usage(device, session, msg_id, ts, engine, model, credits, usd, ctx_pct, ctx_delta, rev)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session, msg_id) DO UPDATE SET
+            device = CASE WHEN excluded.device != '' THEN excluded.device ELSE usage.device END,
+            engine = excluded.engine, model = excluded.model, credits = excluded.credits, usd = excluded.usd,
+            ctx_pct = excluded.ctx_pct, ctx_delta = excluded.ctx_delta, rev = excluded.rev`);
+          for (const u of usage) insUsage.run(u.device, session, u.msgId, u.ts, u.engine, u.model, u.credits, u.usd, u.ctxPct, u.ctxDelta, u.rev ?? u.ts);
         }
         const prevRows = rebuild || !row ? 0 : row.rows;
         const keepTail = !lastLine && !rebuild && row;

@@ -134,6 +134,8 @@ export interface StoredMessage {
   question?: QuestionCard;
   /** 助手消息：这一轮的真实消耗（kiro credits / Claude 本轮花费 / 上下文 used 与增量，`turnUsage.ts`）—— 一轮结束时主进程记上 */
   turnUsage?: TurnUsage;
+  /** 助手消息（带 turnUsage 的）：跑这一轮的电脑的设备 ID —— 用量统计按它算在哪台名下（`usageRows.ts`） */
+  ranOn?: string;
   /** 助手消息：这一轮派出去的 kiro 原生子代理（名字 / 任务 / 状态 / 它自己的正文和思考，`subagents.ts` 的 TurnSubagent）——
    *  它们的调用在 toolCalls 里按 childSessionId 对上。重启、重开会话后照样看得到每个子代理做了什么 */
   subagents?: TurnSubagent[];

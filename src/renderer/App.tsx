@@ -83,6 +83,8 @@ import { placeholderRows, offloadSummary, offloadFailureText, type OffloadPlaceh
 import { noteEngineSwitchResult } from './engineSwitch';
 import { cleanIpcError } from './sessionRequestStatus.ts';
 import type { ContentSearchRequest, ContentSearchReply, IndexProgressView, SearchContextReply } from './contentSearch.ts';
+import { requestReveal } from './contentSearch';
+import { budgetAlertText } from './usageView';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
 const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
@@ -1783,6 +1785,8 @@ const App: React.FC = () => {
   /** 给不该因换语言而重跑的 effect 用（例如排队消息的发送）：读到的永远是当前语言的 t。 */
   const tRef = useRef(t);
   tRef.current = t;
+  /* 用量月预算到 80% / 100%（主进程 checkUsageBudget，各只推一次）：应用内提示条，不弹系统通知 */
+  useEffect(() => (window as any).kiroApi?.onUsageBudgetAlert?.((a: any) => showToast(budgetAlertText(a, tRef.current))), []);
 
   /**
    * **已移到云端的会话**（☁ 占位，主进程 sessionOffload.ts）—— 只在侧栏并排画，不进 `sessions`。
@@ -6157,6 +6161,12 @@ const App: React.FC = () => {
           onChange={handleSettingsChange}
           onClose={() => { setThemePreview(null); setShowSettings(false); }}
           onPreviewTheme={setThemePreview}
+          onOpenUsageMessage={(sessionId, messageId) => {
+            setThemePreview(null);
+            setShowSettings(false);
+            requestReveal(sessionId, messageId, messageId);
+            handleSwitchSession(sessionId);
+          }}
           confirmDeletes={!skipDeleteConfirm}
           onConfirmDeletesChange={(value) => {
             const skip = !value;

@@ -1,4 +1,5 @@
 import { SearchIndexSettings } from './SearchIndexSettings';
+import { UsageSettings } from './UsageSettings';
 import { LANG_OPTIONS, normalizeLang } from '../i18n';
 import { normalizeUiZoom, stepUiZoom, UI_ZOOM_DEFAULT, UI_ZOOM_MAX, UI_ZOOM_MIN } from '../uiZoom';
 import { ToggleButton } from './ToggleButton.tsx';
@@ -19,7 +20,7 @@ import { normalizeExternalMode } from '../externalChange';
 import { AUTO_COMPACT_DEFAULT_PCT, AUTO_COMPACT_MAX_PCT, AUTO_COMPACT_MIN_PCT, normalizeAutoCompactPct } from '../../main/contextReminder.ts';
 import { TOOL_OUTPUT_DEFAULT_KB, TOOL_OUTPUT_MAX_KB, TOOL_OUTPUT_MIN_KB, normalizeToolOutputKb } from '../../main/toolOutputLimits.ts';
 
-type SettingsTab = 'appearance' | 'session' | 'switches' | 'machines';
+type SettingsTab = 'appearance' | 'session' | 'switches' | 'usage' | 'machines';
 
 interface SettingsDialogProps {
   /** 打开时停在哪一页（「+ 添加机器」直接落到机器页）。不传 = 外观页。 */
@@ -35,6 +36,8 @@ interface SettingsDialogProps {
   onPreviewTheme?: (id: string | null) => void;
   confirmDeletes: boolean;
   onConfirmDeletesChange: (value: boolean) => void;
+  /** 用量页「跳到那条消息」：打开那条会话、定位到那条（关掉设置） */
+  onOpenUsageMessage?: (sessionId: string, messageId: string) => void;
 }
 
 // Font choices. Empty value = keep the app default stack. Only fonts that ship
@@ -151,6 +154,7 @@ const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: 'appearance', label: '🎨 Appearance' },
   { id: 'session', label: '💬 Chats' },
   { id: 'switches', label: '🧪 Switches' },
+  { id: 'usage', label: '📊 Usage' },
   { id: 'machines', label: '🖥 Machines' },
 ];
 
@@ -164,6 +168,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onPreviewTheme,
   confirmDeletes,
   onConfirmDeletesChange,
+  onOpenUsageMessage,
 }) => {
   const t = useT();
   const zoom = normalizeUiZoom(settings.uiZoom);
@@ -383,6 +388,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             （「我还是没有找到配置远程服务器的地方」）—— 那是在跟布局较劲。
             分页之后它自己一页，顺序不再是稀缺资源。
           */}
+          {tab === 'usage' && <UsageSettings onOpenMessage={onOpenUsageMessage} />}
           {tab === 'machines' && <RemoteSettings startNew={newMachinePending} startLocal={localMachinePending} />}
           {tab === 'machines' && <ForwardMcpSettings />}
           {tab === 'machines' && <AgentProfileSettings />}

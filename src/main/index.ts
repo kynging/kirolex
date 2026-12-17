@@ -175,6 +175,11 @@ import { controlMessageId, isControlMessageId, isSessionMessageId, tailEntries, 
 import { PairRateLimiter, ReplyWatcher, callSessionTool, sessionSearchNote, splitSessionHeader, type ReplyWatch, type SessionCallsHost, type SessionInfo, TurnOutcomeStore } from './sessionCalls.ts';
 import { SearchIndexClient } from './searchIndexClient.ts';
 import { INDEX_DB_FILE, SEARCH_PAGE_MAX } from './searchIndex.ts';
+import { readUsageRows } from './usageStore.ts';
+import { resolveDevice, mergeUsageRows, rangeFor, monthKey, type UsageRow } from './usageRows.ts';
+import { filterRows, type SessionMeta as UsageSessionMeta } from './usageReport.ts';
+import { uploadOwnUsage, fetchOthersUsage, pendingMonths, remoteRows, type RemoteCache, type UploadState } from './usageSync.ts';
+import { checkBudget, normalizeBudget, budgetSet, type BudgetState, type UsageBudget } from './usageBudget.ts';
 import { contextWindow, filterSessionsForSearch, type ContentSearchFilters } from './contentSearch.ts';
 import { blocksQuit, collectBusySessions, queueCounts, type BusySession } from './busySessions.ts';
 import { SessionMountLock, mountDrift, adoptRecordFields, MountDriftError } from './attachGate.ts';
@@ -2089,7 +2094,7 @@ function writeCompactUsage(sessionId: string, entry: SessionEntry): void {
   const turnUsage = finishTurnUsage(w.acc, { engine: engineOf(entry.profile), model: entry.profile.model });
   if (!turnUsage) return;
   entry.compactWait = { ...w, writtenCost: cost };
-  try { store.appendMessage(sessionId, compactUsagePatch(w.messageId, turnUsage, Date.now()) as any); } catch (e: any) { logger.warn('context', `压缩花费补记失败 sessionId=${sessionId}: ${e?.message || e}`); }
+  try { store.appendMessage(sessionId, { ...compactUsagePatch(w.messageId, turnUsage, Date.now()), ranOn: usageSelfId() } as any); } catch (e: any) { logger.warn('context', `压缩花费补记失败 sessionId=${sessionId}: ${e?.message || e}`); }
   mainWindow?.webContents.send('acp:turn-usage', { sessionId, messageId: w.messageId, turnUsage, ...(w.replyTo ? { turnStart: w.replyTo } : {}) });
 }
 
@@ -9928,6 +9933,222 @@ async function syncBgJobsNow(): Promise<void> {
   if (r === 'busy') scheduleBgPush(15_000);
 }
 
+/*
+  **用量统计**（设置 → 用量；usageRows.ts / usageReport.ts / usageSync.ts / usageBudget.ts）。
+  · 本机：index.db 的 `usage` 表（内容搜索的 worker 读 transcript 时一起维护），这里每次只读打开（usageStore.ts）。
+  · 跨电脑：开了 S3 备份时，每小时 + 退出前把**本机跑的**那些轮按月传到 `v1/usage/<设备>/<年-月>.jsonl.zst`
+    （只有数字和会话 id / 标题 / 项目；凭证过加密门禁 —— 开了客户端加密就是密文），顺便拉别的电脑的回来缓存在本机。
+  · 预算：`config.json` 的 `usageBudget`，默认没有 = 不提醒；设了按本月合并后的数，80% / 100% 各提醒一次（应用内）。
+*/
+const USAGE_DB_FILE = path.join(KIROLEX_HOME, INDEX_DB_FILE);
+const USAGE_SYNC_STATE_PATH = path.join(KIROLEX_HOME, 'usage-sync-state.json');
+const USAGE_REMOTE_CACHE_PATH = path.join(KIROLEX_HOME, 'usage-remote-cache.json');
+/** 会话标题 / 项目（会话删了也留着：月度合计里还有它） */
+const USAGE_SESSIONS_PATH = path.join(KIROLEX_HOME, 'usage-sessions.json');
+const USAGE_BUDGET_STATE_PATH = path.join(KIROLEX_HOME, 'usage-budget-state.json');
+const USAGE_SYNC_EVERY_MS = 60 * 60_000;
+const USAGE_QUIT_UPLOAD_MS = 6_000;
+
+let usageSelfCache = '';
+/** 本机设备 ID（同 `thisDeviceId`，缓存一下：每轮落盘都要用） */
+function usageSelfId(): string {
+  if (!usageSelfCache) { try { usageSelfCache = thisDeviceId(); } catch { return ''; } }
+  return usageSelfCache;
+}
+
+function readJsonOr<T>(file: string, fallback: T): T {
+  try { const v = JSON.parse(fs.readFileSync(file, 'utf-8')); return v && typeof v === 'object' ? v as T : fallback; } catch { return fallback; }
+}
+function writeJsonAtomicTo(file: string, value: unknown): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.renameSync(tmp, file);
+  } catch (e: any) { logger.warn('usage', `写 ${path.basename(file)} 失败：${e?.message || e}`); }
+}
+
+/** 本机的用量行：不知道是哪台跑的（老消息）算本机 */
+function localUsageRows(o: { from?: number; to?: number } = {}): UsageRow[] {
+  return resolveDevice(readUsageRows(USAGE_DB_FILE, o), usageSelfId());
+}
+
+/** 会话标题 / 项目：现在的记录盖在以前记下的上面（删掉的会话保留最后一次的） */
+function usageSessionMeta(): Record<string, UsageSessionMeta> {
+  const saved = readJsonOr<Record<string, UsageSessionMeta>>(USAGE_SESSIONS_PATH, {});
+  const next: Record<string, UsageSessionMeta> = { ...saved };
+  let changed = false;
+  for (const rec of searchVisibleRecords()) {
+    const m = { title: rec.title || 'New Chat', project: projectOf(rec) };
+    const old = saved[rec.id];
+    if (!old || old.title !== m.title || old.project !== m.project) { next[rec.id] = m; changed = true; }
+  }
+  if (changed) writeJsonAtomicTo(USAGE_SESSIONS_PATH, next);
+  return next;
+}
+
+interface UsageRemoteFile { target: string; at: number; error?: string; cache: RemoteCache }
+let usageRemoteMem: UsageRemoteFile | null = null;
+function usageRemote(): UsageRemoteFile {
+  if (!usageRemoteMem) usageRemoteMem = readJsonOr<UsageRemoteFile>(USAGE_REMOTE_CACHE_PATH, { target: '', at: 0, cache: { entries: {} } });
+  return usageRemoteMem;
+}
+/** 云端的行：别的电脑的 + 本机自己传上去的那份（可能比本机 index.db 新 / 多），只认当前备份目标的缓存；没开备份 = 没有 */
+function remoteUsageView(): { rows: UsageRow[]; hosts: Record<string, string>; meta: Record<string, UsageSessionMeta> } {
+  const cfg = loadSyncConfig();
+  const r = usageRemote();
+  if (!cfg.enabled || r.target !== syncTargetId(stateTarget(null, cfg.prefix))) return { rows: [], hosts: {}, meta: {} };
+  return remoteRows(r.cache);
+}
+
+let usageSyncInFlight: Promise<void> | null = null;
+let usageSyncRetry: NodeJS.Timeout | null = null;
+/** 传本机的、拉别的电脑的。和备份同步共用一把锁（锁被占着 → 两分钟后再试一次） */
+function usageSyncNow(reason: string, o: { download?: boolean } = {}): Promise<void> {
+  if (!loadSyncConfig().enabled) return Promise.resolve();
+  if (usageSyncInFlight) return usageSyncInFlight;
+  usageSyncInFlight = (async () => {
+    const self = usageSelfId();
+    if (!self) return;
+    const r = await syncItemNow('用量同步', async (creds, cfg) => {
+      /* 和 remoteUsageView / usageUploadPending 同一种算法（按 config 里的备份目标）认缓存 */
+      const target = syncTargetId(stateTarget(null, cfg.prefix));
+      const states = readJsonOr<Record<string, UploadState>>(USAGE_SYNC_STATE_PATH, {});
+      const up = await uploadOwnUsage({
+        creds, prefix: cfg.prefix, device: self, host: os.hostname(),
+        rows: localUsageRows(), meta: usageSessionMeta(), state: states[target], now: Date.now(),
+      });
+      writeJsonAtomicTo(USAGE_SYNC_STATE_PATH, { ...states, [target]: up.state });
+      if (up.uploaded.length || up.failed.length) {
+        logger.info('usage', `${reason}：上传 ${up.uploaded.join(', ') || '无'}${up.failed.length ? `；失败 ${up.failed.map((f) => `${f.month}(${f.error})`).join(', ')}` : ''}`);
+      }
+      if (o.download === false) return;
+      const prev = usageRemote();
+      try {
+        /* 本机自己那份也拉回来：上传时保留下来的云端新数 / 本机已经读不到的轮，本机统计和预算也要用（按版本去重） */
+        const got = await fetchOthersUsage({ creds, prefix: cfg.prefix, self, cache: prev.target === target ? prev.cache : null, includeSelf: true });
+        usageRemoteMem = { target, at: Date.now(), cache: got.cache };
+        if (got.downloaded || got.failed.length) logger.info('usage', `${reason}：下载别的电脑的 ${got.downloaded} 份${got.failed.length ? `，读不了 ${got.failed.length} 份` : ''}`);
+      } catch (e: any) {
+        usageRemoteMem = { ...prev, error: String(e?.message || e).split('\n')[0] };
+        logger.warn('usage', `${reason}：拉别的电脑的用量失败：${usageRemoteMem.error}`);
+      }
+      writeJsonAtomicTo(USAGE_REMOTE_CACHE_PATH, usageRemoteMem);
+    });
+    if (r === 'busy' && !isQuitting) {
+      if (usageSyncRetry) clearTimeout(usageSyncRetry);
+      usageSyncRetry = setTimeout(() => { usageSyncRetry = null; void usageSyncNow(`${reason}（重试）`, o); }, 2 * 60_000);
+      usageSyncRetry.unref?.();
+    } else if (r === 'problem') {
+      logger.info('usage', `${reason}：备份凭证 / 加密状态不可用，这次不传`);
+    }
+  })().catch((e: any) => { logger.warn('usage', `${reason}：用量同步出错：${e?.message || e}`); })
+    .finally(() => { usageSyncInFlight = null; checkUsageBudget(); mainWindow?.webContents.send('usage:changed'); });
+  return usageSyncInFlight;
+}
+
+function loadUsageBudget(): UsageBudget {
+  try { return normalizeBudget(JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8'))?.usageBudget); } catch { return {}; }
+}
+function saveUsageBudget(b: UsageBudget): UsageBudget {
+  let cfg: any = {};
+  try { cfg = JSON.parse(fs.readFileSync(KIROLEX_CONFIG_PATH, 'utf-8')); } catch { /* 没有配置 */ }
+  const clean = normalizeBudget(b);
+  if (budgetSet(clean)) cfg.usageBudget = clean; else delete cfg.usageBudget;
+  fs.mkdirSync(path.dirname(KIROLEX_CONFIG_PATH), { recursive: true });
+  const tmp = `${KIROLEX_CONFIG_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2));
+  fs.renameSync(tmp, KIROLEX_CONFIG_PATH);
+  return clean;
+}
+
+/** 本月（合并各台电脑后）到了预算的 80% / 100% 没有 —— 各提醒一次，推给界面显示（不弹系统通知） */
+function checkUsageBudget(): void {
+  const budget = loadUsageBudget();
+  if (!budgetSet(budget)) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;   // 没人看得见：先不记成提醒过
+  const now = Date.now();
+  const range = rangeFor('month', now);
+  const remote = remoteUsageView();
+  const rows = filterRows(mergeUsageRows([localUsageRows(range), remote.rows]), range);
+  const used = { kiroCredits: 0, claudeUsd: 0 };
+  for (const r of rows) { if (r.credits !== null) used.kiroCredits += r.credits; if (r.usd !== null) used.claudeUsd += r.usd; }
+  const prev = readJsonOr<BudgetState | null>(USAGE_BUDGET_STATE_PATH, null);
+  const { alerts, state } = checkBudget(budget, prev, monthKey(now), used);
+  for (const a of alerts) {
+    logger.info('usage', `预算提醒：${a.kind} 本月 ${a.used.toFixed(2)} / ${a.limit}（${a.level}%）`);
+    mainWindow.webContents.send('usage:budget-alert', a);
+  }
+  if (alerts.length || JSON.stringify(prev) !== JSON.stringify(state)) writeJsonAtomicTo(USAGE_BUDGET_STATE_PATH, state);
+}
+
+function usageDeviceNames(hosts: Record<string, string>): Record<string, string> {
+  const names: Record<string, string> = {};
+  try { for (const [id, d] of Object.entries(readScheduleDevices())) if (d?.host) names[id] = d.host; } catch { /* 没有 */ }
+  Object.assign(names, hosts);
+  const self = usageSelfId();
+  if (self) names[self] = os.hostname();
+  return names;
+}
+
+/** 用量页要的数据：范围里合并、去重后的每一轮 + 会话标题 / 项目 + 电脑名。别的电脑的缓存超过 10 分钟就在后台拉一次 */
+ipcMain.handle('usage:data', (_e, req: { from?: number; to?: number }) => {
+  ensureSearchIndex();
+  const from = Number(req?.from);
+  const to = Number(req?.to);
+  const range = { from: Number.isFinite(from) ? from : 0, to: Number.isFinite(to) ? to : Date.now() + 86_400_000 };
+  const cfg = loadSyncConfig();
+  const remote = remoteUsageView();
+  const rows = filterRows(mergeUsageRows([localUsageRows(range), remote.rows]), range);
+  const meta = { ...remote.meta, ...usageSessionMeta() };
+  const local = new Set(searchVisibleRecords().map((r) => r.id));
+  const sessions: Record<string, UsageSessionMeta & { local: boolean }> = {};
+  for (const r of rows) if (!sessions[r.session]) sessions[r.session] = { ...(meta[r.session] || {}), local: local.has(r.session) };
+  const rem = usageRemote();
+  if (cfg.enabled && Date.now() - rem.at > 10 * 60_000) void usageSyncNow('打开用量页');
+  return {
+    ok: true, self: usageSelfId(), devices: usageDeviceNames(remote.hosts), rows, sessions,
+    sync: { enabled: !!cfg.enabled, at: rem.at || 0, error: rem.error || '', syncing: !!usageSyncInFlight },
+    budget: loadUsageBudget(),
+  };
+});
+ipcMain.handle('usage:refresh', async () => { await usageSyncNow('用量页手动刷新'); return { ok: true }; });
+ipcMain.handle('usage:set-budget', (_e, b: UsageBudget) => {
+  try { const saved = saveUsageBudget(b); checkUsageBudget(); return { ok: true, budget: saved }; } catch (e: any) { return { ok: false, error: String(e?.message || e) }; }
+});
+ipcMain.handle('usage:export-csv', async (_e, csv: string, name: string) => {
+  const opts = { defaultPath: path.join(app.getPath('downloads'), path.basename(String(name || 'kirolex-usage.csv'))), filters: [{ name: 'CSV', extensions: ['csv'] }] };
+  const save = mainWindow ? await dialog.showSaveDialog(mainWindow, opts) : await dialog.showSaveDialog(opts);
+  if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+  try { fs.writeFileSync(save.filePath, String(csv || ''), 'utf-8'); return { ok: true, path: save.filePath }; } catch (e: any) { return { ok: false, error: String(e?.message || e) }; }
+});
+app.whenReady().then(() => {
+  /* 启动 3 分钟后传一次（上次没走退出前那次的补上），之后每小时；预算每 5 分钟看一次 */
+  setTimeout(() => { void usageSyncNow('启动后'); }, 3 * 60_000).unref?.();
+  setInterval(() => { void usageSyncNow('每小时'); }, USAGE_SYNC_EVERY_MS).unref?.();
+  setTimeout(checkUsageBudget, 60_000).unref?.();
+  setInterval(checkUsageBudget, 5 * 60_000).unref?.();
+});
+/** 本机有没传上去的用量吗（只比本机的摘要，不连网） */
+function usageUploadPending(): boolean {
+  const cfg = loadSyncConfig();
+  const self = usageSelfId();
+  if (!cfg.enabled || !self) return false;
+  try {
+    const state = readJsonOr<Record<string, UploadState>>(USAGE_SYNC_STATE_PATH, {})[syncTargetId(stateTarget(null, cfg.prefix))];
+    return pendingMonths(localUsageRows(), self, usageSessionMeta(), state).length > 0;
+  } catch { return false; }
+}
+/* 退出前传一次 —— 只在本机有没传的时候等（最多 6 秒；备份同步正占着锁就不等了，下次启动补） */
+const usageQuitGuard = createQuitGuard({
+  needed: usageUploadPending,
+  cleanup: () => usageSyncNow('退出前', { download: false }),
+  quit: () => { isQuitting = true; app.quit(); },
+  timeoutMs: USAGE_QUIT_UPLOAD_MS,
+  log: (m) => logger.info('usage', `退出前上传用量：${m}`),
+});
+app.on('before-quit', usageQuitGuard);
+
 /** 界面上的一行（别的电脑上的后台任务，只读）：在哪台、多久没更新、本机重跑会用的 cwd 和确认摘要。 */
 /** 每条会话的记录里有哪些定时任务的结局那一句（`recordedScheduleEndIds`），同样按记录文件大小缓存。 */
 const scheduleEndRecordedCache = new Map<string, { size: number; ids: Set<string> }>();
@@ -12021,6 +12242,8 @@ function flushAssistant(sessionId: string, opts?: { autonomous?: boolean; entry?
     /* 后端自己起的那一轮：来源标记（这一轮没有用户消息，`currentUserMessageId` 在 autonomousDeps 里摘掉了，上面两项不会有） */
     /* 这一轮的真实消耗：重启、切会话、翻历史都还看得到（引擎一个值都没报就没有，界面回退到估算） */
     ...(turnUsage ? { turnUsage } : {}),
+    /* 跑这一轮的电脑（设置 → 用量按它算在哪台名下；会话跨电脑同步后别的电脑也认得出不是它自己跑的） */
+    ...(turnUsage ? { ranOn: usageSelfId() } : {}),
     /* kiro 原生子代理：谁、做什么、说了什么（它们的调用在 toolCalls 里按 childSessionId 对上） */
     ...(entry.turnSubagents?.length ? { subagents: entry.turnSubagents } : {}),
     ...(opts?.autonomous ? { origin: 'autonomous' as const } : {}),

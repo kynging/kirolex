@@ -84,7 +84,8 @@ test('② 用量帧：每一帧走 routeCompactFrame（有按真实顺序喂帧�
 
 test('④ 花费补记到压缩那一条：只追加一行补记（读时取最后一行），并推给界面换掉那一格；没变就不再写', () => {
   const s = between(M, 'function writeCompactUsage(', '\n}\n');
-  assert.match(s, /store\.appendMessage\(sessionId, compactUsagePatch\(w\.messageId, turnUsage, Date\.now\(\)\)/);
+  /* 补记那一行带上跑这一轮的电脑（ranOn，用量统计按它算在哪台名下） */
+  assert.match(s, /store\.appendMessage\(sessionId, \{ \.\.\.compactUsagePatch\(w\.messageId, turnUsage, Date\.now\(\)\), ranOn: usageSelfId\(\) \}/);
   assert.match(s, /'acp:turn-usage', \{ sessionId, messageId: w\.messageId, turnUsage/);
   assert.match(s, /if \(w\.writtenCost !== undefined && w\.writtenCost === cost\) return;/);
   const c = between(M, 'function settleCompactUsage(', '\n}\n');

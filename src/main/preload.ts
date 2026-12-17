@@ -778,6 +778,23 @@ contextBridge.exposeInMainWorld('kiroApi', {
   searchContext: (sessionId: string, messageId: string, anchorId?: string) => ipcRenderer.invoke('search:context', sessionId, messageId, anchorId),
   /** 内容搜索索引的进度（设置 → 会话） */
   searchIndexStatus: () => ipcRenderer.invoke('search:index-status'),
+  /** 用量统计（设置 → 用量）：范围里合并各台电脑、去重后的每一轮 */
+  usageData: (req: { from: number; to: number }) => ipcRenderer.invoke('usage:data', req),
+  /** 现在就传本机的、拉别的电脑的（开了备份时） */
+  usageRefresh: () => ipcRenderer.invoke('usage:refresh'),
+  usageSetBudget: (b: { kiroCredits?: number; claudeUsd?: number }) => ipcRenderer.invoke('usage:set-budget', b),
+  usageExportCsv: (csv: string, name: string) => ipcRenderer.invoke('usage:export-csv', csv, name),
+  onUsageChanged: (cb: () => void) => {
+    const h = () => cb();
+    ipcRenderer.on('usage:changed', h);
+    return () => ipcRenderer.removeListener('usage:changed', h);
+  },
+  /** 月预算到 80% / 100%（应用内提醒） */
+  onUsageBudgetAlert: (cb: (a: { kind: 'kiro' | 'claude'; level: number; used: number; limit: number }) => void) => {
+    const h = (_e: any, a: any) => cb(a);
+    ipcRenderer.on('usage:budget-alert', h);
+    return () => ipcRenderer.removeListener('usage:budget-alert', h);
+  },
   /** 在某条会话里留一行 KiroLex 自己说的话（显示，但不发给模型）。 */
   sessionNote: (sessionId: string, text: string, variants?: { zh: string; en: string }) => ipcRenderer.invoke('session:note', sessionId, text, variants),
   /** 「停止并立即切换」接着做这一轮期间：等这条会话回复的别把它当成已经结束（main `turnRecoveryHolds`） */
