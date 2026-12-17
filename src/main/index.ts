@@ -2,7 +2,7 @@ import { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, clipboard, dialog
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
-import { createHash } from 'crypto';
+import { createHash, randomInt } from 'crypto';
 import { execSync, execFile, spawn, type ChildProcess } from 'child_process';
 import { AcpClient, type EngineOptionCategory, resolveKiroCli, buildSshArgs, shellQuote, kiroTraceEnabled, setLocalKiroBin, setRemoteBinResolver, setMuxSocketResolver, setSsmTunnelResolver, kiroBinProblem, remoteKiroBin, buildRemoteAdapterCommand, parseRemotePid, remoteKillTree, setMuxSessionsFullHandler } from './acp-client';
 import { setPasswordDecryptor, sshEnv } from './sshAuth.ts';
@@ -48,7 +48,7 @@ import { parseAgentList } from './kiroAgentList.ts';
 import { Breaker, BREAKER_MS, PREFLIGHT_ATTEMPTS, backoffMs, worthRetrying } from './reachability.ts';
 import { readMetaCache, writeMetaCache, mergeMeta, enrichModels } from './modelMeta.ts';
 import {
-  SyncConfig, Catalog, CatalogEntry, ensureStateTarget, SESSION_FILES, SESSION_UPLOAD_FILES, mergeLogFields, MAX_FILE_BYTES, DEFAULT_INTERVAL_MINUTES,
+  SyncConfig, Catalog, CatalogEntry, ensureStateTarget, syncTargetId, SESSION_FILES, SESSION_UPLOAD_FILES, mergeLogFields, MAX_FILE_BYTES, DEFAULT_INTERVAL_MINUTES,
   planUpload, keyFor, relFor, catalogKey, contentTypeFor, readState, writeState, walk,
   maskKeyId, machineTag, trashDirFor, conflictKeyFor, backoffMultiplier,
   readSessionMarks, writeSessionMarks, sessionSyncState, sessionIdOfRel, sessionChangedAt, mergeMemoryText, SESSION_FILES_DIR, projectMemoryMarkKey, walkSessionFiles, conflictPrefixFor,
@@ -85,7 +85,12 @@ import { syncProfileFiles, listLocalProfileFiles, listConflictCopies, readProfil
 import { syncSkills, skillReportLine, listKirolexSkills, deleteLocalSkill, sourceBrowseUrl, SKILLS_REL } from './skillSync.ts';
 import { AwsCredsResolver, resolveSyncSnapshot, type RunLock, syncConfigProblem, credentialSourceOf, credsLogLabel, validProfileName, type SyncCredsResult } from './awsProfileCreds.ts';
 import { SyncRounds, RoundAbandoned, runSyncItem, withDeadline, type SyncRound } from './syncRound.ts';
-import { S3Creds, S3Error, checkLive, isLive, putObject, putObjectMeta, getObjectMeta, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
+import { type DerivedKeys, deriveKeys, newMasterKey, encodeRecoveryCode, decodeRecoveryCode, recoveryGroups, wrapRecoveryCode, unwrapRecoveryCode, isWrappedExport } from './s3Crypto.ts';
+import { saveMasterKey, loadMasterKey, hasMasterKey, safeStoreUsable } from './s3EncryptionKey.ts';
+import {
+  type GateState, type EncMigrateSummary, EncryptionGate, withCrypt, plainView, cloudKeyState, migrateToEncrypted, deleteV1Plaintext, findStrayPlaintext, readRecord,
+} from './s3Encryption.ts';
+import { S3Creds, S3Error, checkLive, isLive, setEncryptionRequired, putObject, putObjectMeta, getObjectMeta, putObjectIf, putObjectIfEtag, deleteObject, deleteObjectIf, deleteObjectVersion, listObjectVersions, listVersionedKeys, getObject, getObjectIfExists, getObjectWithEtag, listObjects, listCommonPrefixes, prefixDeletedAt } from './s3Client.ts';
 import {
   serialQueue, catalogIO, updateCatalog, readCatalog, deleteSessionBackups, writeSyncCatalog, forgetMissingEntries,
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
@@ -8061,7 +8066,7 @@ let lastSsoExpired: { profile?: string } | null = null;
  * 返回的 `cfg` 是取凭证时用的那份配置快照 —— **调用方后面的请求都用它，不要再 loadSyncConfig()**
  * （取凭证要等 aws CLI，期间配置被改的话，再读一次就是「旧凭证 + 新桶 / 新前缀」）。
  */
-async function resolveSyncCredsNow(): Promise<SyncCredsResult & { cfg: SyncConfig }> {
+async function resolveSyncCredsNow(opts: { ungated?: boolean } = {}): Promise<SyncCredsResult & { cfg: SyncConfig }> {
   /*
     **取凭证有上限**（2026-12-14 备份整夜不跑：占着同步锁的那一次卡在取凭证 / S3 上）。aws 那一层自己也有（execRunner /
     AwsCredsResolver.get 到点就结束），这里再兜一层：到点返回 problem，带上取凭证时读的那份配置快照。
@@ -8084,7 +8089,8 @@ async function resolveSyncCredsNow(): Promise<SyncCredsResult & { cfg: SyncConfi
     lastSsoExpired = r.ssoLogin || null;
     if (r.problem) logger.warn('s3', `取 AWS 凭证失败（${credsLogLabel(cfg, maskKeyId)}）：${r.problem.split('\n')[0]}`);
   }
-  return r;
+  /* 客户端加密的门禁：该走 v2 就挂上 crypt，钥匙对不上 / 没钥匙 / 没迁完就停（迁移本身不过门禁，它自己核 keycheck） */
+  return opts.ungated ? r : applyEncryptionGate(r);
 }
 
 let syncRunning = false;
@@ -8112,6 +8118,155 @@ const syncRounds = new SyncRounds({
 /** 单项同步：占锁（同一套看门狗）→ 带超时取凭证 → 跑这一项。锁被占着 → 'busy'（调用方稍后再试）。 */
 function syncItemNow(op: string, body: (creds: S3Creds, cfg: SyncConfig) => Promise<unknown>): ReturnType<typeof runSyncItem> {
   return runSyncItem(syncRounds, syncLock, op, { resolveCreds: resolveSyncCredsNow, limitMs: SYNC_ITEM_STALL_MS }, body);
+}
+
+/*
+ * ── S3 客户端加密（s3Crypto.ts / s3EncryptionKey.ts / s3Encryption.ts）──
+ * 主密钥只在 ~/.kirolex/s3-encryption-key.bin（safeStorage 加密）；内存里只留派生出来的子密钥。主密钥不进 config.json / 日志 / 广播。
+ */
+let encKeysCache: DerivedKeys | null = null;
+/** 本机钥匙（没有 = keys null；有但解不开 = error，不缓存 —— 钥匙圈可能稍后解锁）。 */
+function localEncKeys(): { keys: DerivedKeys | null; error?: string } {
+  if (encKeysCache) return { keys: encKeysCache };
+  try {
+    const raw = loadMasterKey(KIROLEX_HOME, safeStorage);
+    if (!raw) return { keys: null };
+    encKeysCache = deriveKeys(raw);
+    raw.fill(0);
+    return { keys: encKeysCache };
+  } catch (err: any) {
+    return { keys: null, error: tr('The encryption key on this computer could not be unlocked: {why}', { why: String(err?.message || err) }) };
+  }
+}
+/** 迁移记录（哪些 v1 对象已经比对通过，key → v1 的 ETag），按备份目标一份。 */
+function encRecordFile(creds: Pick<S3Creds, 'endpoint' | 'region' | 'bucket'> | null, prefix: string | undefined): string {
+  return path.join(KIROLEX_HOME, `s3-encmigrate-${syncTargetId(stateTarget(creds, prefix))}.json`);
+}
+/** 门禁结果缓存：只缓存 on（5 分钟）；off 和各种停着的状态每次都重查云端 keycheck。 */
+const encGate = new EncryptionGate();
+let lastEncGate: { state: GateState; problem?: string; at: number } = { state: 'off', at: 0 };
+/** 切换之后 v1/ 下又出现的明文对象（还没更新的电脑写的），每 10 分钟查一次。 */
+let encStray: { target: string; keys: string[]; at: number } | null = null;
+let encStrayRunning = false;
+let lastEncMigrate: (EncMigrateSummary & { at: number; deleteV1: boolean }) | null = null;
+const ENC_STRAY_EVERY_MS = 10 * 60_000;
+
+async function applyEncryptionGate(r: SyncCredsResult & { cfg: SyncConfig }): Promise<SyncCredsResult & { cfg: SyncConfig }> {
+  const { keys, error } = localEncKeys();
+  if (keys || error) setEncryptionRequired(true);
+  if (!r.creds || r.problem) return r;
+  /* 'off' 不缓存：没开加密时每一轮都重新看云端 keycheck（别的电脑可能刚开了加密），见 s3Encryption.ts 的 EncryptionGate */
+  let g;
+  try { g = await encGate.check(r.creds, r.cfg.prefix, keys, { target: syncTargetId(stateTarget(r.creds, r.cfg.prefix)), keyError: error, tr }); } catch (err: any) {
+    return { ...r, creds: undefined, problem: tr('Could not check the cloud encryption state: {why}', { why: String(err?.message || err).split('\n')[0] }) };
+  }
+  if (g.cached) { maybeCheckStray(r.creds, r.cfg.prefix, keys!); return { ...r, creds: g.creds }; }
+  if (g.state !== lastEncGate.state) logger.info('s3', `客户端加密：${lastEncGate.state} → ${g.state}${g.problem ? '（S3 同步暂停）' : ''}`);
+  lastEncGate = { state: g.state, problem: g.problem, at: Date.now() };
+  /* 云端已经是加密格式（不管本机有没有钥匙）：这个进程里一律不许明文写 */
+  setEncryptionRequired(g.state !== 'off');
+  if (g.problem || !g.creds) return { ...r, creds: undefined, problem: g.problem };
+  if (g.state === 'on') maybeCheckStray(r.creds, r.cfg.prefix, keys!);
+  return { ...r, creds: g.creds };
+}
+
+function maybeCheckStray(creds: S3Creds, prefix: string | undefined, keys: DerivedKeys): void {
+  const target = syncTargetId(stateTarget(creds, prefix));
+  if (encStrayRunning || (encStray && encStray.target === target && Date.now() - encStray.at < ENC_STRAY_EVERY_MS)) return;
+  encStrayRunning = true;
+  const plain = plainView({ ...creds, live: undefined, progress: undefined });
+  void findStrayPlaintext(plain, prefix, keys, encRecordFile(creds, prefix)).then((found) => {
+    const was = encStray?.keys.length || 0;
+    encStray = { target, keys: found, at: Date.now() };
+    if (found.length && found.length !== was) logger.warn('s3', `客户端加密：v1/ 下有 ${found.length} 个明文对象不在迁移记录里（有电脑还在写明文？）：${found.slice(0, 5).join('、')}`);
+    if (found.length !== was) mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
+  }).catch((err) => logger.warn('s3', `客户端加密：检查 v1/ 明文没跑成：${err?.message || err}`)).finally(() => { encStrayRunning = false; });
+}
+
+/**
+ * **迁移到加密格式** / **删除 v1 明文**（设置页按钮、`POST /s3/migrate-encrypted`）。共用 syncLock：迁移期间本机别的 S3 同步都等着。
+ * 不过门禁（迁移自己核 keycheck：对不上就中止，不覆盖）。onlyStray = 只迁「切换后 v1 又出现的」那些。
+ */
+let encMigrateInFlight: Promise<EncMigrateSummary> | null = null;
+function migrateEncrypted(o: { deleteV1?: boolean; onlyStray?: boolean } = {}): Promise<EncMigrateSummary> {
+  if (encMigrateInFlight) return encMigrateInFlight;
+  encMigrateInFlight = (async (): Promise<EncMigrateSummary> => {
+    let sum: EncMigrateSummary = { ok: false, migrated: 0, skipped: 0, failed: [] };
+    const { keys, error } = localEncKeys();
+    if (!keys) return { ...sum, error: error || tr('Client-side encryption is not turned on on this computer.') };
+    let credsProblem = '';
+    const op = o.deleteV1 ? '删除 v1 明文' : '迁移到加密格式';
+    const r = await runSyncItem(syncRounds, syncLock, op, {
+      resolveCreds: async () => { const x = await resolveSyncCredsNow({ ungated: true }); credsProblem = x.problem || ''; return x; },
+      limitMs: SYNC_ITEM_STALL_MS,
+    }, async (creds, cfg) => {
+      const args = { creds, keys, prefix: cfg.prefix, recordFile: encRecordFile(creds, cfg.prefix), log: (level: 'info' | 'warn', msg: string) => logger[level]('s3', msg) };
+      try {
+        if (o.deleteV1) sum = await deleteV1Plaintext(args);
+        else sum = await migrateToEncrypted({ ...args, only: o.onlyStray ? new Set(await findStrayPlaintext(creds, cfg.prefix, keys, args.recordFile)) : undefined });
+      } catch (err: any) {
+        if (err instanceof RoundAbandoned) throw err;
+        sum = { ...sum, ok: false, error: String(err?.message || err).split('\n')[0] };
+      }
+    }).catch((err: any) => { sum = { ...sum, ok: false, error: String(err?.message || err).split('\n')[0] }; return 'ok' as const; });
+    if (r === 'busy') sum = { ...sum, error: tr('The previous sync is still running') };
+    else if (r === 'problem') sum = { ...sum, error: credsProblem || tr('S3 backup is not configured or the credentials could not be resolved.') };
+    else if (r === 'abandoned') sum = { ...sum, ok: false, error: tr('The migration took too long and was abandoned; run it again to continue.') };
+    if (sum.error) sum.error = tr(sum.error);
+    encGate.clear();
+    encStray = null;
+    lastEncMigrate = { ...sum, at: Date.now(), deleteV1: !!o.deleteV1 };
+    mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
+    return sum;
+  })().finally(() => { encMigrateInFlight = null; });
+  return encMigrateInFlight;
+}
+
+/** 开启加密时生成、还没确认的那把（只在内存里；确认前不落盘、不迁移）。 */
+let pendingMasterKey: { mk: Buffer; group: number } | null = null;
+
+/** 换了钥匙（导入 / 新建）之后：缓存都扔掉，下一次取凭证重新过门禁。 */
+function forgetEncCaches(): void {
+  encKeysCache = null;
+  lastEncCloud = null;
+  encGate.clear();
+  encStray = null;
+}
+
+/** 设置页的加密状态。`check` = 现在就去桶里看 keycheck（打开设置页时）。 */
+let lastEncCloud: { target: string; cloud: 'none' | 'match' | 'mismatch' } | null = null;
+async function encryptionStatus(check: boolean) {
+  const { keys, error } = localEncKeys();
+  const cfg = loadSyncConfig();
+  /* 不查云端时（同步完成后的刷新）也给出当前目标的真实状态：迁移记录在本机，直接读；云端 keycheck 用上次查到的 */
+  const target = `${syncTargetId(stateTarget(null, cfg.prefix))}:${keys ? keys.keyId.toString('hex') : '-'}`;
+  let cloud: 'none' | 'match' | 'mismatch' | 'unknown' = lastEncCloud?.target === target ? lastEncCloud.cloud : 'unknown';
+  let cloudError = '';
+  if (check) {
+    const base = await resolveSyncCredsNow({ ungated: true });
+    if (base.creds && !base.problem) {
+      try {
+        cloud = (await cloudKeyState(base.creds, base.cfg.prefix, keys)).state;
+        lastEncCloud = { target, cloud };
+      } catch (err: any) { cloudError = String(err?.message || err).split('\n')[0]; }
+    } else cloudError = base.problem || '';
+  }
+  const pendingV1 = keys ? Object.keys(readRecord(encRecordFile(null, cfg.prefix), keys.keyId.toString('hex')).objects).length : 0;
+  return {
+    safeStorage: safeStoreUsable(safeStorage),
+    hasKey: !!keys || hasMasterKey(KIROLEX_HOME),
+    keyError: error || '',
+    keyId: keys ? keys.keyId.toString('hex') : '',
+    cloud, cloudError,
+    gate: lastEncGate.state,
+    gateProblem: lastEncGate.problem || '',
+    stray: encStray?.keys.length || 0,
+    strayKeys: (encStray?.keys || []).slice(0, 20),
+    /* 迁移记录里还留着的 v1 对象（删 v1 明文之前 > 0） */
+    pendingV1,
+    lastMigrate: lastEncMigrate,
+    migrating: !!encMigrateInFlight,
+  };
 }
 
 /**
@@ -13094,6 +13249,108 @@ app.whenReady().then(async () => {
     mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
     return r;
   });
+
+  /*
+    **客户端加密**（设置 → 备份 →「客户端加密」）。恢复码只经这几个 invoke 的回复给到界面（显示 / 导出），不广播、不进日志。
+  */
+  ipcMain.handle('s3:enc-status', async (_event, check?: boolean) => encryptionStatus(!!check));
+  /** 开启第一步：生成一把（只在内存里）、给恢复码和要用户输回来的那一组。云端已经加密了 → 要的是导入，不是新建。 */
+  ipcMain.handle('s3:enc-begin', async () => {
+    if (!safeStoreUsable(safeStorage)) return { ok: false, error: tr('No encrypted storage (keychain / DPAPI) is available on this computer, so client-side encryption cannot be turned on. The key is never written to disk in plain text.') };
+    if (hasMasterKey(KIROLEX_HOME)) return { ok: false, error: tr('Client-side encryption is already on on this computer.') };
+    const base = await resolveSyncCredsNow({ ungated: true });
+    if (base.problem || !base.creds) return { ok: false, error: base.problem || tr('Set up the bucket and keys above first.') };
+    try {
+      if ((await cloudKeyState(base.creds, base.cfg.prefix, null)).exists) return { ok: false, needImport: true, error: tr('The cloud backup is already encrypted by another computer. Enter its recovery code instead.') };
+    } catch (err: any) { return { ok: false, error: String(err?.message || err).split('\n')[0] }; }
+    pendingMasterKey?.mk.fill(0);
+    const mk = newMasterKey();
+    const code = encodeRecoveryCode(mk);
+    pendingMasterKey = { mk, group: randomInt(0, recoveryGroups(code).length) };
+    return { ok: true, code, group: pendingMasterKey.group };
+  });
+  ipcMain.handle('s3:enc-cancel', async () => { pendingMasterKey?.mk.fill(0); pendingMasterKey = null; return { ok: true }; });
+  /** 开启第二步：用户输回那一组 → 钥匙落盘（safeStorage）→ 跑迁移，回迁移汇总。 */
+  ipcMain.handle('s3:enc-confirm', async (_event, group: string) => {
+    const p = pendingMasterKey;
+    if (!p) return { ok: false, error: tr('Start again: no key is waiting for confirmation.') };
+    const want = recoveryGroups(encodeRecoveryCode(p.mk))[p.group];
+    if (String(group || '').trim().toUpperCase() !== want) return { ok: false, error: tr('That group does not match. Check the recovery code you saved.') };
+    try { saveMasterKey(KIROLEX_HOME, p.mk, safeStorage); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+    p.mk.fill(0);
+    pendingMasterKey = null;
+    forgetEncCaches();
+    setEncryptionRequired(true);
+    logger.info('s3', '客户端加密：已生成并保存本机加密密钥，开始迁移');
+    const summary = await migrateEncrypted();
+    return { ok: true, summary };
+  });
+  /** 另一台电脑：输入恢复码（或口令包裹的导出文件）导入。云端已有 keycheck 时必须对得上才保存。 */
+  async function importRecoveryCode(code: string): Promise<{ ok: boolean; error?: string; cloud?: string }> {
+    if (!safeStoreUsable(safeStorage)) return { ok: false, error: tr('No encrypted storage (keychain / DPAPI) is available on this computer, so client-side encryption cannot be turned on. The key is never written to disk in plain text.') };
+    let mk: Buffer;
+    try { mk = decodeRecoveryCode(code); } catch { return { ok: false, error: tr('This is not a valid recovery code (check for a mistyped character).') }; }
+    const keys = deriveKeys(mk);
+    const base = await resolveSyncCredsNow({ ungated: true });
+    let cloud = 'unknown';
+    if (base.creds && !base.problem) {
+      try { cloud = (await cloudKeyState(base.creds, base.cfg.prefix, keys)).state; } catch (err: any) { mk.fill(0); return { ok: false, error: String(err?.message || err).split('\n')[0] }; }
+    }
+    if (cloud === 'mismatch') { mk.fill(0); return { ok: false, error: tr('This recovery code does not match the key the cloud backup is encrypted with.') }; }
+    try { saveMasterKey(KIROLEX_HOME, mk, safeStorage); } catch (err: any) { mk.fill(0); return { ok: false, error: String(err?.message || err) }; }
+    mk.fill(0);
+    forgetEncCaches();
+    setEncryptionRequired(true);
+    logger.info('s3', `客户端加密：已导入恢复码（keyId ${keys.keyId.toString('hex')}，云端 ${cloud}）`);
+    mainWindow?.webContents.send('s3:sync-done', lastSyncSummary);
+    return { ok: true, cloud };
+  }
+  ipcMain.handle('s3:enc-import', async (_event, code: string) => importRecoveryCode(String(code || '')));
+  ipcMain.handle('s3:enc-import-file', async (_event, passphrase?: string) => {
+    const pick = await dialog.showOpenDialog(mainWindow!, { title: tr('Import recovery code'), properties: ['openFile'], filters: [{ name: tr('Recovery code'), extensions: ['txt', 'json'] }] });
+    if (pick.canceled || !pick.filePaths[0]) return { ok: false, canceled: true };
+    let text = '';
+    try { text = fs.readFileSync(pick.filePaths[0], 'utf-8'); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+    let code = '';
+    if (isWrappedExport(text)) {
+      if (!passphrase) return { ok: false, needPassphrase: true, error: tr('This file is protected with a passphrase. Enter it and import again.') };
+      try { code = unwrapRecoveryCode(text, passphrase); } catch (err: any) { return { ok: false, error: /wrong passphrase/.test(String(err?.message)) ? tr('Wrong passphrase, or the file is damaged.') : String(err?.message || err) }; }
+    } else {
+      code = (text.match(/[0-9A-Za-z]{4}(?:-[0-9A-Za-z]{3,4}){13}/) || [''])[0];
+    }
+    return importRecoveryCode(code);
+  });
+  /** 再次查看恢复码（界面先让用户点确认再调）。 */
+  ipcMain.handle('s3:enc-show-code', async () => {
+    let mk: Buffer | null = null;
+    try { mk = loadMasterKey(KIROLEX_HOME, safeStorage); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+    if (!mk) return { ok: false, error: tr('Client-side encryption is not turned on on this computer.') };
+    const code = encodeRecoveryCode(mk);
+    mk.fill(0);
+    return { ok: true, code };
+  });
+  /** 导出恢复码：.txt 明文，或者给了口令就导出口令包裹的文件（Argon2id / scrypt + AES-256-GCM）。 */
+  ipcMain.handle('s3:enc-export', async (_event, passphrase?: string) => {
+    let mk: Buffer | null = null;
+    try { mk = loadMasterKey(KIROLEX_HOME, safeStorage); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+    if (!mk) return { ok: false, error: tr('Client-side encryption is not turned on on this computer.') };
+    const code = encodeRecoveryCode(mk);
+    const keyId = deriveKeys(mk).keyId.toString('hex');
+    mk.fill(0);
+    const wrapped = !!passphrase;
+    const save = await dialog.showSaveDialog(mainWindow!, {
+      title: tr('Export recovery code'),
+      defaultPath: path.join(app.getPath('documents'), wrapped ? `kirolex-recovery-code-${keyId}.json` : `kirolex-recovery-code-${keyId}.txt`),
+      filters: [{ name: tr('Recovery code'), extensions: [wrapped ? 'json' : 'txt'] }],
+    });
+    if (save.canceled || !save.filePath) return { ok: false, canceled: true };
+    const body = wrapped ? wrapRecoveryCode(code, passphrase!)
+      : `${tr('KiroLex S3 backup recovery code (keep it safe; anyone with it can read your cloud backup)')}\n\n${code}\n\nkeyId: ${keyId}\n`;
+    try { fs.writeFileSync(save.filePath, body, { mode: 0o600 }); } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+    return { ok: true, file: save.filePath };
+  });
+  /** 迁移到加密格式 / 只迁新出现的明文 / 删除 v1 明文（界面二次确认之后才传 deleteV1）。 */
+  ipcMain.handle('s3:enc-migrate', async (_event, o?: { deleteV1?: boolean; onlyStray?: boolean }) => migrateEncrypted({ deleteV1: !!o?.deleteV1, onlyStray: !!o?.onlyStray }));
 
   ipcMain.handle('s3:forget-backups', async (_event, ids: string[]) => {
     const { creds, problem, cfg } = await resolveSyncCredsNow();
@@ -23831,7 +24088,7 @@ app.whenReady().then(async () => {
       },
       getBusy: getBusySessions,
       sessions: controlSessionAccess,
-      s3: { migrate: (ids) => migrateCloudBackups(ids), exportSession: exportCloudSession },
+      s3: { migrate: (ids) => migrateCloudBackups(ids), exportSession: exportCloudSession, migrateEncrypted: (o) => migrateEncrypted(o) },
       onPendingChange: (pending) => {
         quitPending = pending;
         mainWindow?.webContents.send('control:pending-quit', pending);

@@ -11108,3 +11108,21 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .agent-config-editor-dialog .kirolex-skills-status.invalid-name { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 50%, var(--border)); }
 .agent-config-editor-dialog .kirolex-skills-delete { margin-left: auto; color: var(--error, #ef5350); }
 .agent-config-editor-dialog .agent-config-editor-workspace.with-kirolex-skills { min-height: 320px; }
+
+/* ☁️ 备份 → 设置 →「客户端加密」（BackupEncryption.tsx） */
+.backup-enc { display: flex; flex-direction: column; gap: 6px; }
+.backup-enc-setup { display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-tertiary); }
+.backup-enc-title { font-weight: 600; font-size: 12px; }
+.backup-enc-code { display: flex; flex-wrap: wrap; gap: 4px 8px; font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 14px; letter-spacing: 0.06em; user-select: all; }
+.backup-enc-code span { padding: 1px 3px; border-radius: 4px; }
+.backup-enc-code .backup-enc-group { outline: 2px solid var(--accent, #4a8cff); }
+.backup-enc-group-input { max-width: 80px; font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); text-transform: uppercase; }
+.backup-enc-alert { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--danger, #e05252); border-radius: 8px; background: color-mix(in srgb, var(--danger, #e05252) 8%, transparent); }
+.backup-enc-import { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.backup-enc-import .backup-enc-code-input { flex: 1 1 260px; min-width: 0; font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); }
+.backup-enc-pass { flex: 0 1 180px; min-width: 0; }
+.backup-enc-actions { flex-wrap: wrap; }
+.backup-enc-summary { display: flex; flex-direction: column; gap: 2px; }
+.backup-enc-fail code, .backup-enc-alert code { overflow-wrap: anywhere; }
+.backup-enc-have-code summary { cursor: pointer; }
+.backup-enc-have-code .backup-enc-import { margin-top: 6px; }

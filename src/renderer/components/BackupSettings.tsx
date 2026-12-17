@@ -35,6 +35,7 @@ import { ToggleButton } from './ToggleButton.tsx';
 import { cleanupSentence, backupConfigured } from '../backupGroups.ts';
 import { useLang, useT } from '../hooks/useLang';
 import { PolicyBox } from './BedrockIam.tsx';
+import { BackupEncryption } from './BackupEncryption.tsx';
 
 interface Cfg {
   enabled: boolean;
@@ -357,6 +358,9 @@ export const BackupSettings: React.FC<{ onSaved?: () => void }> = ({ onSaved }) 
           {busy === 'sync' ? t('Syncing…') : t('Sync now')}
         </button>
       </div>
+
+      {/* 客户端加密（开启 / 导入恢复码 / 迁移 / 删 v1 明文 / 密钥不一致提示）—— 见 BackupEncryption.tsx */}
+      <BackupEncryption configured={backupConfigured(cfg)} />
 
       <Field label={t('Scheduled sync')}>
         <ToggleButton

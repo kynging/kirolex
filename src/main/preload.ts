@@ -111,6 +111,19 @@ contextBridge.exposeInMainWorld('kiroApi', {
   forgetS3Backups: (ids: string[]) => ipcRenderer.invoke('s3:forget-backups', ids),
   /** 把桶里的会话备份迁到新格式（增量日志 + 快照）；ids 不给 = 全部。回 {ok, migrated, skipped, failed:[{id, why}], error?} */
   migrateS3: (ids?: string[]) => ipcRenderer.invoke('s3:migrate', ids),
+  /**
+   * 客户端加密：状态（check = 现在去桶里看 keycheck）；开启 = begin（拿恢复码）→ confirm（输回其中一组，落盘并迁移）；
+   * 另一台电脑 import（恢复码）/ importFile（.txt 或口令包裹的文件）；showCode / export；migrate（deleteV1 要界面二次确认后才传）。
+   */
+  s3EncStatus: (check?: boolean) => ipcRenderer.invoke('s3:enc-status', check),
+  s3EncBegin: () => ipcRenderer.invoke('s3:enc-begin'),
+  s3EncCancel: () => ipcRenderer.invoke('s3:enc-cancel'),
+  s3EncConfirm: (group: string) => ipcRenderer.invoke('s3:enc-confirm', group),
+  s3EncImport: (code: string) => ipcRenderer.invoke('s3:enc-import', code),
+  s3EncImportFile: (passphrase?: string) => ipcRenderer.invoke('s3:enc-import-file', passphrase),
+  s3EncShowCode: () => ipcRenderer.invoke('s3:enc-show-code'),
+  s3EncExport: (passphrase?: string) => ipcRenderer.invoke('s3:enc-export', passphrase),
+  s3EncMigrate: (o?: { deleteV1?: boolean; onlyStray?: boolean }) => ipcRenderer.invoke('s3:enc-migrate', o),
   keepLocalS3Sessions: (ids: string[]) => ipcRenderer.invoke('s3:keep-local', ids),
   /** 云端自动清理：参与判定 / 已忽略的设备；云端回收站的列出、恢复到云端备份、立即彻底删除（要把目录名原样传回来） */
   s3CloudDevices: () => ipcRenderer.invoke('s3:cloud-devices'),

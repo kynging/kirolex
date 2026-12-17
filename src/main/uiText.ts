@@ -18,6 +18,7 @@ import { ZH_MODULES_B } from './uiTextZh/modulesB.ts';
 import { ZH_WAKE } from './uiTextZh/wake.ts';
 import { ZH_SESSION_CALLS } from './uiTextZh/sessionCalls.ts';
 import { ZH_LOOP } from './uiTextZh/loop.ts';
+import { ZH_S3_ENCRYPTION } from './uiTextZh/s3Encryption.ts';
 
 export type UiLang = 'zh' | 'en';
 
@@ -50,6 +51,7 @@ export const ZH_MAIN_PARTS: Record<string, Record<string, string>> = {
   wake: ZH_WAKE,
   loop: ZH_LOOP,
   sessionCalls: ZH_SESSION_CALLS,
+  s3Encryption: ZH_S3_ENCRYPTION,
 };
 
 /** 主进程文案的中文表（各分表合起来）。key 是英文原文。 */

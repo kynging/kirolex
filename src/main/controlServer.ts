@@ -34,6 +34,8 @@
  * - **云端备份**（要 token；没传 `s3` = 404）：
  *   - `POST /s3/migrate` `{ids?: string[]}` → 把桶里的会话备份迁到新格式（增量日志 + 快照），等跑完回汇总
  *     `{ok, migrated, skipped, failed:[{id, why}]}`；
+ *   - `POST /s3/migrate-encrypted` `{deleteV1?: boolean, onlyStray?: boolean}` → 客户端加密：把 v1/ 明文逐个加密迁到 v2/（下载回来解密比对），
+ *     `deleteV1:true` = 全部核对通过后删 v1 明文（任何一个不通过就一个都不删）；回 `{ok, migrated, skipped, failed:[{key, why}], deleted?}`；
  *   - `GET /s3/sessions/:id/export` → 这条会话云上那份（快照 + log 重放、解压后）的明文 transcript JSONL（`text/plain`）；
  *     还是老格式 404 `{error:'old-format'}`。
  * - 其它一律 404。
@@ -219,6 +221,8 @@ export interface ControlS3Access {
   migrate: (ids?: string[]) => Promise<unknown>;
   /** 云上那份的明文 transcript；老格式 / 没有 → null */
   exportSession: (id: string) => Promise<string | null>;
+  /** 客户端加密：v1 明文迁到 v2 密文 / 删 v1 明文。回 `{ok, migrated, skipped, failed:[{key, why}], deleted?, error?}` */
+  migrateEncrypted?: (o: { deleteV1?: boolean; onlyStray?: boolean }) => Promise<unknown>;
 }
 
 export interface ControlServerOptions extends QuitCoordinatorOptions {
@@ -466,6 +470,20 @@ async function handleS3(req: http.IncomingMessage, res: http.ServerResponse, u: 
     }
     log(`POST /s3/migrate ids=${ids ? ids.length : 'all'}`);
     send(res, 200, await s3.migrate(ids));
+    return true;
+  }
+  if (req.method === 'POST' && u.pathname === '/s3/migrate-encrypted' && s3.migrateEncrypted) {
+    let body = '';
+    for await (const c of req) {
+      body += c;
+      if (body.length > 10_000) { send(res, 413, { ok: false, error: 'too large' }); return true; }
+    }
+    let o: { deleteV1?: boolean; onlyStray?: boolean } = {};
+    if (body.trim()) {
+      try { const j = JSON.parse(body); o = { deleteV1: j?.deleteV1 === true, onlyStray: j?.onlyStray === true }; } catch { send(res, 400, { ok: false, error: 'invalid json' }); return true; }
+    }
+    log(`POST /s3/migrate-encrypted deleteV1=${!!o.deleteV1} onlyStray=${!!o.onlyStray}`);
+    send(res, 200, await s3.migrateEncrypted(o));
     return true;
   }
   const m = /^\/s3\/sessions\/([\w.-]{1,120})\/export$/.exec(u.pathname);

@@ -16,6 +16,10 @@
 import https from 'https';
 import { signRequest } from './awsSigV4.ts';
 import { tr } from './uiText.ts';
+import {
+  type DerivedKeys, S3CryptoError, encryptObject, decryptObject, encryptMetaValue, decryptMetaValue, encryptPath, encryptSegment, decryptPath,
+  checkKeyLength, compareUtf8, OBJECT_OVERHEAD, KEYCHECK_NAME,
+} from './s3Crypto.ts';
 
 export interface S3Creds {
   accessKeyId: string;
@@ -38,6 +42,102 @@ export interface S3Creds {
   live?: () => void;
   /** 真有数据在流动时调（上传分块交给系统后 / 下载每收到一块）—— 同步那一轮接到看门狗上：正常在传的大文件不算卡住。 */
   progress?: () => void;
+  /**
+   * **客户端加密**（`s3Crypto.ts`）：挂着它，调用方照旧用逻辑 key（`<prefix>v1/...`），这里换成 `<prefix>v2/<逐段密文>`；
+   * PUT 的内容 / 元数据加密，GET 回来的解密，List 回来的名字解密、按明文重排。逻辑根之外的 key 一律拒绝。
+   */
+  crypt?: S3Crypt;
+}
+
+export interface S3Crypt {
+  keys: DerivedKeys;
+  /** 调用方看到的根：`<prefix>v1/` */
+  logicalRoot: string;
+  /** 桶里真实的根：`<prefix>v2/`（这一段不加密） */
+  physicalRoot: string;
+}
+
+/**
+ * **开了加密之后不许有明文写**：本机有加密密钥 / 云端已经是加密格式时由 index.ts 打开。打开后没挂 `crypt` 的凭证 PUT 一律抛 ——
+ * 迁移读 v1 明文用的那份凭证只读 / 删，写不了。唯一的例外是 `putKeycheck`（明文名、内容里只有 keyId 和一段密文）。
+ */
+let encryptionRequired = false;
+export function setEncryptionRequired(on: boolean): void { encryptionRequired = on; }
+export function isEncryptionRequired(): boolean { return encryptionRequired; }
+
+function logicalRest(c: S3Crypt, key: string): string {
+  if (!key.startsWith(c.logicalRoot)) throw new S3CryptoError(`refusing to access a path outside the encrypted root while encryption is on: ${key}`);
+  return key.slice(c.logicalRoot.length);
+}
+
+/** 逻辑 key → 桶里的 key。超过 1024 字节抛（带上是哪个文件）。 */
+export function physicalKeyOf(c: S3Crypt, key: string): { physical: string; rest: string } {
+  const rest = logicalRest(c, key);
+  const physical = c.physicalRoot + encryptPath(c.keys, rest);
+  checkKeyLength(physical, key);
+  return { physical, rest };
+}
+
+/** 列表用的前缀：完整的段加密，最后那半段（没以 / 结尾的部分）留给解密后按明文过滤。 */
+function physicalListPrefix(c: S3Crypt, prefix: string): string {
+  if (c.logicalRoot.startsWith(prefix)) return c.physicalRoot;
+  const complete = logicalRest(c, prefix).split('/').slice(0, -1);
+  return c.physicalRoot + (complete.length ? `${complete.map((s) => encryptSegment(c.keys, s)).join('/')}/` : '');
+}
+
+/** 桶里的 key → 逻辑 key。keycheck / 根之外的 → null；解不开的 → 抛（不当明文用）。 */
+export function logicalKeyOf(c: S3Crypt, physical: string): string | null {
+  if (!physical.startsWith(c.physicalRoot)) return null;
+  const rest = physical.slice(c.physicalRoot.length);
+  if (!rest || rest === KEYCHECK_NAME) return null;
+  return c.logicalRoot + decryptPath(c.keys, rest);
+}
+
+/** CommonPrefixes 那种以 / 结尾的。 */
+function logicalPrefixOf(c: S3Crypt, physical: string): string | null {
+  if (!physical.startsWith(c.physicalRoot) || !physical.endsWith('/')) return null;
+  const rest = physical.slice(c.physicalRoot.length, -1);
+  return rest ? `${c.logicalRoot}${decryptPath(c.keys, rest)}/` : c.logicalRoot;
+}
+
+/**
+ * **唯一的加密入口**：挂着 `crypt` 的凭证，对象请求的 key 在这里换成密文名；PUT 的 body 在这里经 `encryptObject`、
+ * 元数据值经 `encryptMetaValue`、content-type 统一成 octet-stream（不泄漏是什么格式）。没挂 crypt、而加密已打开 → PUT 抛。
+ */
+function sealRequest(
+  creds: S3Creds, method: 'GET' | 'PUT' | 'HEAD' | 'DELETE', path: string, query: Record<string, string>, payload: Buffer, headers: Record<string, string>,
+): { path: string; payload: Buffer; headers: Record<string, string>; rest?: string } {
+  const c = creds.crypt;
+  if (!c) {
+    if (method === 'PUT' && encryptionRequired) throw new S3CryptoError(`refusing to upload unencrypted data while encryption is on: ${path.slice(1)}`);
+    return { path, payload, headers };
+  }
+  if (path === '/') {
+    /* List：前缀由各个 list 函数换成密文前缀；没换的（会列出明文区）直接拒绝 */
+    if (!String(query.prefix ?? '').startsWith(c.physicalRoot)) throw new S3CryptoError(`refusing to list outside the encrypted root: ${query.prefix}`);
+    return { path, payload, headers };
+  }
+  const { physical, rest } = physicalKeyOf(c, path.slice(1));
+  if (method !== 'PUT') return { path: `/${physical}`, payload, headers, rest };
+  const h: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk.startsWith('x-amz-meta-')) h[lk] = encryptMetaValue(c.keys, rest, lk.slice('x-amz-meta-'.length), v);
+    else if (lk === 'content-type') h[lk] = 'application/octet-stream';
+    else h[k] = v;
+  }
+  return { path: `/${physical}`, payload: encryptObject(c.keys, rest, payload), headers: h, rest };
+}
+
+/** GET 成功的响应：内容和元数据解密。解不开 → 抛（tag / keyId / magic 不对都算），绝不当明文用。 */
+function openResponse(c: S3Crypt, rest: string, r: RawResult): RawResult {
+  if (r.status < 200 || r.status >= 300) return r;
+  const headers: RawResult['headers'] = {};
+  for (const [k, v] of Object.entries(r.headers)) {
+    const lk = k.toLowerCase();
+    headers[lk] = lk.startsWith('x-amz-meta-') ? decryptMetaValue(c.keys, rest, lk.slice('x-amz-meta-'.length), String(Array.isArray(v) ? v[0] : v ?? '')) : v;
+  }
+  return { status: r.status, body: decryptObject(c.keys, rest, r.body), headers };
 }
 
 /** 这份凭证所属的那一轮同步被放弃了就抛（没挂 `live` 的凭证永远算数）。改本机文件 / 状态之前调。 */
@@ -165,6 +265,21 @@ async function request(
   extraHeaders: Record<string, string> = {},
   timeoutMs = 120_000,
 ): Promise<RawResult> {
+  const sealed = sealRequest(creds, method, path, query, payload, extraHeaders);
+  const r = await send(creds, method, sealed.path, query, sealed.payload, sealed.headers, timeoutMs);
+  return creds.crypt && sealed.rest !== undefined && method === 'GET' ? openResponse(creds.crypt, sealed.rest, r) : r;
+}
+
+/** 真正发出去（凭证过期重取一次）。**只有 `request` 和 `getKeycheck` / `putKeycheck` 调它** —— 别的地方直调就绕过了加密。 */
+async function send(
+  creds: S3Creds,
+  method: 'GET' | 'PUT' | 'HEAD' | 'DELETE',
+  path: string,
+  query: Record<string, string>,
+  payload: Buffer,
+  extraHeaders: Record<string, string> = {},
+  timeoutMs = 120_000,
+): Promise<RawResult> {
   checkLive(creds);
   const r = await requestOnce(creds, method, path, query, payload, extraHeaders, timeoutMs);
   checkLive(creds);
@@ -277,6 +392,23 @@ function check(r: RawResult, what: string): RawResult {
   throw new S3Error(r.status, code, tr('{what} failed ({status} {code})', { what, status: r.status, code }), hintFor(r.status, code, xml));
 }
 
+/** 加密根下那个明文名的 keycheck（`<prefix>v2/kirolex-keycheck.json`）。不存在 → null。 */
+export async function getKeycheck(creds: S3Creds, physicalRoot: string): Promise<Buffer | null> {
+  const key = `${physicalRoot}${KEYCHECK_NAME}`;
+  const r = await send(creds, 'GET', `/${key}`, {}, Buffer.alloc(0));
+  if (r.status === 404) return null;
+  return check(r, tr('Download {key}', { key })).body;
+}
+
+/** 写 keycheck（只在还没有时写，If-None-Match: *）。**唯一不经加密的 PUT**：内容只有 keyId 和一段 AES-GCM 密文。 */
+export async function putKeycheck(creds: S3Creds, physicalRoot: string, body: Buffer): Promise<'ok' | 'conflict'> {
+  const key = `${physicalRoot}${KEYCHECK_NAME}`;
+  const r = await send(creds, 'PUT', `/${key}`, {}, body, { 'content-type': 'application/json', 'if-none-match': '*' });
+  if (r.status === 412 || r.status === 409) return 'conflict';
+  check(r, tr('Upload {key}', { key }));
+  return 'ok';
+}
+
 export async function putObject(creds: S3Creds, key: string, body: Buffer, contentType = 'application/octet-stream'): Promise<void> {
   check(await request(creds, 'PUT', `/${key}`, {}, body, { 'content-type': contentType }), tr('Upload {key}', { key }));
 }
@@ -341,6 +473,20 @@ export async function deleteObjectVersion(creds: S3Creds, key: string, versionId
 }
 
 /**
+ * **按版本、按 ETag 条件删**（DELETE ?versionId= 带 If-Match）—— 删 v1 明文删 versionId=null 那版用：暂停版本控制的桶里新写会覆盖 null 版本，
+ * 先查再删之间被覆盖的话，条件对不上 → 412 → 'conflict'，新内容不会被删。存储不认条件删除 → 'unsupported'（调用方不许退回直接删）。
+ */
+export async function deleteObjectVersionIf(creds: S3Creds, key: string, versionId: string, etag: string): Promise<'ok' | 'conflict' | 'unsupported'> {
+  const r = await request(creds, 'DELETE', `/${key}`, { versionId }, Buffer.alloc(0), { 'if-match': etag });
+  if (r.status === 412) return 'conflict';
+  if (r.status === 404) return 'ok';
+  const code = parseS3ErrorCode(r.body.toString('utf-8'));
+  if (r.status === 501 || code === 'NotImplemented' || (r.status === 400 && /^Invalid(Argument|Request)$/.test(code))) return 'unsupported';
+  check(r, tr('Delete {key}', { key }));
+  return 'ok';
+}
+
+/**
  * 一个前缀下**所有有版本的 key**（包括当前是删除标记、普通列表里看不见的那些）—— 回收站彻底删除用：
  * 中途失败过的话，有的 key 只剩"删除标记 + 旧版本"，普通列表里没有它，不这样枚举就永远没人清。翻不完 → 抛。
  */
@@ -348,16 +494,18 @@ export async function listVersionedKeys(creds: S3Creds, prefix: string, maxPages
   const keys = new Set<string>();
   let keyMarker: string | undefined;
   let versionMarker: string | undefined;
+  const c = creds.crypt;
   for (let page = 0; page < maxPages; page++) {
-    const query: Record<string, string> = { versions: '', prefix };
+    const query: Record<string, string> = { versions: '', prefix: c ? physicalListPrefix(c, prefix) : prefix };
     if (keyMarker) query['key-marker'] = keyMarker;
     if (versionMarker) query['version-id-marker'] = versionMarker;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix })).body.toString('utf-8');
     for (const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
-      const k = unescapeXml((m[2].match(/<Key>([^<]*)<\/Key>/) || [])[1] || '');
-      if (k.startsWith(prefix)) keys.add(k);
+      const raw = unescapeXml((m[2].match(/<Key>([^<]*)<\/Key>/) || [])[1] || '');
+      const k = c ? logicalKeyOf(c, raw) : raw;
+      if (k && k.startsWith(prefix)) keys.add(k);
     }
-    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) return [...keys];
+    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) return c ? [...keys].sort(compareUtf8) : [...keys];
     keyMarker = (xml.match(/<NextKeyMarker>([^<]*)<\/NextKeyMarker>/) || [])[1];
     versionMarker = (xml.match(/<NextVersionIdMarker>([^<]*)<\/NextVersionIdMarker>/) || [])[1];
     if (!keyMarker) return [...keys];
@@ -370,21 +518,25 @@ export async function listVersionedKeys(creds: S3Creds, prefix: string, maxPages
  * 这一个 key 的所有版本和删除标记（\`isDeleteMarker\`），**从新到旧**（S3 ListObjectVersions 对同一个 key 就是这个顺序，
  * Version 和 DeleteMarker 按时间交错排在一起）。版本太多、翻页翻不完 → 抛（拿不准，调用方别删）。
  */
-export async function listObjectVersions(creds: S3Creds, key: string, maxPages = 20): Promise<Array<{ versionId: string; isLatest: boolean; lastModified: string; isDeleteMarker?: boolean }>> {
-  const out: Array<{ versionId: string; isLatest: boolean; lastModified: string; isDeleteMarker?: boolean }> = [];
+export async function listObjectVersions(creds: S3Creds, key: string, maxPages = 20): Promise<Array<{ versionId: string; isLatest: boolean; lastModified: string; isDeleteMarker?: boolean; etag?: string }>> {
+  const out: Array<{ versionId: string; isLatest: boolean; lastModified: string; isDeleteMarker?: boolean; etag?: string }> = [];
   let keyMarker: string | undefined;
   let versionMarker: string | undefined;
+  /* 加密时按密文名整条匹配（同一个明文名永远是同一个密文名） */
+  const want = creds.crypt ? physicalKeyOf(creds.crypt, key).physical : key;
   for (let page = 0; page < maxPages; page++) {
-    const query: Record<string, string> = { versions: '', prefix: key };
+    const query: Record<string, string> = { versions: '', prefix: want };
     if (keyMarker) query['key-marker'] = keyMarker;
     if (versionMarker) query['version-id-marker'] = versionMarker;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix: key })).body.toString('utf-8');
     for (const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
       const block = m[2];
-      if (unescapeXml((block.match(/<Key>([^<]*)<\/Key>/) || [])[1] || '') !== key) continue;   // 前缀碰巧相同的别的 key
+      if (unescapeXml((block.match(/<Key>([^<]*)<\/Key>/) || [])[1] || '') !== want) continue;   // 前缀碰巧相同的别的 key
       out.push({
         versionId: (block.match(/<VersionId>([^<]*)<\/VersionId>/) || [])[1] || '',
         isLatest: /<IsLatest>true<\/IsLatest>/.test(block),
+        /* 版本的 ETag（删除标记没有）—— 删 v1 明文时用它核对「最新那版就是迁移过的那版」 */
+        ...(/<ETag>/.test(block) ? { etag: unescapeXml((block.match(/<ETag>([^<]*)<\/ETag>/) || [])[1] || '') } : null),
         lastModified: (block.match(/<LastModified>([^<]*)<\/LastModified>/) || [])[1] || '',
         ...(m[1] === 'DeleteMarker' ? { isDeleteMarker: true } : null),
       });
@@ -446,6 +598,24 @@ export async function putObjectMeta(
   return 'ok';
 }
 
+/**
+ * 同 `putObjectMeta` 的条件写，成功时带回这次写入的 ETag —— 加密迁移清理「自己刚传坏的那份」时只按这个 ETag 条件删，
+ * 别的电脑在这期间更新过的版本删不到。
+ */
+export async function putObjectMetaIfEtag(
+  creds: S3Creds, key: string, body: Buffer, contentType: string, meta: Record<string, string>,
+  cond: { ifMatch: string } | { ifNoneMatch: '*' },
+): Promise<{ ok: true; etag: string } | { ok: false }> {
+  const h: Record<string, string> = { 'content-type': contentType };
+  for (const [k, v] of Object.entries(meta)) h[`x-amz-meta-${k.toLowerCase()}`] = v;
+  if ('ifMatch' in cond) h['if-match'] = cond.ifMatch; else h['if-none-match'] = '*';
+  const r = await request(creds, 'PUT', `/${key}`, {}, body, h);
+  if (r.status === 412 || r.status === 409) return { ok: false };
+  const ok = check(r, tr('Upload {key}', { key }));
+  const etag = ok.headers.etag;
+  return { ok: true, etag: String(Array.isArray(etag) ? etag[0] : etag || '') };
+}
+
 /** 下载并带回 ETag 和自定义元数据（`x-amz-meta-*`，键去掉前缀、小写）。不存在 → null。 */
 export async function getObjectMeta(creds: S3Creds, key: string): Promise<{ body: Buffer; etag: string; meta: Record<string, string> } | null> {
   const r = await request(creds, 'GET', `/${key}`, {}, Buffer.alloc(0));
@@ -465,19 +635,27 @@ export interface S3Entry { key: string; size: number; lastModified: string; /** 
 export async function listObjects(creds: S3Creds, prefix: string, startAfter?: string): Promise<S3Entry[]> {
   const out: S3Entry[] = [];
   let token: string | undefined;
+  const c = creds.crypt;
   do {
-    const query: Record<string, string> = { 'list-type': '2', prefix };
-    /* 会话增量同步：只列某台设备上次读到的那块之后的（sessionLogSync.pullSession） */
-    if (startAfter && !token) query['start-after'] = startAfter;
+    const query: Record<string, string> = { 'list-type': '2', prefix: c ? physicalListPrefix(c, prefix) : prefix };
+    /*
+      会话增量同步：只列某台设备上次读到的那块之后的（sessionLogSync.pullSession）。
+      加密时密文名的顺序和明文无关：整个目录列回来、解密后按明文过滤 / 排序。
+    */
+    if (startAfter && !token && !c) query['start-after'] = startAfter;
     if (token) query['continuation-token'] = token;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix })).body.toString('utf-8');
     for (const m of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
       const block = m[1];
-      const key = (block.match(/<Key>([^<]*)<\/Key>/) || [])[1];
+      const raw = (block.match(/<Key>([^<]*)<\/Key>/) || [])[1];
+      if (!raw) continue;
+      const key = c ? logicalKeyOf(c, unescapeXml(raw)) : unescapeXml(raw);   // S3 把 & < > 等写成实体，原样用就下载不到
       if (!key) continue;
+      if (c && (!key.startsWith(prefix) || (startAfter && compareUtf8(key, startAfter) <= 0))) continue;
+      const size = Number((block.match(/<Size>(\d+)<\/Size>/) || [, '0'])[1]);
       out.push({
         key,
-        size: Number((block.match(/<Size>(\d+)<\/Size>/) || [, '0'])[1]),
+        size: c ? Math.max(0, size - OBJECT_OVERHEAD) : size,
         lastModified: (block.match(/<LastModified>([^<]*)<\/LastModified>/) || [, ''])[1],
         etag: ((block.match(/<ETag>([^<]*)<\/ETag>/) || [, ''])[1] || '').replace(/&quot;/g, '"') || undefined,
       });
@@ -485,7 +663,8 @@ export async function listObjects(creds: S3Creds, prefix: string, startAfter?: s
     const truncated = /<IsTruncated>true<\/IsTruncated>/.test(xml);
     token = truncated ? (xml.match(/<NextContinuationToken>([^<]*)<\/NextContinuationToken>/) || [])[1] : undefined;
   } while (token);
-  return out;
+  /* 解密后按明文重排（S3 的序是 UTF-8 字节序），不依赖桶返回的密文顺序 */
+  return c ? out.sort((a, b) => compareUtf8(a.key, b.key)) : out;
 }
 
 /** ListObjectsV2 带 delimiter 的那一页里的 CommonPrefixes。 */
@@ -499,26 +678,31 @@ const unescapeXml = (s: string): string => s.replace(/&lt;/g, '<').replace(/&gt;
 export async function listCommonPrefixes(creds: S3Creds, prefix: string): Promise<string[]> {
   const out: string[] = [];
   let token: string | undefined;
+  const c = creds.crypt;
   do {
-    const query: Record<string, string> = { 'list-type': '2', prefix, delimiter: '/' };
+    const query: Record<string, string> = { 'list-type': '2', prefix: c ? physicalListPrefix(c, prefix) : prefix, delimiter: '/' };
     if (token) query['continuation-token'] = token;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix })).body.toString('utf-8');
-    out.push(...parseCommonPrefixes(xml));
+    for (const p of parseCommonPrefixes(xml)) {
+      const lp = c ? logicalPrefixOf(c, p) : p;
+      if (lp && (!c || lp.startsWith(prefix))) out.push(lp);
+    }
     const truncated = /<IsTruncated>true<\/IsTruncated>/.test(xml);
     token = truncated ? (xml.match(/<NextContinuationToken>([^<]*)<\/NextContinuationToken>/) || [])[1] : undefined;
   } while (token);
-  return out;
+  return c ? out.sort(compareUtf8) : out;
 }
 
 /**
  * ListObjectVersions 的一页：最新版本里有没有活的对象、最新的 delete marker 是什么时候打的。
  * 只看 `IsLatest`：一个 key 删了又传回来，它的旧 delete marker 不算数。
  */
-export function parseVersionsPage(xml: string): { live: boolean; latestMarkerAt: number } {
+export function parseVersionsPage(xml: string, keep?: (key: string) => boolean): { live: boolean; latestMarkerAt: number } {
   let live = false;
   let latestMarkerAt = 0;
   for (const m of xml.matchAll(/<(Version|DeleteMarker)>([\s\S]*?)<\/\1>/g)) {
     if (!/<IsLatest>true<\/IsLatest>/.test(m[2])) continue;
+    if (keep && !keep(unescapeXml((m[2].match(/<Key>([^<]*)<\/Key>/) || [])[1] || ''))) continue;
     if (m[1] === 'Version') { live = true; continue; }
     const t = Date.parse((m[2].match(/<LastModified>([^<]*)<\/LastModified>/) || [])[1] || '');
     if (Number.isFinite(t)) latestMarkerAt = Math.max(latestMarkerAt, t);
@@ -535,12 +719,14 @@ export async function prefixDeletedAt(creds: S3Creds, prefix: string, maxPages =
   let keyMarker: string | undefined;
   let versionMarker: string | undefined;
   let latestMarkerAt = 0;
+  const c = creds.crypt;
+  const keep = c ? (raw: string) => (logicalKeyOf(c, raw) || '').startsWith(prefix) : undefined;
   for (let page = 0; page < maxPages; page++) {
-    const query: Record<string, string> = { versions: '', prefix };
+    const query: Record<string, string> = { versions: '', prefix: c ? physicalListPrefix(c, prefix) : prefix };
     if (keyMarker) query['key-marker'] = keyMarker;
     if (versionMarker) query['version-id-marker'] = versionMarker;
     const xml = check(await request(creds, 'GET', '/', query, Buffer.alloc(0)), tr('List {prefix}', { prefix })).body.toString('utf-8');
-    const p = parseVersionsPage(xml);
+    const p = parseVersionsPage(xml, keep);
     if (p.live) return 'live';
     latestMarkerAt = Math.max(latestMarkerAt, p.latestMarkerAt);
     if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) return latestMarkerAt || null;
