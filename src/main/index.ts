@@ -25031,6 +25031,8 @@ const extMcpAccess: ExtMcpAccess = {
   /* 还在流式生成、没落盘的回答（整轮结束才由 flushAssistant 写进 transcript、同时清空）—— waitReply 超时时带上它 */
   liveReply: (id) => sessionClients.get(id)?.assistantBuf || '',
   log: (msg) => logger.info('ext-mcp', msg),
+  /* 内置 4 个之外的工具注册表（GET /ext-mcp/tools 列出、POST /ext-mcp/call 分派）：标准版没有，advanced 往这里加 */
+  tools: [],
 };
 const KIROLEX_MCP_BIN = path.join(os.homedir(), '.kirolex', 'bin');
 const KIROLEX_MCP_CONFIG = path.join(os.homedir(), '.kirolex', 'kirolex-mcp.json');

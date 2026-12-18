@@ -66,8 +66,9 @@ import { contextWindow } from './contentSearch.ts';
 import { parseSince } from './sessionCalls.ts';
 import {
   EXT_LIST_MAX, checkExtSendArgs, extMcpHeader, waitForExtReply,
-  type ExtApp, type ExtSessionSummary, type ExtWaitOutcome,
+  type ExtApp, type ExtMcpExtraTool, type ExtSessionSummary, type ExtWaitOutcome,
 } from './extMcp.ts';
+import { EXT_MCP_TOOLS } from './extMcpTools.ts';
 
 export const CONTROL_FILE = path.join(os.homedir(), '.kirolex', 'control.json');
 export const QUIT_POLL_MS = 1000;
@@ -267,6 +268,8 @@ export interface ExtMcpAccess {
   /** 等回复时多久看一次（测试调小） */
   pollMs?: number;
   newCallId?: () => string;
+  /** 内置 4 个之外的工具（`GET /ext-mcp/tools` 列出、`POST /ext-mcp/call` 分派）；不给 = 没有 */
+  tools?: ExtMcpExtraTool[];
 }
 
 export interface ControlServerOptions extends QuitCoordinatorOptions {
@@ -538,6 +541,7 @@ function countParam(raw: string | null, def: number, max: number): number {
  */
 async function handleExtMcp(req: http.IncomingMessage, res: http.ServerResponse, u: URL, access: ExtMcpAccess): Promise<boolean> {
   const method = req.method || 'GET';
+  if (u.pathname === '/ext-mcp/tools' || u.pathname === '/ext-mcp/call') return handleExtMcpTools(req, res, u, access);
   const m = EXT_SESSION_ROUTE_RE.exec(u.pathname);
   const route = u.pathname === '/ext-mcp/sessions' ? 'list' : u.pathname === '/ext-mcp/search' ? 'search' : m ? m[2] : null;
   if (!route) return false;
@@ -640,6 +644,71 @@ async function handleExtMcp(req: http.IncomingMessage, res: http.ServerResponse,
   }, { id, callId, since: sentAt, timeoutSec: a.timeoutSec, ...(access.pollMs ? { pollMs: access.pollMs } : {}) });
   log(id, `${r.routed} wait=${outcome.status} ${meta}`);
   if (!gone) send(res, 200, { ok: true, messageId: r.messageId, routed: r.routed, wait: outcome });
+  return true;
+}
+
+const EXT_BUILTIN_NAMES = new Set(EXT_MCP_TOOLS.map((t) => t.name));
+
+/** 注册表里能用的工具（和内置重名的忽略，同名只取第一个） */
+function extraTools(access: ExtMcpAccess): ExtMcpExtraTool[] {
+  const seen = new Set<string>();
+  return (access.tools ?? []).filter((t) => {
+    const name = t?.def?.name;
+    if (typeof name !== 'string' || !name || EXT_BUILTIN_NAMES.has(name) || seen.has(name)) return false;
+    seen.add(name);
+    return true;
+  });
+}
+
+/**
+ * 工具清单和扩展工具分派（kirolex-mcp 的 tools/list 和不认识的 tools/call）。同样要 token、同样受读开关约束。
+ *   - `GET  /ext-mcp/tools` → `{ok, app, tools}`：内置 4 个（发开关关着时不含 send_to_session）+ 注册表里开关开着的
+ *   - `POST /ext-mcp/call` `{name, arguments}` → `{ok, text, isError?}`：没注册 = isError「这个版本的 KiroLex 不支持 <name>」；
+ *     工具自己的开关关着 = isError + 它的 disabledHint
+ */
+async function handleExtMcpTools(req: http.IncomingMessage, res: http.ServerResponse, u: URL, access: ExtMcpAccess): Promise<boolean> {
+  const method = req.method || 'GET';
+  const isList = u.pathname === '/ext-mcp/tools';
+  if (method !== (isList ? 'GET' : 'POST')) return false;
+  const log = (tool: string, result: string) => { try { access.log(`tool=${tool} session=- -> ${result}`); } catch { /* 日志不挡 */ } };
+  const on = (f: () => boolean) => { try { return f(); } catch { return false; } };
+  if (!on(access.readEnabled)) { log(isList ? 'tools/list' : 'call', '403 read-disabled'); send(res, 403, { ok: false, error: 'read-disabled' }); return true; }
+
+  if (isList) {
+    const send_ = on(access.sendEnabled);
+    const tools = [
+      ...EXT_MCP_TOOLS.filter((t) => send_ || t.name !== 'send_to_session'),
+      ...extraTools(access).filter((t) => !t.enabled || on(t.enabled)).map((t) => t.def),
+    ];
+    log('tools/list', String(tools.length));
+    send(res, 200, { ok: true, app: access.app(), tools });
+    return true;
+  }
+
+  const raw = await readBody(req);
+  if (raw === null) { log('call', '413 too-large'); send(res, 413, { ok: false, error: 'too-large' }); return true; }
+  let body: any = null;
+  try { body = JSON.parse(raw); } catch { body = null; }
+  const name = typeof body?.name === 'string' ? body.name : '';
+  const args = body?.arguments;
+  if (!name || (args !== undefined && (args === null || typeof args !== 'object' || Array.isArray(args)))) {
+    log('call', '400 bad-json'); send(res, 400, { ok: false, error: 'bad-json' }); return true;
+  }
+  const tool = extraTools(access).find((t) => t.def.name === name);
+  if (!tool) {
+    log(name.slice(0, 80), 'unsupported');
+    send(res, 200, { ok: true, isError: true, text: `这个版本的 KiroLex 不支持 ${name}。` });
+    return true;
+  }
+  if (tool.enabled && !on(tool.enabled)) {
+    log(name, 'disabled');
+    send(res, 200, { ok: true, isError: true, text: tool.disabledHint || `KiroLex 里 ${name} 的开关没开。` });
+    return true;
+  }
+  let out: { text: string; isError?: boolean };
+  try { out = await tool.call(args ?? {}); } catch (err: any) { out = { text: `${name} 出错：${String(err?.message || err)}`, isError: true }; }
+  log(name, out.isError ? 'error' : 'ok');
+  send(res, 200, { ok: true, text: String(out?.text ?? ''), ...(out?.isError ? { isError: true } : {}) });
   return true;
 }
 

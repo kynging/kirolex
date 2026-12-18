@@ -319,6 +319,132 @@ describe('kirolex-mcp：KiroLex 没在运行', () => {
   });
 });
 
+describe('kirolex-mcp：工具清单由正在运行的 KiroLex 提供（/ext-mcp/tools、/ext-mcp/call）', () => {
+  let home = '';
+  let srv: ControlServer;
+  let fake: ReturnType<typeof fakeSessions>;
+  let client: ReturnType<typeof mcpClient>;
+  const extra = { on: false };
+  const calls: Array<Record<string, unknown>> = [];
+  const BUILTIN = ['list_sessions', 'read_session', 'search_sessions', 'send_to_session'];
+
+  before(async () => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'kirolex-mcp-tools-'));
+    fake = fakeSessions();
+    fake.access.tools = [
+      {
+        def: { name: 'start_flow', description: '假的扩展工具', inputSchema: { type: 'object', properties: { flow: { type: 'string' } } } },
+        call: async (args) => { calls.push(args); return { text: `started ${String(args.flow)}` }; },
+      },
+      {
+        def: { name: 'gated_tool', description: '有自己开关的扩展工具', inputSchema: { type: 'object', properties: {} } },
+        enabled: () => extra.on,
+        disabledHint: '请打开「gated 开关」',
+        call: async () => ({ text: 'gated ok' }),
+      },
+      // 和内置重名：忽略，不会重复出现、也不会顶掉内置的
+      { def: { name: 'list_sessions', description: '冒名', inputSchema: { type: 'object' } }, call: async () => ({ text: 'fake' }) },
+    ];
+    srv = await createControlServer({ onQuit: () => {}, file: path.join(home, '.kirolex', 'control.json'), extMcp: fake.access });
+    client = mcpClient(home);
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  });
+  after(async () => {
+    await client.close();
+    await srv.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  const names = async () => ((await client.request('tools/list')).result.tools as Array<{ name: string }>).map((t) => t.name);
+
+  test('读开关关着（/ext-mcp/tools 回 403）→ 退回内置的 4 个', async () => {
+    fake.flags.read = false; fake.flags.send = false;
+    assert.deepEqual((await names()).sort(), [...BUILTIN].sort());
+  });
+
+  test('只开读：清单来自 KiroLex —— 不含 send_to_session、含注册的扩展工具、不含开关关着的扩展工具、重名的不重复', async () => {
+    fake.flags.read = true; fake.flags.send = false; extra.on = false;
+    const list = await names();
+    assert.deepEqual(list, ['list_sessions', 'read_session', 'search_sessions', 'start_flow']);
+    const desc = ((await client.request('tools/list')).result.tools as Array<{ name: string; description: string }>).find((t) => t.name === 'list_sessions')!.description;
+    assert.notEqual(desc, '冒名');
+  });
+
+  test('读 + 发都开、扩展工具开关开：都列出来', async () => {
+    fake.flags.read = true; fake.flags.send = true; extra.on = true;
+    assert.deepEqual(await names(), [...BUILTIN, 'start_flow', 'gated_tool']);
+  });
+
+  test('不认识的工具名转发 /ext-mcp/call：注册了的由主进程执行，参数原样带过去', async () => {
+    fake.flags.read = true;
+    const r = await client.callTool('start_flow', { flow: 'weekly' });
+    assert.equal(r.isError, undefined);
+    assert.equal(r.content[0].text, 'started weekly');
+    assert.deepEqual(calls.at(-1), { flow: 'weekly' });
+    assert.ok(fake.logs.some((l) => l === 'tool=start_flow session=- -> ok'));
+  });
+
+  test('主进程没注册的工具 → isError「这个版本的 KiroLex 不支持 <name>」', async () => {
+    fake.flags.read = true;
+    const r = await client.callTool('no_such_tool', {});
+    assert.equal(r.isError, true);
+    assert.equal(r.content[0].text, '这个版本的 KiroLex 不支持 no_such_tool。');
+  });
+
+  test('扩展工具自己的开关关着 → isError + 它的提示；读开关关着 → 回读开关的提示', async () => {
+    fake.flags.read = true; extra.on = false;
+    const g = await client.callTool('gated_tool', {});
+    assert.equal(g.isError, true);
+    assert.match(g.content[0].text, /gated 开关/);
+    fake.flags.read = false;
+    const r = await client.callTool('start_flow', { flow: 'x' });
+    assert.equal(r.isError, true);
+    assert.match(r.content[0].text, /允许外部 MCP 客户端读取会话/);
+  });
+
+  test('HTTP：/ext-mcp/tools、/ext-mcp/call 要 token；坏请求体 400', async () => {
+    fake.flags.read = true;
+    const base = `http://127.0.0.1:${srv.port}`;
+    assert.equal((await fetch(`${base}/ext-mcp/tools`)).status, 401);
+    assert.equal((await fetch(`${base}/ext-mcp/call`, { method: 'POST', body: '{}' })).status, 401);
+    const auth = { Authorization: `Bearer ${srv.token}` };
+    const bad = await fetch(`${base}/ext-mcp/call`, { method: 'POST', headers: auth, body: JSON.stringify({ name: 'start_flow', arguments: [1] }) });
+    assert.equal(bad.status, 400);
+    const j = await (await fetch(`${base}/ext-mcp/call`, { method: 'POST', headers: auth, body: JSON.stringify({ name: 'nope' }) })).json();
+    assert.deepEqual(j, { ok: true, isError: true, text: '这个版本的 KiroLex 不支持 nope。' });
+  });
+
+  test('旧版 KiroLex（没有 /ext-mcp/tools、/ext-mcp/call）：清单退回内置 4 个，不认识的工具回「不支持」', async () => {
+    const oldHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kirolex-mcp-old-'));
+    const old = await createControlServer({ onQuit: () => {}, file: path.join(oldHome, '.kirolex', 'control.json') });
+    const c = mcpClient(oldHome);
+    try {
+      assert.deepEqual(((await c.request('tools/list')).result.tools as Array<{ name: string }>).map((t) => t.name).sort(), [...BUILTIN].sort());
+      const r = await c.callTool('start_flow', {});
+      assert.equal(r.isError, true);
+      assert.match(r.content[0].text, /不支持 start_flow/);
+    } finally {
+      await c.close();
+      await old.close();
+      fs.rmSync(oldHome, { recursive: true, force: true });
+    }
+  });
+
+  test('KiroLex 没在运行：清单退回内置 4 个，不认识的工具回「KiroLex 未运行」', async () => {
+    const offHome = fs.mkdtempSync(path.join(os.tmpdir(), 'kirolex-mcp-off2-'));
+    const c = mcpClient(offHome);
+    try {
+      assert.deepEqual(((await c.request('tools/list')).result.tools as Array<{ name: string }>).map((t) => t.name).sort(), [...BUILTIN].sort());
+      const r = await c.callTool('start_flow', {});
+      assert.equal(r.isError, true);
+      assert.match(r.content[0].text, /KiroLex 未运行/);
+    } finally {
+      await c.close();
+      fs.rmSync(offHome, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('extMcp 纯逻辑', () => {
   test('来源标记：和会话之间调用同一种格式，界面拆得出「📨 来自 Quick（外部 MCP）」标签；认得出是外部来源', () => {
     const text = `${extMcpHeader('abc123', true)}\n正文`;

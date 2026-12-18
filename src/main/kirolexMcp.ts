@@ -13,6 +13,8 @@
  * **只用 node 内置模块，仓库里只 import 纯数据的 extMcpTools.ts** —— 两份会一起被拷到 ~/.kirolex/bin/ 去跑。
  * Windows 上 Quick 里填的是系统的 cmd.exe + 启动入口 kirolex-mcp.cmd（便携版每次解压的位置可能不同，见 extMcp.ts windowsLauncher）。
  * 协议：MCP stdio（每行一条 JSON-RPC 2.0）。只实现 initialize / ping / tools/list / tools/call。
+ * 工具清单由正在运行的 KiroLex 决定（`GET /ext-mcp/tools`，标准版 / advanced 各列各的），连不上 / 出错时退回内置的 4 个；
+ * 内置 4 个走各自的路由，不认识的工具名一律转发 `POST /ext-mcp/call`，由 KiroLex 决定支持与否。
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -169,9 +171,24 @@ async function runTool(name: string, args: any): Promise<string> {
       } as Record<string, string>)[w.status] || '';
       return JSON.stringify({ status: w.status, routed: j.routed, messageId: j.messageId, reply: w.reply, note }, null, 1);
     }
-    default:
-      throw new ToolError(`没有这个工具：${name}`);
+    default: {
+      const r = await call('POST', '/ext-mcp/call', { name, arguments: args && typeof args === 'object' && !Array.isArray(args) ? args : {} });
+      /* 还没有 /ext-mcp/call 的旧版 KiroLex */
+      if (r.status === 404 && r.json?.error === 'not found') throw new ToolError(`这个版本的 KiroLex 不支持 ${name}。`);
+      const j = ok(r);
+      if (j.isError) throw new ToolError(String(j.text || `这个版本的 KiroLex 不支持 ${name}。`));
+      return String(j.text ?? '');
+    }
   }
+}
+
+/** 工具清单：问正在运行的 KiroLex；没运行 / 开关关着 / 旧版 / 出错 → 内置的 4 个 */
+async function listTools(): Promise<unknown[]> {
+  try {
+    const r = await call('GET', '/ext-mcp/tools', undefined, 5_000);
+    if (r.status === 200 && r.json?.ok && Array.isArray(r.json.tools)) return r.json.tools;
+  } catch { /* 退回内置 */ }
+  return TOOLS;
 }
 
 /* ───────────────────────── MCP stdio ───────────────────────── */
@@ -196,10 +213,10 @@ async function handle(msg: any): Promise<void> {
       });
     }
     case 'ping': return reply({});
-    case 'tools/list': return reply({ tools: TOOLS });
+    case 'tools/list': return reply({ tools: await listTools() });
     case 'tools/call': {
       const name = String(msg.params?.name || '');
-      if (!TOOLS.some((x) => x.name === name)) return fail(-32602, `Unknown tool: ${name}`);
+      if (!name) return fail(-32602, 'Unknown tool: ');
       try {
         const text = await runTool(name, msg.params?.arguments ?? {});
         return reply({ content: [{ type: 'text', text }] });

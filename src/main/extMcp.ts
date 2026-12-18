@@ -64,6 +64,24 @@ export interface ExtSessionSummary {
   advancedFlow?: boolean;
 }
 
+/* ───────────────────────── 扩展工具注册表 ───────────────────────── */
+
+/**
+ * 内置 4 个之外、由正在运行的 KiroLex 提供的工具（`GET /ext-mcp/tools` 列出、`POST /ext-mcp/call` 分派）。
+ * 标准版这一版不注册任何工具；advanced 往 `ExtMcpAccess.tools` 里加（如从 Quick 发起 flow run）。
+ * 和内置工具重名的忽略（内置的走原路由）。
+ */
+export interface ExtMcpExtraTool {
+  /** MCP `tools/list` 里的一项 */
+  def: { name: string; description: string; inputSchema: Record<string, unknown> };
+  /** 这个工具自己的开关（在「读取会话」开关之上）；不给 = 读开关开着就可用。关着时不出现在清单里、调用回 isError */
+  enabled?: () => boolean;
+  /** 开关关着时给模型 / 用户看的话（说怎么打开） */
+  disabledHint?: string;
+  /** 返回给模型的文字；抛错 = isError */
+  call: (args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+}
+
 /* ───────────────────────── 参数 ───────────────────────── */
 
 export type ExtSendArgs = { text: string; mode: ControlSendMode; waitReply: boolean; timeoutSec: number };
