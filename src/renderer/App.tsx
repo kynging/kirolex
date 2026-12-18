@@ -86,8 +86,8 @@ import { cleanIpcError } from './sessionRequestStatus.ts';
 import type { ContentSearchRequest, ContentSearchReply, IndexProgressView, SearchContextReply } from './contentSearch.ts';
 import { requestReveal } from './contentSearch';
 import { budgetAlertText } from './usageView';
-import { OutputsPanel } from './components/OutputsPanel';
-import { EMPTY_OUTPUTS, OUTPUTS_CLOSED_KEY, outputsCount, outputsTabVisible, parseClosed, serializeClosed, showOutputsButton, withFlag, type OutputsList } from './outputsView';
+import { OutputsPopover } from './components/OutputsPopover';
+import { EMPTY_OUTPUTS, outputsCount, showOutputsButton, type OutputsList } from './outputsView';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
 const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
@@ -845,7 +845,7 @@ export interface Settings {
   restoreUiState?: boolean;
   /** 按引擎区分强调色（Kiro 紫 / Claude Code 橙 / Codex 青绿，只用在几个小元素上，见 `engineTheme.ts`）。默认开；关 = 统一强调色。 */
   engineAccents?: boolean;
-  /** 右侧预览栏的「📦 产出」标签和聊天区标题栏的「📦 N」按钮（OutputsPanel.tsx）。默认开；关 = 两个都不出现。 */
+  /** 聊天区的「📦 N」胶囊和它弹出的产出浮层（OutputsPopover.tsx）。默认开；关 = 胶囊不出现。 */
   showOutputs?: boolean;
   /** Auto-fold 💭 thinking segments once thinking finishes (default on). */
   autoFoldThinking: boolean;
@@ -1696,11 +1696,8 @@ const App: React.FC = () => {
   const [activeTabBySession, setActiveTabBySession] = useState<Record<string, string>>({});
   const fileTabs = useMemo(() => tabsForSession(allFileTabs, currentSessionId), [allFileTabs, currentSessionId]);
   const activeFileTabId = activeTabOf(allFileTabs, activeTabBySession, currentSessionId);
-  /** 这条会话的预览栏此刻显示的是「📦 产出」列表（点 📦 / 点那个标签打开；点文件标签、开文件就切回文件） */
-  const [outputsActiveBy, setOutputsActiveBy] = useState<Record<string, true>>({});
   const setActiveTabFor = useCallback((key: string, id: string | null) => {
     setActiveTabBySession((prev) => withActive(prev, key, id));
-    if (id !== null) setOutputsActiveBy((prev) => withFlag(prev, key, false));
   }, []);
   /** 切当前会话的标签（点标签、⌘1..9） */
   const setActiveFileTabId = useCallback((id: string | null) => setActiveTabFor(tabKeyOf(currentSessionId), id), [currentSessionId, setActiveTabFor]);
@@ -2752,7 +2749,6 @@ const App: React.FC = () => {
     for (const id of r.dropped) delete fileScrollRef.current[id];
     setFileTabs((prev) => dropSessionsTabs(prev, {}, sessionIds).tabs);
     setActiveTabBySession((prev) => dropSessionsTabs([], prev, sessionIds).active);
-    setOutputsActiveBy((prev) => sessionIds.reduce((m, sid) => withFlag(m, tabKeyOf(sid), false), prev));
     setLoadingBySession((prev) => {
       const keys = sessionIds.map(tabKeyOf).filter((k) => k in prev);
       if (!keys.length) return prev;
@@ -5195,17 +5191,15 @@ const App: React.FC = () => {
   const [fileViewerHidden, setFileViewerHidden] = useState(() => restoreGet('kirolex-fileviewer-hidden') === '1');
   useEffect(() => { restoreSet('kirolex-fileviewer-hidden', fileViewerHidden ? '1' : null); }, [fileViewerHidden]);
   /*
-    **「📦 产出」**（OutputsPanel.tsx / outputsView.ts，列表由主进程 sessionOutputs.ts 算）：预览栏最左边固定一个标签，
-    按会话列出这条会话的关键产出；聊天区标题栏「📦 N」打开它。屏上的会话（当前 + 分屏里的）各取一份，outputs.json 一变就重取。
-    标签关掉（✕）按会话记在 ui-state 里，再点 📦 重新出来；设置「其他功能」里关掉「显示 📦 产出」= 按钮和标签都不出现。
+    **「📦 产出」**（OutputsPopover.tsx / OutputsPanel.tsx / outputsView.ts，列表由主进程 sessionOutputs.ts 算）：聊天区「📦 N」胶囊
+    （分屏在标题栏、单格浮在聊天区右上角），点了在胶囊下方弹出这条会话的关键产出浮层。预览栏里不占标签（2026-12-18：「只有 1 个产出也要多占一个标签，没必要」）。
+    屏上的会话（当前 + 分屏里的）各取一份，outputs.json 一变就重取。设置「其他功能」里关掉「显示 📦 产出」= 胶囊不出现。
   */
   const outputsEnabled = settings.showOutputs !== false;
   const [outputsBySession, setOutputsBySession] = useState<Record<string, OutputsList>>({});
-  const [outputsClosed, setOutputsClosed] = useState<Record<string, true>>(() => parseClosed(uiGet(OUTPUTS_CLOSED_KEY)));
-  useEffect(() => {
-    const raw = serializeClosed(outputsClosed);
-    if (raw) uiSet(OUTPUTS_CLOSED_KEY, raw); else uiRemove(OUTPUTS_CLOSED_KEY);
-  }, [outputsClosed]);
+  /** 弹着浮层的那条会话和它的胶囊位置（同一时刻最多一个） */
+  const [outputsPop, setOutputsPop] = useState<{ sid: string; anchor: { left: number; right: number; top: number; bottom: number } } | null>(null);
+  const closeOutputsPop = useCallback(() => setOutputsPop(null), []);
   const outputsSessions = useMemo(
     () => [...new Set([currentSessionId, ...panes].filter((x): x is string => !!x && !x.startsWith('pending_')))],
     [currentSessionId, panes],
@@ -5227,12 +5221,6 @@ const App: React.FC = () => {
       if (outputsSessionsRef.current.includes(sessionId)) loadOutputs(sessionId);
     });
   }, [outputsEnabled, loadOutputs]);
-  const outputsKey = tabKeyOf(currentSessionId);
-  const outputsList = currentSessionId ? outputsBySession[currentSessionId] : undefined;
-  const outputsTab = outputsTabVisible(outputsList, outputsEnabled, !!outputsClosed[outputsKey]);
-  const outputsActive = outputsTab && !!outputsActiveBy[outputsKey];
-  /** 预览栏有没有东西可显示：文件标签（含读取中），或者正显示着产出列表 */
-  const previewHasContent = !!(fileViewerLoading || fileViewer) || outputsActive;
   const [winWidth, setWinWidth] = useState(() => window.innerWidth);
   useEffect(() => {
     const onResize = () => setWinWidth(window.innerWidth);
@@ -5249,7 +5237,7 @@ const App: React.FC = () => {
     winWidth,
     sidebarWidth,
     sidebarCollapsed,
-    previewOpen: previewHasContent && !fileViewerHidden,
+    previewOpen: !!(fileViewerLoading || fileViewer) && !fileViewerHidden,
     previewWidth: FILE_PANEL_MIN,
     pinnedSidebar: panelPins.sidebarAt === winWidth,
     pinnedPreview: panelPins.previewAt === winWidth,
@@ -5387,20 +5375,7 @@ const App: React.FC = () => {
   }, []);
 
 
-  /** 点 📦：这条会话的产出标签重新出来并切过去，预览栏放出来（和你亲手点开预览栏一样，窗口窄也不让位） */
-  const openOutputsFor = (sid: string) => {
-    setOutputsClosed((prev) => withFlag(prev, sid, false));
-    setOutputsActiveBy((prev) => withFlag(prev, sid, true));
-    setFileViewerHidden(false);
-    setPanelPins((p) => ({ ...p, previewAt: winWidth }));
-    loadOutputs(sid);
-  };
-  /** 标签上的 ✕：这条会话不再显示产出标签（落盘），再点 📦 重新出来 */
-  const closeOutputsTab = (sid: string) => {
-    setOutputsClosed((prev) => withFlag(prev, sid, true));
-    setOutputsActiveBy((prev) => withFlag(prev, sid, false));
-  };
-  /** 聊天区标题栏的「📦 N」：N = 这条会话显示的产出数；N = 0 或设置里关了就不渲染 */
+  /** 聊天区的「📦 N」胶囊：N = 这条会话显示的产出数；N = 0 或设置里关了就不渲染。点它开 / 关产出浮层 */
   const renderOutputsButton = (sid: string | null, corner: boolean) => {
     const list = sid ? outputsBySession[sid] : undefined;
     if (!sid || !showOutputsButton(list, outputsEnabled)) return null;
@@ -5409,51 +5384,20 @@ const App: React.FC = () => {
       <button
         type="button"
         className={`chat-pane-btn outputs-btn${corner ? ' corner' : ''}`}
-        title={t('Key outputs of this chat ({n}): open them in the preview panel', { n })}
-        /* 同 ✕：pointerdown 就动手，先切到这条会话（预览栏跟着当前会话走）再打开 */
+        title={t('Key outputs of this chat ({n})', { n })}
+        aria-expanded={outputsPop?.sid === sid}
+        /* 同 ✕：pointerdown 就动手（不被分屏切焦点那次重渲染吞掉）。再点一次收起 */
         onPointerDown={(e) => {
           e.stopPropagation(); e.preventDefault();
-          if (sid !== currentSessionId) void focusSession(sid);
-          openOutputsFor(sid);
+          if (outputsPop?.sid === sid) { setOutputsPop(null); return; }
+          const r = e.currentTarget.getBoundingClientRect();
+          setOutputsPop({ sid, anchor: { left: r.left, right: r.right, top: r.top, bottom: r.bottom } });
+          loadOutputs(sid);
         }}
         onClick={(e) => { e.stopPropagation(); }}
       >📦 {n}</button>
     );
   };
-  /* 预览栏里「📦 产出」的标签（固定在最左边；✕ 只关这条会话的，再点标题栏 📦 重新出来）和列表正文 —— 真面板和「只开着产出」的面板共用 */
-  const outputsTabEl = outputsTab && currentSessionId ? (
-    <div
-      role="tab"
-      aria-selected={outputsActive}
-      className={`file-tab outputs-tab${outputsActive ? ' active' : ''}`}
-      title={t('Key outputs of this chat')}
-      onClick={() => openOutputsFor(currentSessionId)}
-    >
-      <span className="file-tab-name">📦 {t('Outputs')}{outputsList?.shown ? ` ${outputsList.shown}` : ''}</span>
-      <button
-        type="button"
-        className="file-tab-close"
-        title={t('Close tab')}
-        onClick={(e) => { e.stopPropagation(); closeOutputsTab(currentSessionId); }}
-      >
-        ✕
-      </button>
-    </div>
-  ) : null;
-  const outputsBodyEl = currentSessionId ? (
-    <div className="outputs-body">
-      <OutputsPanel
-        list={outputsList || EMPTY_OUTPUTS}
-        isMac={isMac}
-        onOpen={(row) => void openFileInApp(row.path, currentSessionId)}
-        onReveal={(row) => void window.kiroApi.showItemInFolder?.(row.path, currentSessionId)}
-        onCopy={(row) => { void navigator.clipboard.writeText(row.path).catch(() => { /* 复制不了就算了 */ }); }}
-        onMark={(row, mark) => {
-          void window.kiroApi.outputsMark?.(currentSessionId, row.key, mark).then(() => loadOutputs(currentSessionId));
-        }}
-      />
-    </div>
-  ) : null;
   const renderPane = (sid: string | null, wantFocused: boolean, withHeader: boolean, paneStyle?: React.CSSProperties) => {
     /**
      * 「聚焦」这件事只能由 `currentSessionId` 说了算 —— 「这个会话里为什么会出现 flow 会话的内容」。
@@ -6005,20 +5949,17 @@ const App: React.FC = () => {
           **右侧也是一个和左侧一样的折叠按钮** ——「你这个右侧都变成侧栏了，我要的是和左侧一样的可隐藏按钮，弄大一些就好了」。
           一个零宽的条，按钮贴着预览栏的左边缘（藏起来时贴着窗口右边缘），开着时 ▶ 收起、收着时 ◀ 放出来。
         */}
-        {(previewHasContent || outputsTab) && (
+        {(fileViewerLoading || fileViewer) && (
           <div className="file-collapse-area">
             <button
               type="button"
               className="side-collapse-btn file-collapse-btn"
               onClick={() => {
-                /* 预览栏里没东西、只有没关掉的「📦 产出」标签（例如只有未显示的文件，标题栏 📦 按钮不出现）：点它打开产出列表 */
-                if (!previewHasContent && currentSessionId) { openOutputsFor(currentSessionId); return; }
                 if (previewHidden) { setFileViewerHidden(false); setPanelPins((p) => ({ ...p, previewAt: winWidth })); }
                 else setFileViewerHidden(true);
               }}
-              title={!previewHasContent ? t('Show preview panel (📦 outputs)')
-                : previewHidden ? t('Show preview panel ({n} tabs)', { n: fileTabs.length }) : t('Hide preview panel (tabs are kept)')}
-            >{previewHidden || !previewHasContent ? '◀' : '▶'}</button>
+              title={previewHidden ? t('Show preview panel ({n} tabs)', { n: fileTabs.length }) : t('Hide preview panel (tabs are kept)')}
+            >{previewHidden ? '◀' : '▶'}</button>
           </div>
         )}
         {(fileViewerLoading || fileViewer) && !previewHidden && (
@@ -6030,7 +5971,6 @@ const App: React.FC = () => {
             */}
             <div className="file-panel-top">
               <div className="file-tabs" role="tablist" aria-label={t('Open files')}>
-                {outputsTabEl}
                 {fileTabs.length === 0 && fileViewerLoading && (
                   <div className="file-tab active"><span className="file-tab-name">{t('Loading…')}</span></div>
                 )}
@@ -6038,8 +5978,8 @@ const App: React.FC = () => {
                   <div
                     key={tab.id}
                     role="tab"
-                    aria-selected={tab.id === activeFileTabId && !outputsActive}
-                    className={`file-tab ${tab.id === activeFileTabId && !outputsActive ? 'active' : ''}${tab.gone ? ' gone' : ''}`}
+                    aria-selected={tab.id === activeFileTabId}
+                    className={`file-tab ${tab.id === activeFileTabId ? 'active' : ''}${tab.gone ? ' gone' : ''}`}
                     title={tab.gone
                       ? `${tab.path}\n${t('This file is no longer on disk (deleted or renamed). What is shown below is the last content read.')}`
                       : tab.path}
@@ -6064,7 +6004,7 @@ const App: React.FC = () => {
                 {/* Manual refresh as well as the watcher: fs.watch does not fire for
                     every writer on every filesystem (network mounts, some containers),
                     and a button costs nothing when it does not. */}
-                {fileViewer && !fileViewer.gone && !outputsActive && (
+                {fileViewer && !fileViewer.gone && (
                   <button
                     className="text-btn"
                     title={t('Re-read this file from disk (keeps scroll position and current view)')}
@@ -6073,7 +6013,7 @@ const App: React.FC = () => {
                     ⟳ {t('Refresh')}
                   </button>
                 )}
-                {fileViewer && !outputsActive && (
+                {fileViewer && (
                   <button
                     className="text-btn"
                     disabled={!!fileViewer.gone}
@@ -6091,7 +6031,6 @@ const App: React.FC = () => {
                 </button>
               </div>
             </div>
-            {outputsActive && outputsBodyEl}
             {/* 预览栏自己的搜索条（Ctrl/Cmd+F，焦点在预览栏里时）：挂在一个零高的定位层上，浮在正文右上角 */}
             <div className="preview-find-anchor">
               <PreviewFind
@@ -6108,9 +6047,6 @@ const App: React.FC = () => {
             </div>
             <div
               className="workspace-file-modal-body"
-              /* 显示「📦 产出」列表时文件正文照样挂着，只是藏到列表底下（滚动位置 / 批注 / 改动标记都留着） */
-              data-outputs-covered={outputsActive || undefined}
-              aria-hidden={outputsActive || undefined}
               ref={setFileBody}
               /* capture：deck 是在里面那一列页（`.rv-pdf-pages`）里滚的，scroll 事件不冒泡 */
               onScrollCapture={(e) => {
@@ -6299,22 +6235,27 @@ const App: React.FC = () => {
             </div>
           </div>
         )}
-        {/* 没有文件标签、只开着「📦 产出」：同一个预览栏，只有产出标签和关闭按钮 */}
-        {outputsActive && !fileViewerLoading && !fileViewer && !previewHidden && (
-          <div className="workspace-file-panel" role="complementary" aria-label={t('File preview')} style={{ width: fileViewerShown }}>
-            <div className="file-resize-handle" onMouseDown={handleFileResizeStart} title={t('Drag to resize width')} />
-            <div className="file-panel-top">
-              <div className="file-tabs" role="tablist" aria-label={t('Open files')}>
-                {outputsTabEl}
-              </div>
-              <div className="workspace-file-actions">
-                <button className="settings-close" onClick={() => setOutputsActiveBy((prev) => withFlag(prev, outputsKey, false))} title={t('Close panel')}>
-                  <IconClose size={16} />
-                </button>
-              </div>
-            </div>
-            {outputsBodyEl}
-          </div>
+        {/* 「📦 N」胶囊弹出的产出浮层：点一行 = 在预览栏打开这个文件（占一个普通文件标签，归这条会话） */}
+        {outputsPop && outputsEnabled && (
+          <OutputsPopover
+            anchor={outputsPop.anchor}
+            list={outputsBySession[outputsPop.sid] || EMPTY_OUTPUTS}
+            isMac={isMac}
+            onClose={closeOutputsPop}
+            onOpen={(row) => {
+              const sid = outputsPop.sid;
+              setOutputsPop(null);
+              /* 预览栏跟着当前会话走：分屏里别的格子的胶囊，先切到那条会话再开 */
+              if (sid !== currentSessionId) void focusSession(sid);
+              void openFileInApp(row.path, sid);
+            }}
+            onReveal={(row) => void window.kiroApi.showItemInFolder?.(row.path, outputsPop.sid)}
+            onCopy={(row) => { void navigator.clipboard.writeText(row.path).catch(() => { /* 复制不了就算了 */ }); }}
+            onMark={(row, mark) => {
+              const sid = outputsPop.sid;
+              void window.kiroApi.outputsMark?.(sid, row.key, mark).then(() => loadOutputs(sid));
+            }}
+          />
         )}
       </div>
       {showBackup && <BackupDialog initialTab={backupTab} onClose={() => { setShowBackup(false); setBackupTab(undefined); }} />}

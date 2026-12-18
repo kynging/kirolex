@@ -1,21 +1,22 @@
 /**
- * 「📦 产出」的接线：标题栏按钮什么时候不渲染、预览栏标签排在最左边、会话说明里有 outputs_mark 那句、
- * kirolex-local 上列出 / 转发 outputs_mark、local_write 写回本机的文件记进产出、outputs.json 跟着 S3 同步。
+ * 「📦 产出」的接线：聊天区「📦 N」胶囊什么时候不渲染、点它弹出浮层（点一行在预览栏开文件、Esc / 点外面收起、不出窗口）、
+ * 预览栏里不再有产出标签（◀ 恢复原样）、会话说明里有 outputs_mark 那句、kirolex-local 上列出 / 转发 outputs_mark、
+ * local_write 写回本机的文件记进产出、outputs.json 跟着 S3 同步。
  */
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  outputsCount, showOutputsButton, outputsTabVisible, parseClosed, withFlag, serializeClosed, shortWhen, type OutputsList,
-} from '../src/renderer/outputsView.ts';
+import { outputsCount, showOutputsButton, placeOutputsPopover, shortWhen, type OutputsList } from '../src/renderer/outputsView.ts';
 import { toolDefs, callTool, type LocalMcpDeps } from '../src/main/localMcp.ts';
 import { planUpload, SESSION_UPLOAD_FILES } from '../src/main/s3Sync.ts';
 
 const SRC = path.join(import.meta.dirname, '..', 'src');
 const APP = fs.readFileSync(path.join(SRC, 'renderer', 'App.tsx'), 'utf-8');
 const MAIN = fs.readFileSync(path.join(SRC, 'main', 'index.ts'), 'utf-8');
+const POP = fs.readFileSync(path.join(SRC, 'renderer', 'components', 'OutputsPopover.tsx'), 'utf-8');
+const CSS = fs.readFileSync(path.join(SRC, 'renderer', 'styles', 'global.css'), 'utf-8');
 
 const list = (shown: number, hidden: number): OutputsList => ({
   rows: Array.from({ length: shown + hidden }, (_, i) => ({
@@ -24,29 +25,14 @@ const list = (shown: number, hidden: number): OutputsList => ({
   shown, hidden,
 });
 
-describe('标题栏「📦 N」和预览栏标签什么时候出现', () => {
-  test('N 只计显示的；N = 0 或开关关了按钮不出现', () => {
+describe('「📦 N」胶囊什么时候出现', () => {
+  test('N 只计显示的；N = 0 或开关关了胶囊不出现', () => {
     assert.equal(outputsCount(list(2, 5), true), 2);
     assert.equal(showOutputsButton(list(2, 5), true), true);
-    assert.equal(showOutputsButton(list(0, 5), true), false, 'N = 0 不显示按钮');
+    assert.equal(showOutputsButton(list(0, 5), true), false, 'N = 0 不显示');
     assert.equal(showOutputsButton(list(3, 0), false), false, '设置里关了不显示');
     assert.equal(outputsCount(list(3, 0), false), 0);
     assert.equal(showOutputsButton(undefined, true), false);
-  });
-  test('标签：开关开着、没被关掉、有记录才出现（只有未显示的也出现，好在那里设为关键）', () => {
-    assert.equal(outputsTabVisible(list(0, 2), true, false), true);
-    assert.equal(outputsTabVisible(list(1, 0), true, true), false, '这条会话关掉了');
-    assert.equal(outputsTabVisible(list(1, 0), false, false), false, '设置里关了');
-    assert.equal(outputsTabVisible(list(0, 0), true, false), false);
-  });
-  test('关掉状态按会话记、能存能读', () => {
-    let m = withFlag({}, 's_a', true);
-    assert.deepEqual(m, { s_a: true });
-    assert.equal(withFlag(m, 's_a', true), m, '没变回原对象');
-    m = withFlag(m, 's_b', true);
-    assert.deepEqual(parseClosed(serializeClosed(m)), m);
-    assert.equal(serializeClosed(withFlag(withFlag(m, 's_a', false), 's_b', false)), null);
-    assert.deepEqual(parseClosed('坏的'), {});
   });
   test('时间短写', () => {
     const now = new Date(2026, 11, 17, 18, 0).getTime();
@@ -56,48 +42,76 @@ describe('标题栏「📦 N」和预览栏标签什么时候出现', () => {
   });
 });
 
-describe('界面接线（源码）', () => {
-  test('预览栏标签行里，「📦 产出」排在所有文件标签前面', () => {
-    const at = APP.indexOf('<div className="file-tabs" role="tablist"');
-    assert.ok(at > 0);
-    const block = APP.slice(at, at + 4000);
-    const outputs = block.indexOf('{outputsTabEl}');
-    const files = block.indexOf('fileTabs.map(');
-    assert.ok(outputs > 0 && files > 0 && outputs < files, '产出标签要在 fileTabs.map 之前渲染');
-    assert.ok(!block.slice(block.indexOf('>') + 1, outputs).includes('<div'), '它是标签行里的第一个');
-    const el = APP.indexOf('const outputsTabEl = ');
-    assert.match(APP.slice(el, el + 400), /const outputsTabEl = outputsTab && currentSessionId \? \(\s*<div\s*role="tab"[\s\S]*className=\{`file-tab outputs-tab/, '产出标签受 outputsTab（开关 / 关掉 / 有记录）控制');
+describe('浮层放哪：在胶囊下方，窗口窄时不出窗口', () => {
+  const pill = { left: 900, right: 950, top: 40, bottom: 60 };
+  test('默认在胶囊正下方、右边和胶囊对齐', () => {
+    const p = placeOutputsPopover({ anchor: pill, width: 340, viewportWidth: 1400, viewportHeight: 860 });
+    assert.deepEqual(p, { left: 950 - 340, width: 340, top: 64, maxHeight: 860 - 8 - 64 });
   });
-  test('标题栏按钮：N = 0 或开关关时直接不渲染；标题栏和单格两处都用它', () => {
+  test('胶囊靠左：往右挪，不出左边', () => {
+    const p = placeOutputsPopover({ anchor: { left: 10, right: 60, top: 40, bottom: 60 }, width: 340, viewportWidth: 1400, viewportHeight: 860 });
+    assert.equal(p.left, 8);
+  });
+  test('窗口比浮层还窄：宽度收到窗口里、两边留边', () => {
+    const p = placeOutputsPopover({ anchor: { left: 200, right: 250, top: 40, bottom: 60 }, width: 340, viewportWidth: 300, viewportHeight: 860 });
+    assert.equal(p.width, 300 - 16);
+    assert.equal(p.left, 8);
+    assert.ok(p.left + p.width <= 300 - 8);
+  });
+  test('下面放不下、上面宽敞：翻到胶囊上方；高度不超出窗口（多的在浮层里滚）', () => {
+    const p = placeOutputsPopover({ anchor: { left: 900, right: 950, top: 700, bottom: 720 }, width: 340, viewportWidth: 1400, viewportHeight: 800 });
+    assert.equal(p.top, undefined);
+    assert.equal(p.bottom, 800 - 700 + 4);
+    assert.equal(p.maxHeight, 700 - 4 - 8);
+  });
+});
+
+describe('界面接线（源码）', () => {
+  test('预览栏不再渲染产出标签，也没有只为它存在的状态 / 样式', () => {
+    for (const gone of ['outputs-tab', 'outputsTabEl', 'outputsBodyEl', 'outputsActiveBy', 'outputsClosed', 'OUTPUTS_CLOSED_KEY', 'openOutputsFor', 'closeOutputsTab', 'previewHasContent', 'data-outputs-covered']) {
+      assert.ok(!APP.includes(gone), `App.tsx 里不该再有 ${gone}`);
+    }
+    assert.ok(!/outputs-tab|data-outputs-covered|\.outputs-body\b/.test(CSS), '样式也删掉了');
+    const at = APP.indexOf('<div className="file-tabs" role="tablist"');
+    assert.match(APP.slice(at, at + 400), /aria-label=\{t\('Open files'\)\}>\s*\{fileTabs\.length === 0 && fileViewerLoading && \(/, '标签行第一个就是原来的文件标签');
+  });
+  test('预览栏右边缘的 ◀：预览栏里没有文件时不出现，只管收起 / 放出预览栏', () => {
+    const at = APP.indexOf('<div className="file-collapse-area">');
+    const seg = APP.slice(at - 80, at + 700);
+    assert.match(seg, /\{\(fileViewerLoading \|\| fileViewer\) && \(\s*<div className="file-collapse-area">/);
+    assert.match(seg, /\{previewHidden \? '◀' : '▶'\}/);
+    assert.doesNotMatch(seg, /outputs/i);
+    assert.match(APP, /previewOpen: !!\(fileViewerLoading \|\| fileViewer\) && !fileViewerHidden,/);
+  });
+  test('胶囊：N = 0 或开关关时不渲染；分屏标题栏和单格右上角两处；点它开 / 关浮层', () => {
     const at = APP.indexOf('const renderOutputsButton = ');
     assert.ok(at > 0);
-    const fn = APP.slice(at, at + 600);
+    const fn = APP.slice(at, at + 1400);
     assert.match(fn, /if \(!sid \|\| !showOutputsButton\(list, outputsEnabled\)\) return null;/);
+    assert.match(fn, /if \(outputsPop\?\.sid === sid\) \{ setOutputsPop\(null\); return; \}/, '再点一次收起');
+    assert.match(fn, /setOutputsPop\(\{ sid, anchor: \{ left: r\.left, right: r\.right, top: r\.top, bottom: r\.bottom \} \}\);/, '按胶囊的位置弹出');
     assert.match(APP, /const outputsEnabled = settings\.showOutputs !== false;/);
     assert.match(APP, /<span className="chat-pane-title"[^\n]*\n\s*\{renderOutputsButton\(sid, false\)\}/);
     assert.match(APP, /const corner = renderOutputsButton\(sid, true\);/);
   });
-  test('点文件标签 / 开文件就从产出列表切回文件；显示列表时文件正文只藏不卸', () => {
-    const at = APP.indexOf('const setActiveTabFor = useCallback(');
-    assert.match(APP.slice(at, at + 300), /if \(id !== null\) setOutputsActiveBy\(\(prev\) => withFlag\(prev, key, false\)\);/);
-    assert.match(APP, /className="workspace-file-modal-body"\n[^\n]*\n\s*data-outputs-covered=\{outputsActive \|\| undefined\}/);
-    /* 没有文件标签、只开着产出时另有一块面板，排在原来那块后面（别的测试按第一个 workspace-file-panel 切片） */
-    const first = APP.indexOf('className="workspace-file-panel"');
-    const solo = APP.indexOf('{outputsActive && !fileViewerLoading && !fileViewer && !previewHidden && (');
-    assert.ok(first > 0 && solo > first);
-    /* 关面板 / 删除归档会话：那几条的产出列表也收起 */
-    const drop = APP.indexOf('const dropTabsOf = useCallback(');
-    assert.match(APP.slice(drop, drop + 800), /setOutputsActiveBy\(\(prev\) => sessionIds\.reduce\(\(m, sid\) => withFlag\(m, tabKeyOf\(sid\), false\), prev\)\);/);
+  test('浮层：点一行 = 收起浮层并在预览栏打开这个文件（归那条会话）；标记照旧走 outputs:mark', () => {
+    const at = APP.indexOf('<OutputsPopover');
+    assert.ok(at > 0);
+    const seg = APP.slice(at, at + 1400);
+    assert.match(APP.slice(at - 120, at), /\{outputsPop && outputsEnabled && \(\s*$/);
+    assert.match(seg, /onOpen=\{\(row\) => \{[\s\S]*setOutputsPop\(null\);[\s\S]*void openFileInApp\(row\.path, sid\);/);
+    assert.match(seg, /onClose=\{closeOutputsPop\}/);
+    assert.match(seg, /window\.kiroApi\.outputsMark\?\.\(sid, row\.key, mark\)/);
   });
-  test('只有未显示的文件（N = 0，标题栏没按钮）、也没开文件预览时：预览栏右边缘的 ◀ 照样出来，点了打开产出列表', () => {
-    const at = APP.indexOf('<div className="file-collapse-area">');
-    const seg = APP.slice(at - 80, at + 900);
-    assert.match(seg, /\{\(previewHasContent \|\| outputsTab\) && \(\s*<div className="file-collapse-area">/);
-    assert.match(seg, /if \(!previewHasContent && currentSessionId\) \{ openOutputsFor\(currentSessionId\); return; \}/);
-    assert.match(seg, /\{previewHidden \|\| !previewHasContent \? '◀' : '▶'\}/);
-    /* outputsTab 不看 N：只有未显示的记录也算（见上面 outputsTabVisible 的用例） */
-    assert.equal(outputsTabVisible(list(0, 3), true, false), true);
-    assert.equal(showOutputsButton(list(0, 3), true), false);
+  test('浮层：Esc / 点外面 / 窗口变大小收起；点胶囊自己交给胶囊；挂在 body 上、fixed，不被预览栏和横幅盖住', () => {
+    assert.match(POP, /const esc = \(e: KeyboardEvent\) => \{ if \(e\.key === 'Escape'\) onClose\(\); \};/);
+    assert.match(POP, /if \(box\.current\?\.contains\(el as Node\)\) return;\s*\n\s*if \(el\?\.closest\?\.\('\.outputs-btn'\)\) return;\s*\n\s*onClose\(\);/);
+    assert.match(POP, /document\.addEventListener\('pointerdown', outside, true\);/);
+    assert.match(POP, /window\.addEventListener\('resize', onClose\);/);
+    assert.match(POP, /return createPortal\(/);
+    assert.match(POP, /placeOutputsPopover\(\{ anchor, width: WIDTH, viewportWidth: window\.innerWidth, viewportHeight: window\.innerHeight \}\)/);
+    assert.match(POP, /<OutputsPanel compact /, '同一份列表：未显示的折叠在「另有 N 个」里，右键标记照旧');
+    assert.match(CSS, /\.outputs-popover \{[^}]*position: fixed;[^}]*z-index: 2900;/);
   });
   test('设置「其他功能」里有「显示 📦 产出」开关', () => {
     const dlg = fs.readFileSync(path.join(SRC, 'renderer', 'components', 'SettingsDialog.tsx'), 'utf-8');

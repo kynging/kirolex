@@ -11685,7 +11685,7 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .usage-meter.over > span { background: var(--error); }
 .usage-budget-actions { display: flex; align-items: center; gap: 10px; }
 
-/* ── 右侧预览栏「📦 产出」（OutputsPanel.tsx）+ 聊天区标题栏「📦 N」 ── */
+/* ── 聊天区「📦 N」胶囊 + 它弹出的产出浮层（OutputsPopover.tsx / OutputsPanel.tsx） ── */
 .chat-pane-btn.outputs-btn {
   font-size: 12px;
   color: var(--text-secondary);
@@ -11705,18 +11705,20 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   background: var(--bg-secondary);
   -webkit-app-region: no-drag;
 }
-.file-tab.outputs-tab .file-tab-name { font-weight: 600; }
-/* 显示产出列表时，文件正文那块照样挂着（滚动位置 / 批注 / 改动标记都留着），只是藏到列表底下 */
-.workspace-file-modal-body[data-outputs-covered] {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  visibility: hidden;
-  pointer-events: none;
+/* 挂在 body 上、position: fixed：盖在预览栏和横幅上面；位置 / 宽 / 最大高度由 placeOutputsPopover 算好写进 style */
+.outputs-popover {
+  -webkit-app-region: no-drag;
+  position: fixed;
+  z-index: 2900;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 6px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
 }
-.outputs-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
+.outputs-popover-title { padding: 4px 10px 6px; font-size: 11px; color: var(--text-tertiary); }
 .outputs-panel { display: flex; flex-direction: column; gap: 2px; }
 .outputs-row {
   padding: 7px 10px;

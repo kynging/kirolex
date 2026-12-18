@@ -132,7 +132,7 @@ const SWITCHES: Array<{
     help: 'On: a few small elements take the engine’s accent color (Kiro purple / Claude Code orange / Codex teal): the thin bar on the left of each chat in the sidebar, the engine badge next to a split pane’s title, the composer’s focus border, the send button and the progress dots while a reply streams. Everything else keeps the usual colors. Off: all of these go back to the single accent color.' },
   { key: 'showOutputs', store: 'settings', group: 'Interface',
     label: 'Show 📦 outputs',
-    help: 'On: the preview panel on the right has a “📦 Outputs” tab listing the key files this chat produced (plans, reports, documents, images…), and the chat title bar shows a “📦 N” button that opens it. Off: neither the button nor the tab appears (the record is kept).' },
+    help: 'On: the chat shows a “📦 N” pill (in the pane title bar, or the top-right corner of a single chat); clicking it pops up the key files this chat produced (plans, reports, documents, images…), and clicking one opens it in the preview panel. Off: the pill does not appear (the record is kept).' },
   { key: 'autoFoldThinking', store: 'settings', group: 'Interface',
     label: 'Auto-fold thinking when it finishes (💭 thinking)',
     help: 'On: a thinking block folds up once it ends. Off: always expanded.' },

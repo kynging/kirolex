@@ -295,11 +295,9 @@ export const ZH_SHELL: Record<string, string> = {
   'These messages are from before /clear in this chat: the model no longer remembers them, and the chat hides them by default. Shown here read-only.': '这几条在这条会话的 /clear 之前：模型已经不记得了，聊天里默认也不显示。这里只读地给你看。',
   'This message is no longer in the chat (it may have been rolled back).': '这条消息已经不在会话里了（可能被回滚了）。',
   'Before /clear': '清空之前',
-  // ── 右侧预览栏「📦 产出」（OutputsPanel.tsx / App.tsx）──
-  'Key outputs of this chat ({n}): open them in the preview panel': '这条会话的关键产出（{n} 个）：在右侧预览栏里打开',
+  // ── 聊天区「📦 N」胶囊和产出浮层（OutputsPopover.tsx / OutputsPanel.tsx / App.tsx）──
+  'Key outputs of this chat ({n})': '这条会话的关键产出（{n} 个）',
   'Key outputs of this chat': '这条会话的关键产出',
-  'Outputs': '产出',
-  'Show preview panel (📦 outputs)': '显示预览栏（📦 产出）',
   'You marked this': '你标记的',
   'Marked by the model': '模型标记的',
   'This file is not on this computer': '这份文件不在这台电脑上（是别的电脑上写的）',
@@ -314,6 +312,6 @@ export const ZH_SHELL: Record<string, string> = {
   'Mark as key output': '设为关键',
   'Undo my mark (back to the model / default rule)': '取消我的标记（回到模型 / 默认判定）',
   'Show 📦 outputs': '显示 📦 产出',
-  'On: the preview panel on the right has a “📦 Outputs” tab listing the key files this chat produced (plans, reports, documents, images…), and the chat title bar shows a “📦 N” button that opens it. Off: neither the button nor the tab appears (the record is kept).':
-    '开：右侧预览栏最左边有「📦 产出」标签，列出这条会话做出来的关键文件（方案、报告、文档、图片……），聊天区标题栏有「📦 N」按钮打开它。关：按钮和标签都不出现（记录照样留着）。',
+  'On: the chat shows a “📦 N” pill (in the pane title bar, or the top-right corner of a single chat); clicking it pops up the key files this chat produced (plans, reports, documents, images…), and clicking one opens it in the preview panel. Off: the pill does not appear (the record is kept).':
+    '开：聊天区有「📦 N」小胶囊（分屏在标题栏，单格在聊天区右上角），点了弹出这条会话做出来的关键文件（方案、报告、文档、图片……），点一个就在右侧预览栏打开。关：胶囊不出现（记录照样留着）。',
 };
