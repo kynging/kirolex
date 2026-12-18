@@ -992,6 +992,11 @@ export function useAcp() {  const [status, setStatus] = useState<ConnectionStatu
     applyPendingCarry(sid, realId);
     return sessionsRef.current.find((s) => s.id === sid)?.kiroAgent || undefined;
   };
+  /**
+   * **还没连上：新建中 / 连接中（含断线后的自动重连、恢复会话后的预热）** —— 这时换 agent / 模型不先 attach 再切：
+   * 交给主进程，新建中记进这次新建（起执行器时就用它），连接中登记成「连上后切」（main switchBeforeMounted）。
+   */
+  const stillMounting = (sid: string): boolean => creatingRef.current.has(sid) || connectingRef.current.has(sid);
   /** 手动改过名的 pending 会话：建出真 id 时那个标题按「手动改名」写（记改名时刻） */
   const renamedPendingRef = useRef<Set<string>>(new Set());
   /** pending 会话首条消息建真 id 时：newSession 建的记录叫 New Chat、没置顶 —— 把 pending 期间改的写到真 id 上 */
@@ -6378,8 +6383,9 @@ ${text}`,
   const changeSessionAgent = useCallback(async (sessionId: string, kiroAgent: string) => {
     if (!sessionId) return;
     if (patchPendingSession(sessionId, { kiroAgent: kiroAgent || undefined }, undefined, (real) => void window.kiroApi.switchKiroAgent(real, kiroAgent).catch(() => {}))) return;
-    /* 这一轮还在跑：主进程只是记下来（pending），跑完再切 —— 别把界面标成"连接中"、也别清命令表 */
-    if (streamingIdsRef.current.has(sessionId)) {
+    /* 这一轮还在跑：主进程只是记下来（pending），跑完再切 —— 别把界面标成"连接中"、也别清命令表。
+       新建中 / 连接中同理：主进程记进这次新建（建立时就用）或登记成「连上后切」（stillMounting） */
+    if (streamingIdsRef.current.has(sessionId) || stillMounting(sessionId)) {
       try {
         const r = await window.kiroApi.switchKiroAgent(sessionId, kiroAgent);
         /* 主进程那一轮其实刚结束：当场就切了（不是 pending）—— 按确认的值回填 */
@@ -6396,19 +6402,20 @@ ${text}`,
     // (both would session/load the same id -> kiro-cli "Internal error").
     reconfiguringRef.current.add(sessionId);
     try {
-      // Wait for the backend to be connected before switching (don't error with
-      // "Session not connected"): if this session isn't attached yet, attach it
-      // first, then perform the agent switch.
-      if (!attachedIdsRef.current.has(sessionId)) {
+      /*
+        **还没连上的：先切、再连** —— 原来是先 attach（按旧 agent 起执行器）再切（又起一次）。主进程允许在休眠时改
+        （只写记录，下次挂起时按它起），所以先切，再按新记录连上：执行器只起一次，起出来就是选的那个。
+      */
+      const wasAttached = attachedIdsRef.current.has(sessionId);
+      const result = await window.kiroApi.switchKiroAgent(sessionId, kiroAgent);
+      if (!wasAttached && result?.ok && result.dormant) {
         /*
-          **挂不上不是死路** —— 主进程允许在休眠状态下改（只写记录，下次挂起时生效），
-          所以这里挂不上也照旧往下走；但**把真实原因打出来**：原来这个 `catch {}` 是空的，
+          **挂不上不是死路** —— 改动已经写进记录（下次挂起时生效）；但**把真实原因打出来**：原来这个 `catch {}` 是空的，
           真实原因被吞掉，接着 switch 抛一句和原因无关的 "Session not connected"。
         */
-        try { await window.kiroApi.loadSession(sessionId, attachCwdFor(sessionId), modelForSession(sessionId)); addAttached(sessionId); }
-        catch (e: any) { console.warn('[kirolex] 换 agent 前挂起失败（改动会记在下次挂起时生效）:', e?.message || e); }
+        try { await window.kiroApi.loadSession(sessionId, attachCwdFor(sessionId), modelForSession(sessionId)); result.dormant = false; }
+        catch (e: any) { console.warn('[kirolex] 换 agent 后挂起失败（改动会记在下次挂起时生效）:', e?.message || e); }
       }
-      const result = await window.kiroApi.switchKiroAgent(sessionId, kiroAgent);
       /* 主进程那边其实还忙（界面还没收到 streaming）：记成了 pending，实际值等 acp:pending-switch-result */
       if (result?.ok && !result.pending) {
         setSessions((prev) => prev.map((session) => (
@@ -6433,8 +6440,9 @@ ${text}`,
   const changeSessionModel = useCallback(async (sessionId: string, model: string) => {
     if (!sessionId) return undefined;
     if (patchPendingSession(sessionId, { model }, () => sessionModelRef.current.set(sessionId, model), (real) => { sessionModelRef.current.set(real, model); void window.kiroApi.switchModel(real, model).catch(() => {}); })) return model;
-    /* 这一轮还在跑：主进程只是记下来（pending），跑完再切；实际值等 acp:pending-switch-result 回填 */
-    if (streamingIdsRef.current.has(sessionId)) {
+    /* 这一轮还在跑：主进程只是记下来（pending），跑完再切；实际值等 acp:pending-switch-result 回填。
+       新建中 / 连接中同理（stillMounting）：建立时就用它，或者连上后切 */
+    if (streamingIdsRef.current.has(sessionId) || stillMounting(sessionId)) {
       let r: Awaited<ReturnType<typeof window.kiroApi.switchModel>>;
       try { r = await window.kiroApi.switchModel(sessionId, model); }
       catch (err: any) { noteError(sessionId, err?.message || t('Failed to switch model')); throw err; }
@@ -6449,14 +6457,15 @@ ${text}`,
     markConnecting(sessionId);
     reconfiguringRef.current.add(sessionId); // block disconnect auto-recovery
     try {
-      // Wait for the backend to be connected before switching the model: attach
-      // the session first if it isn't live yet, then switch.
-      if (!attachedIdsRef.current.has(sessionId)) {
-        /* 挂不上照旧往下走（主进程允许休眠时改，只写记录）—— 但把真实原因打出来，见换 agent 那段 */
-        try { await window.kiroApi.loadSession(sessionId, attachCwdFor(sessionId), modelForSession(sessionId)); addAttached(sessionId); }
-        catch (e: any) { console.warn('[kirolex] 换模型前挂起失败（改动会记在下次挂起时生效）:', e?.message || e); }
-      }
+      /* 还没连上的：先切（休眠时只写记录），再按新记录连上 —— 执行器只起一次（见换 agent 那段） */
+      const wasAttached = attachedIdsRef.current.has(sessionId);
       const result = await window.kiroApi.switchModel(sessionId, model);
+      if (!wasAttached && result?.ok && result.dormant) {
+        sessionModelRef.current.set(sessionId, result.model);
+        /* 挂不上照旧往下走（改动已经写进记录）—— 但把真实原因打出来，见换 agent 那段 */
+        try { await window.kiroApi.loadSession(sessionId, attachCwdFor(sessionId), modelForSession(sessionId)); result.dormant = false; }
+        catch (e: any) { console.warn('[kirolex] 换模型后挂起失败（改动会记在下次挂起时生效）:', e?.message || e); }
+      }
       // Only the BACKEND decides what is in effect. A non-ok result used to leave
       // the selector showing the requested model while the executor kept running
       // the old (often retired) one -- the "selector says gpt-5.6-sol but every

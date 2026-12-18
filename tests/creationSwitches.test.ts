@@ -105,7 +105,11 @@ describe('新建进行中切换：建好后生效，记录不被开始时那份 
     assert.equal(sent[0]?.result?.outcome?.optionId, 'ok');
   });
 
-  test('model / kiroAgent：起执行器前选的 agent 直接带进新客户端；模型和晚到的 agent 登记成建好后的 pending', async () => {
+  /*
+    第 7 轮（用户 2026-12-18：「新会话还是恢复会话又不能立刻修改 agent，必须等会话建立了才行」）：起执行器前选的模型也直接带进新客户端，
+    不再先按旧模型起、建好后再切一次（原来这一格断言的是「模型登记成建好后的 pending」）。起执行器之后才选的照旧建好后切。
+  */
+  test('model / kiroAgent：起执行器前选的 agent 和模型直接带进新客户端（不二次切换）；起执行器之后才选的登记成建好后的 pending', async () => {
     const app = fakeApp();
     const done = app.newSession('s3');
     await app.waitFor('remote');
@@ -116,8 +120,11 @@ describe('新建进行中切换：建好后生效，记录不被开始时那份 
     app.release('start');
     const client: any = await done;
     assert.equal(client.kiroAgent, 'reviewer', '起出来就是选的那个 agent');
+    assert.equal(client.model, 'opus', '起出来就是选的那个模型');
     assert.equal(app.records.get('s3').profile.kiroAgent, 'reviewer');
-    assert.deepEqual(app.pending, [{ kind: 'model', value: { model: 'opus' } }], '模型要换执行器：建好后接着切');
+    assert.equal(app.records.get('s3').profile.model, 'opus');
+    assert.equal(app.records.get('s3').profile.preferredModel, 'opus');
+    assert.deepEqual(app.pending, [], '没有建好后的二次切换');
 
     const app2 = fakeApp();
     const done2 = app2.newSession('s4');
@@ -125,9 +132,10 @@ describe('新建进行中切换：建好后生效，记录不被开始时那份 
     app2.release('remote');
     await app2.waitFor('start');
     app2.switchDuringCreation('s4', { kiroAgent: 'reviewer' });
+    app2.switchDuringCreation('s4', { model: 'opus' });
     app2.release('start');
     await done2;
-    assert.deepEqual(app2.pending, [{ kind: 'agent', value: { agentName: 'reviewer' } }]);
+    assert.deepEqual(app2.pending, [{ kind: 'model', value: { model: 'opus' } }, { kind: 'agent', value: { agentName: 'reviewer' } }]);
   });
 
   test('没在建 / 已经建好：不进 book（照原来的路）', async () => {

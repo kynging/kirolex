@@ -202,6 +202,9 @@ export const ZH_CHAT: Record<string, string> = {
   'Rerun not done: {reason}': '重跑未执行：{reason}',
   'no current chat': '当前无会话',
   'the chat has not been created yet (send a message first)': '会话尚未创建（先发一条消息）',
+  /* 会话还没连上时选的 agent / 模型（ChatArea PendingSwitchBadge） */
+  '⏳ Switches to {target} once connected': '⏳ 连上后切换到 {target}',
+  'This chat is still connecting. KiroLex switches to {target} as soon as it is connected. Click Cancel to stay as you are.': '会话还在连接。连上后 KiroLex 立即切换到 {target}；点「取消」就保持现在的。',
   'the edited text is empty': '编辑内容为空',
   'Could not find the message to rerun (this chat has no user message that can be rerun).': '找不到要重跑的消息（该会话没有可重跑的用户消息）。',
   'Rerun not done: the located target is not a user message.': '重跑未执行：定位到的目标不是用户消息。',

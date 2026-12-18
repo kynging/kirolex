@@ -150,7 +150,8 @@ describe('接线', () => {
     assert.match(q, /settlingSource\(\{\s*reconfiguring: reconfiguringSessions\.has\(sessionId\),\s*attaching: attachingSessions\.has\(sessionId\) \|\| mountLock\.busy\(sessionId\),\s*fromPending,\s*\}\)/);
     assert.match(q, /if \(!settling && !shouldQueueSwitch\(/);
     assert.match(q, /source=\$\{settling\}/);
-    assert.match(q, /kickPendingWhenSettled\(sessionId\)/);
+    /* 第 7 轮起还带上换的是什么（记 [profile-switch] 那一行） */
+    assert.match(q, /kickPendingWhenSettled\(sessionId, kind, label\)/);
     const k = body('function kickPendingWhenSettled(', 1200);
     assert.match(k, /reconfiguringSessions\.has\(sessionId\)/);
     assert.match(k, /pendingSwitchRunner\.kick\(sessionId\)/);

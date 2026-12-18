@@ -6993,7 +6993,7 @@ function queueSwitchWhileBusy(
     : `重连 / 挂载中切换先记下 sessionId=${sessionId} ${kind} -> ${label} source=${settling}（落定后立即应用）`);
   emitPendingSwitches(sessionId);
   /* 只是在等重连 / 挂载（没有一轮在跑）：落定就应用，不说「这一轮还在跑」 */
-  if (!turnBusy) { kickPendingWhenSettled(sessionId); return { ok: true, pending: true }; }
+  if (!turnBusy) { kickPendingWhenSettled(sessionId, kind, label); return { ok: true, pending: true }; }
   /*
     **立刻在会话里说一声在等什么** ——「切换到本地 Claude Code 的时候不知为什么被拒绝或失败？也可能是后台让我在等，
     但会话没有提示」（实测那一轮又跑了 66 秒，期间只有输入框下方一个很小的 ⏳）。
@@ -7004,6 +7004,7 @@ function queueSwitchWhileBusy(
     noteInSession(sessionId, tr('⏳ This turn is still running; will switch to {target} once it finishes.', { target: pendingTargetForPeople(sessionId) }),
       undefined, PENDING_SWITCH_NOTE_GROUP);
   }
+  logProfileSwitch(sessionId, kind, 'connected', 'after-turn', label);
   return { ok: true, pending: true };
 }
 /**
@@ -7030,7 +7031,8 @@ const settleKicks = new Set<string>();
  * 重连 / 挂载中登记的切换：等它落定（`reconfiguringSessions` 清掉、挂载锁空）就 kick —— 不等下一轮。
  * 一轮恰好在跑的话 kick 什么都不做，那一轮结束时照常 kick。上限 10 分钟：卡死的重连不让这里永远挂着。
  */
-function kickPendingWhenSettled(sessionId: string): void {
+function kickPendingWhenSettled(sessionId: string, kind?: PendingKind, label?: string): void {
+  if (kind) logProfileSwitch(sessionId, kind, 'connecting', 'on-connect', label || '');
   if (settleKicks.has(sessionId)) return;
   settleKicks.add(sessionId);
   void (async () => {
@@ -7048,6 +7050,33 @@ function kickPendingWhenSettled(sessionId: string): void {
   })();
 }
 /**
+ * **每次换 agent / 模型记一行**（第 7 轮，用户 2026-12-18：「新会话还是恢复会话又不能立刻修改 agent，必须等会话建立了才行」）——
+ * `[profile-switch] field=agent|model phase=<creating|connecting|connected|dormant> applied=<now|on-connect|at-create|after-turn>`。
+ * 只记 agent / 模型（kiro 的模型和 Claude Code / Codex 的模型都算 model）；别的类不记。
+ */
+function logProfileSwitch(sessionId: string, kind: PendingKind | 'agent' | 'model', phase: 'creating' | 'connecting' | 'connected' | 'dormant', applied: 'now' | 'on-connect' | 'at-create' | 'after-turn', value: string): void {
+  const field = kind === 'agent' ? 'agent' : kind === 'model' || kind === 'engineModel' ? 'model' : null;
+  if (!field) return;
+  logger.info('profile-switch', `field=${field} phase=${phase} applied=${applied} sessionId=${sessionId} value=${value || '(default)'}`);
+}
+/** 新建流程已经起了执行器（之后才选的 kiro 模型 / agent 只能建好后再切）—— 只给日志用 */
+const creationSpawned = new Set<string>();
+/**
+ * **连接 / 重连还没落定时换 agent / 模型：不等它，先登记成待切换** —— attach 在飞、断线恢复那一轮（挂载锁占着）。
+ * 原来切换入口先等挂载锁落定（几十秒，界面一直转圈），落定后再换一次执行器；渲染层干脆把下拉锁到连上为止。
+ * 现在登记成 pending（`queueSwitchWhileBusy`：不写记录 —— 不会被那次挂载按开始时的 profile 盖回），挂上后立即应用，
+ * 界面上是「连上后切换到 X」。还在新建的走 `switchWhileCreating`（建立时就用）。都不是返回 null，照常走切换入口。
+ */
+function switchBeforeMounted(sessionId: string, kind: 'model' | 'agent', value: any, label: string, echo: Record<string, string>): Record<string, unknown> | null {
+  const rec = store.readRecord(sessionId);
+  if (rec && engineOf(rec.profile) !== 'kiro') return null;   // 让切换入口照原来的话报错
+  const creating = creations.creating(sessionId) && !sessionClients.get(sessionId);
+  if (!creating && !attachingSessions.has(sessionId) && !mountLock.busy(sessionId)) return null;
+  const r = queueSwitchWhileBusy(sessionId, kind, value, label);
+  /* 和切换入口一样带上选的值（界面按它回填下拉） */
+  return r ? { ...r, ...echo } : null;
+}
+/**
  * **还在新建的会话**（没有执行器、`creations` 里在建；远程要几十秒）切权限 / 模型 / agent ——
  * 不能走「休眠只写记录」那条：新建流程最后会用它开始时那份 profile 把记录整份写回去，建出来的客户端也是旧值
  * （实测切到自动后照样等批准 457 秒）。记进 `creationSwitches`，新建流程建好时应用（`creationSwitches.ts`）；
@@ -7059,10 +7088,13 @@ function switchWhileCreating(sessionId: string, kind: PendingKind, value: any, l
   const patch: CreationSwitch | null = kind === 'permission' ? { permissionMode: value?.permissionMode === 'auto-approve' ? 'auto-approve' : 'ask' }
     : kind === 'model' ? { model: String(value?.model || '') }
       : kind === 'agent' ? { kiroAgent: String(value?.agentName || '') }
-        : null;
+        : kind === 'engineModel' && value?.category === 'model' ? { engineModel: String(value?.value || '') }
+          : null;
   if (!patch) return null;
   const rec = store.readRecord(sessionId);
-  if (kind !== 'permission' && rec && engineOf(rec.profile) !== 'kiro') return null;
+  /* kiro 的模型 / agent 只归 kiro；Claude Code / Codex 的模型只归它们 —— 不对的照原来的路报错 */
+  if (rec && (kind === 'model' || kind === 'agent') && engineOf(rec.profile) !== 'kiro') return null;
+  if (rec && kind === 'engineModel' && engineOf(rec.profile) === 'kiro') return null;
   creationSwitches.set(sessionId, patch);
   if (rec) {
     rec.profile = {
@@ -7071,9 +7103,12 @@ function switchWhileCreating(sessionId: string, kind: PendingKind, value: any, l
       ...(patch.model !== undefined ? { model: patch.model, preferredModel: patch.model } : {}),
       ...(patch.kiroAgent !== undefined ? { kiroAgent: patch.kiroAgent || undefined } : {}),
     };
+    if (patch.engineModel !== undefined) rec.profile = withEngineOption(rec.profile, engineOf(rec.profile), 'model', patch.engineModel);
     store.writeRecord(rec);
   }
   logger.info('acp', `${kind} -> ${label} while session ${sessionId} is still being created —— 建好时生效`);
+  /* 执行器还没起：起的时候就用它；已经起了（还在等 session/new）：kiro 的模型 / agent 建好后接着切，Claude Code / Codex 的模型接上时就设上 */
+  logProfileSwitch(sessionId, kind, 'creating', creationSpawned.has(sessionId) && (kind === 'model' || kind === 'agent') ? 'on-connect' : 'at-create', label);
   return { ok: true, creating: true };
 }
 /** 每一类切换在提示里怎么称呼 */
@@ -14602,6 +14637,7 @@ ${hint}` : ''}` };
     /* 先记下选了什么：下面任何一步失败，这条会话都没有记录，右键切换时靠它补（`coldRecordFor`） */
     newSessionIntents.set(kiroLexId, { engine, remoteId: remoteId || undefined, projectId: projectId ?? null });
     newSessionArgs.set(kiroLexId, { cwd, model, projectId: projectId || undefined, kiroAgent: kiroAgent || undefined, remoteId: remoteId || undefined, engine });
+    creationSpawned.delete(kiroLexId);
     creationSwitches.delete(kiroLexId);   // 上一次没建成时留下的不算（那之后的选择已经走休眠那条路写进记录）
     { const advRefused = refuseAdvancedProject(projectId, 'new-session'); if (advRefused) throw new Error(advRefused); }
     if (!ensureExecutorCapacity()) {
@@ -14710,7 +14746,9 @@ ${hint}` : ''}` };
       }
     }
     creations.stage(kiroLexId, 'check');
-    /* 远端预检那几十秒里切的权限 / agent：起执行器（和远端的本地工具配置）之前并进 profile */
+    /* 本机 kiro：起执行器前要先问到本机模型清单（connectWithModelFallback 里那一步，慢的时候好几秒）—— 先问，期间选的就赶得上 */
+    if (!profile.remote?.sshHost && engine === 'kiro') await localModelIds();
+    /* 远端预检那几十秒里切的权限 / agent / 模型：起执行器（和远端的本地工具配置）之前并进 profile */
     applyBeforeStart(profile, creationSwitches.peek(kiroLexId));
     const startLocalTools = profile.remote?.sshHost
       ? await ensureLocalTools(kiroLexId, profile, resolvedCwd)
@@ -14726,6 +14764,9 @@ ${hint}` : ''}` };
       ? sessionCwd(profile, resolvedCwd)
       : resolvedCwd;
     creations.stage(kiroLexId, 'start');
+    /* 备本地工具那一会儿里又选的：模型照样带上（本机的 agent 也是，远端的 agent 配置已经写好了，只能建好后切） */
+    applyBeforeStart(profile, creationSwitches.peek(kiroLexId), { agent: !profile.remote?.sshHost });
+    creationSpawned.add(kiroLexId);
     const started = await connectWithModelFallback(profile, 'new-session', startLocalTools, kiroLexId, remoteModels);
     const client = started.client;
     profile.model = started.model;
@@ -14753,6 +14794,7 @@ ${hint}` : ''}` };
     }
     /* 起执行器之后才选的：权限当场设上；模型 / agent 要换执行器，建好后接着切（下面登记成 pending） */
     const later = settleOnCreated(profile, client, creationSwitches.take(kiroLexId));
+    creationSpawned.delete(kiroLexId);
     const entry: SessionEntry = { client, cliSessionId, profile, cwd: cliCwd, localDir: resolvedCwd, assistantBuf: '', assistantMsgId: null, fileChanges: [], lastUsedAt: Date.now() };
     sessionClients.set(kiroLexId, entry);
     /* 远程会话：两份镜像（项目目录 + 会话目录）登记进同步编排 */
@@ -19089,6 +19131,7 @@ ${hint}` : ''}` };
     */
     if (category === 'model') {
       await reconcileEffort(sessionId, entry, engine, { announce: true, model: value });
+      logProfileSwitch(sessionId, 'model', 'connected', 'now', value);
     }
     entry.profile = category === 'model'
       /* 适配器刚接受了它 = 「上次成功用的」（记住的那个以后在别处没有时先退回它，`pickEngineModel`） */
@@ -19137,6 +19180,8 @@ ${hint}` : ''}` };
     rec.profile = { ...rec.profile, ...patch };
     store.writeRecord(rec);
     logger.info('acp', `${what} on dormant session ${sessionId} —— 下次挂起时生效`);
+    if (patch.kiroAgent !== undefined || 'kiroAgent' in patch) logProfileSwitch(sessionId, 'agent', 'dormant', 'on-connect', String(patch.kiroAgent || ''));
+    if (patch.model !== undefined) logProfileSwitch(sessionId, 'model', 'dormant', 'on-connect', String(patch.model));
     return { ok: true, dormant: true };
   };
 
@@ -19268,6 +19313,7 @@ ${hint}` : ''}` };
       // along with the next message (nothing to do here); only verbatim mode owes
       // a real rebuild. See restoreContextAfterExecutorSwap.
       restoreContextAfterExecutorSwap(sessionId, 'switch-model');
+      logProfileSwitch(sessionId, 'model', 'connected', 'now', normalizedModel);
       return { ok: true, model: normalizedModel };
     } catch (err) {
       try { await client.disconnect(); } catch {}
@@ -19278,7 +19324,9 @@ ${hint}` : ''}` };
       emitSessionBusy(sessionId);
     }
   };
-  ipcMain.handle('acp:switch-model', (_event, sessionId: string, model: string) => switchModelImpl(sessionId, model));
+  ipcMain.handle('acp:switch-model', (_event, sessionId: string, model: string) =>
+    /* 新建中 / 连接中：不等连上，先登记（见 switchBeforeMounted） */
+    switchBeforeMounted(sessionId, 'model', { model: model.trim() || DEFAULT_MODEL }, model.trim() || DEFAULT_MODEL, { model: model.trim() || DEFAULT_MODEL }) ?? switchModelImpl(sessionId, model));
 
 
   // Auto/Ask is handled at the ACP permission-request boundary, so it can be
@@ -19402,6 +19450,7 @@ ${hint}` : ''}` };
       // it restores a fresh cli session just as well while riding along with the
       // next message. Same policy as the model switch, deliberately one function.
       restoreContextAfterExecutorSwap(sessionId, 'switch-agent');
+      logProfileSwitch(sessionId, 'agent', 'connected', 'now', normalizedAgent || '');
       return { ok: true, kiroAgent: normalizedAgent || '' };
     } catch (err) {
       try { await client.disconnect(); } catch {}
@@ -19411,7 +19460,9 @@ ${hint}` : ''}` };
       emitSessionBusy(sessionId);
     }
   };
-  ipcMain.handle('acp:switch-kiro-agent', (_event, sessionId: string, agentName: string) => switchKiroAgentImpl(sessionId, agentName));
+  ipcMain.handle('acp:switch-kiro-agent', (_event, sessionId: string, agentName: string) =>
+    /* 新建中 / 连接中：不等连上，先登记（见 switchBeforeMounted） */
+    switchBeforeMounted(sessionId, 'agent', { agentName: agentName.trim() }, agentName.trim() || 'kiro_default', { kiroAgent: agentName.trim() }) ?? switchKiroAgentImpl(sessionId, agentName));
 
   /**
    * **给已有的会话换引擎** ——「我还需要现有会话也能切换 agent 运行类型」。
