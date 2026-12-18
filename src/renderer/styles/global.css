@@ -11729,7 +11729,14 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   gap: 2px;
 }
 .outputs-row:hover { background: var(--bg-hover); }
-.outputs-row-main { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.outputs-row-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 文件类型图标（FileKindIcon.tsx，16×16 SVG）：固定宽度、不撑高行；note 那行跟文件名左边对齐（18 + gap 8） */
+.outputs-icon { flex: 0 0 18px; width: 18px; height: 16px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; }
+.outputs-icon .file-kind-icon { display: block; flex: none; }
+/* 未显示 / 已删除的行：图标跟文字一起变淡 */
+.outputs-row.muted .outputs-icon,
+.outputs-row.missing .outputs-icon { opacity: 0.55; }
+.outputs-row-main + .outputs-note { padding-left: 26px; }
 .outputs-name { font-size: 13px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .outputs-note { font-size: 12px; color: var(--text-secondary); }
 .outputs-meta { display: flex; gap: 10px; font-size: 11px; color: var(--text-tertiary); min-width: 0; }

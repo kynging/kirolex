@@ -9,6 +9,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useT } from '../hooks/useLang';
 import { placeMenu } from '../menuPlacement';
 import { shortWhen, type OutputRow, type OutputsList } from '../outputsView';
+import { FileKindIcon } from './FileKindIcon';
 
 interface Props {
   list: OutputsList;
@@ -67,6 +68,8 @@ export const OutputsPanel: React.FC<Props> = ({ list, compact, isMac, onOpen, on
         onContextMenu={(e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY, row: r }); }}
       >
         <div className="outputs-row-main">
+          {/* 文件类型图标（FileKindIcon.tsx，内联 SVG 16×16）：固定宽度，和文件名垂直居中 */}
+          <span className="outputs-icon" aria-hidden="true"><FileKindIcon name={r.name} size={16} /></span>
           <span className="outputs-name">{r.name}</span>
           {missing && <span className="outputs-gone">{r.state === 'absent' ? t('Not on this computer') : t('Deleted')}</span>}
         </div>
