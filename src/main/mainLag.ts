@@ -58,55 +58,98 @@ export class PhaseTracker {
   }
 }
 
-export function formatLagLine(blockedMs: number, phases: string[]): string {
+export function formatLagLine(blockedMs: number, phases: string[], sleptMs = 0): string {
   const list = phases.map((p) => p.replace(/\s+/g, ' ').slice(0, 80));
-  return `blocked=${Math.round(blockedMs)} phase=${list.length ? list.join(',') : '-'}`;
+  return `blocked=${Math.round(blockedMs)}${sleptMs > 0 ? ` slept=${Math.round(sleptMs)}` : ''} phase=${list.length ? list.join(',') : '-'}`;
 }
+
+/**
+ * **系统睡眠 / 挂起不算卡住** ——「一串 `[mainlag] blocked=9257xx`（约 15 分钟），间隔约 16 分钟一次，phase=-」：
+ * Mac 睡眠时进程整个停住，醒来（含 Power Nap 那种定时短暂唤醒）第一跳的墙钟间隔就是睡掉的那一段，
+ * 原来照样记成 `blocked=`，排查时会被误导成「主进程卡了 15 分钟」。两个判据，任一成立就算睡过：
+ *   - **单调时钟**（`process.hrtime`：macOS 上是 mach_absolute_time、Linux 是 CLOCK_MONOTONIC，睡眠时都不走）
+ *     比墙钟少走了 ≥ `SLEEP_GAP_MS`：差的那一段是睡掉的，真正卡住的只有单调时钟走过的那一段；
+ *   - 上一跳之后来过 `powerMonitor` 的 suspend / resume（`noteSuspend` / `noteResume`）—— 单调时钟也算睡眠时间的平台靠它。
+ * 睡过的那一跳：真正卡住的那一段 ≥ 阈值照样记 `blocked=<它> slept=<睡掉的>`；否则只交给 `onSleep` 记一行 `slept=`（不带 blocked）。
+ */
+export const SLEEP_GAP_MS = 2_000;
+
+export function formatSleepLine(sleptMs: number, phases: string[]): string {
+  const list = phases.map((p) => p.replace(/\s+/g, ' ').slice(0, 80));
+  return `slept=${Math.round(sleptMs)} phase=${list.length ? list.join(',') : '-'}（系统睡眠 / 挂起，不是主进程卡住）`;
+}
+
+const hrtimeMs = (): number => Number(process.hrtime.bigint() / 1_000_000n);
 
 export interface LagMonitorOpts {
   log: (line: string, blockedMs: number) => void;
   thresholdMs?: number;
   intervalMs?: number;
   now?: () => number;
+  /** 单调时钟（睡眠时不走）。默认 `process.hrtime`；只给了 `now` 没给它时用 `now`（两者一起走 = 没睡过）。 */
+  mono?: () => number;
+  /** 睡过、但没真卡住的那一跳记一行（`slept=…`，不带 blocked=）；不给就交给 `log`。 */
+  onSleep?: (line: string, sleptMs: number) => void;
   phases?: PhaseTracker;
   setTimer?: (fn: () => void, ms: number) => any;
   clearTimer?: (t: any) => void;
 }
 
 export interface LagMonitor {
-  start(): void;
+  /** 返回自己（`const m = createLagMonitor(…).start()`） */
+  start(): LagMonitor;
   stop(): void;
   /** 定时器的一跳（测试直接调） */
   tick(): void;
+  /** `powerMonitor` 的 suspend：下一跳的间隔按睡过算 */
+  noteSuspend(): void;
+  /** `powerMonitor` 的 resume：同上（漏了 suspend 也认得出） */
+  noteResume(): void;
 }
 
 export function createLagMonitor(opts: LagMonitorOpts): LagMonitor {
   const threshold = opts.thresholdMs ?? LAG_THRESHOLD_MS;
   const interval = opts.intervalMs ?? LAG_INTERVAL_MS;
   const now = opts.now ?? Date.now;
+  const mono = opts.mono ?? opts.now ?? hrtimeMs;
   const phases = opts.phases ?? lagPhases;
   const setTimer = opts.setTimer ?? ((fn, ms) => setInterval(fn, ms));
   const clearTimer = opts.clearTimer ?? ((t) => clearInterval(t));
   let timer: any = null;
   let last = 0;
+  let lastMono = 0;
+  /** 上一跳之后来过 suspend / resume */
+  let powerEvent = false;
   const tick = () => {
     if (timer === null) return;
     const at = now();
+    const atMono = mono();
     /* 两跳之间的整段（见 LAG_INTERVAL_MS 上面那段：按它判才不会漏掉紧跟在上一跳之后开始的那种卡） */
-    const blocked = at - last;
+    const gap = at - last;
+    const monoGap = atMono - lastMono;
     last = at;
+    lastMono = atMono;
+    /* 睡过（见 SLEEP_GAP_MS 上面那段）：单调时钟少走的那段是睡掉的；只有 powerMonitor 说睡过、单调时钟照走的，整段按睡过算 */
+    const clockSlept = gap - monoGap >= SLEEP_GAP_MS;
+    const slept = clockSlept || powerEvent;
+    powerEvent = false;
+    const blocked = !slept ? gap : clockSlept ? monoGap : 0;
     if (blocked >= threshold) {
-      try { opts.log(formatLagLine(blocked, phases.take()), blocked); } catch { /* 记日志失败不影响任何事 */ }
+      try { opts.log(formatLagLine(blocked, phases.take(), slept ? gap - blocked : 0), blocked); } catch { /* 记日志失败不影响任何事 */ }
+    } else if (slept && gap >= threshold) {
+      try { (opts.onSleep ?? opts.log)(formatSleepLine(gap - blocked, phases.take()), gap - blocked); } catch { /* 同上 */ }
     } else {
       phases.take();
     }
   };
-  return {
+  const self: LagMonitor = {
     start() {
-      if (timer !== null) return;
+      if (timer !== null) return self;
       last = now();
+      lastMono = mono();
       timer = setTimer(tick, interval);
       try { timer?.unref?.(); } catch { /* 非 Node 定时器 */ }
+      return self;
     },
     stop() {
       if (timer === null) return;
@@ -114,7 +157,10 @@ export function createLagMonitor(opts: LagMonitorOpts): LagMonitor {
       timer = null;
     },
     tick,
+    noteSuspend() { powerEvent = true; },
+    noteResume() { powerEvent = true; },
   };
+  return self;
 }
 
 /** 进程里共用的那一份：各模块在这里打阶段标记，index.ts 起的监控从这里取 */

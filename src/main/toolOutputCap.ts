@@ -101,6 +101,20 @@ function newOutputFile(dir: string, id: string | undefined, now: Date): string {
   return path.join(out, `${stamp(now)}-${id || crypto.randomBytes(4).toString('hex')}.txt`);
 }
 
+let fullOutputSeq = 0;
+
+/**
+ * **超长工具结果的完整文本落盘**（index.ts 的 `shrinkHugeToolUpdate`，见 `hugePayload.shrinkToolUpdate`）：
+ * 路径马上给（提示里要写），内容异步写（20MB 不在主进程里同步写）。
+ * 文件名 = 时间（到秒）+ 进程内序号 + 随机串：同一会话同一秒存好几段也各是各的文件；
+ * 写用 `wx`（已经有同名文件就失败，绝不覆盖别的输出）。`written` 失败时 reject。
+ */
+export function saveFullToolOutput(dir: string, text: string, now = new Date()): { file: string; written: Promise<void> } {
+  fullOutputSeq += 1;
+  const file = newOutputFile(dir, `tool-result-${fullOutputSeq}-${crypto.randomBytes(4).toString('hex')}`, now);
+  return { file, written: fs.promises.writeFile(file, text, { flag: 'wx' }) };
+}
+
 const newlinesIn = (b: Buffer): number => {
   let n = 0;
   for (let i = b.indexOf(0x0a); i !== -1; i = b.indexOf(0x0a, i + 1)) n += 1;

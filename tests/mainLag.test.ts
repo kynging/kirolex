@@ -148,3 +148,62 @@ describe('重活串行化（多条会话同时 attach 时不一次叠满）', ()
     assert.deepEqual(results.map((r) => r.status), ['fulfilled', 'rejected', 'fulfilled']);
   });
 });
+
+describe('系统睡眠 / 挂起不记成 blocked（「一串 blocked=9257xx、phase=-」）', () => {
+  /** 墙钟和单调时钟分开走：睡眠时只有墙钟走 */
+  function sleepHarness() {
+    let wall = 1_000; let mono = 1_000;
+    const warns: string[] = []; const sleeps: string[] = [];
+    const mon = createLagMonitor({
+      now: () => wall, mono: () => mono, phases: new PhaseTracker(() => wall),
+      log: (line) => warns.push(line), onSleep: (line) => sleeps.push(line),
+      setTimer: () => 0 as any, clearTimer: () => {},
+    }).start();
+    return {
+      mon, warns, sleeps,
+      run: (ms: number) => { wall += ms; mono += ms; },
+      sleep: (ms: number) => { wall += ms; },
+    };
+  }
+
+  test('睡了 15 分钟（单调时钟没走）：不记 blocked，只记一行 slept=', () => {
+    const h = sleepHarness();
+    h.run(50); h.sleep(925_000); h.mon.tick();
+    assert.deepEqual(h.warns, []);
+    assert.equal(h.sleeps.length, 1);
+    assert.match(h.sleeps[0], /^slept=925000 phase=-/);
+  });
+
+  test('睡醒那一跳里又真卡了 500ms：记 blocked=500 slept=…', () => {
+    const h = sleepHarness();
+    h.sleep(600_000); h.run(500); h.mon.tick();
+    assert.equal(h.warns.length, 1);
+    assert.match(h.warns[0], /^blocked=500 slept=600000 phase=-/);
+    assert.deepEqual(h.sleeps, []);
+  });
+
+  test('真卡住（两个时钟一起走）照旧记 blocked=，不带 slept', () => {
+    const h = sleepHarness();
+    h.run(107_000); h.mon.tick();
+    assert.equal(h.warns.length, 1);
+    assert.match(h.warns[0], /^blocked=107000 phase=-/);
+  });
+
+  test('单调时钟也算睡眠时间的平台：靠 powerMonitor 的 suspend / resume 认出来（只认紧接着的那一跳）', () => {
+    const h = sleepHarness();
+    h.mon.noteSuspend(); h.run(925_000); h.mon.tick();
+    assert.deepEqual(h.warns, []);
+    assert.match(h.sleeps[0], /^slept=925000/);
+    h.run(1_000); h.mon.tick();
+    assert.equal(h.warns.length, 1, '之后的真卡顿照旧记');
+    h.mon.noteResume(); h.run(50); h.mon.tick();
+    assert.equal(h.sleeps.length, 1, '没卡、间隔正常的那一跳什么都不记');
+  });
+
+  test('只给 now（老的用法）：两个时钟一起走，行为不变', () => {
+    let now = 0; const lines: string[] = [];
+    const mon = createLagMonitor({ now: () => now, log: (l) => lines.push(l), setTimer: () => 0 as any, clearTimer: () => {} }).start();
+    now += 5_000; mon.tick();
+    assert.match(lines[0], /^blocked=5000 phase=/);
+  });
+});

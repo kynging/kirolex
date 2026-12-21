@@ -21,6 +21,7 @@ import { REMOTE_TAP_MARKER, remoteClaudeTapExecLine, withClaudeSuggestionTap } f
 import { promptSuggestionsFromUpdate } from './promptSuggestions.ts';
 import { busyEnterMode, isMethodNotFound, steeringParams, steeringVerdict, withoutSteering, type BusyEnterMode } from './busyEnterCaps.ts';
 import { sshErrorKind, sessionsFullMessage } from './sshMux.ts';
+import { capText, ERROR_TEXT_MAX } from './hugePayload.ts';
 import { forceKillExecutorTree, listWindowsProcesses, snapshotExecutorTree, sweepExecutorChildren, taskkillOne, taskkillTree, type TreeDeps } from './procTree.ts';
 
 interface JsonRpcRequest {
@@ -189,7 +190,8 @@ export class AcpClient extends EventEmitter {
   private pendingPermissions = new Map<JsonRpcId, PermissionOption[]>();
   /** 挂着的 `elicitation/create`（模型向用户的提问）：请求 id → 带没带 elicitationId。见 `handleAgentRequest`。 */
   private pendingElicitations = new Map<JsonRpcId, { elicitationId?: string }>();
-  private buffer = '';
+  /** stdout 里还没收到换行的那半行（原始字节块，见 `feedStdout`）。 */
+  private pendingStdout: Buffer[] = [];
   private env: Record<string, string>;
   private remote?: RemoteTarget;
   private localTools?: { remotePort: number; localPort: number; agentOverride: string; mcpServers?: any[]; refreshHanded?: () => Promise<void> };
@@ -223,6 +225,8 @@ export class AcpClient extends EventEmitter {
    * 给它权限请求里那个 toolCall，回 `block: true` 就直接拒，不自动批准、也不转给人。
    */
   remoteWriteGuard?: (toolCall: any) => { block: boolean; paths: string[] } | null | undefined;
+  /** 工具调用通知（`tool_call` / `tool_call_update` 的 params）往下交之前过一道：index.ts 用它截超长的工具结果（hugePayload.ts）。 */
+  toolUpdateFilter?: (params: any) => any;
   /** 通知里每个工具调用的 kind / rawInput（权限请求里没有，按 toolCallId 合并 —— 见 `ToolCallLedger`）。 */
   private toolLedger = new ToolCallLedger();
 
@@ -304,7 +308,7 @@ export class AcpClient extends EventEmitter {
       if (!first.retry) throw new Error(first.message);
       /* 上一次的进程已经退了：清掉它留下的东西，从头再起一次（这次 buildSshArgs 会挑到新那条） */
       this.process = null;
-      this.buffer = '';
+      this.pendingStdout = [];
       this.lastStderr = '';
       if (this.earlyStderr) this.earlyStderr = [];
       try {
@@ -454,10 +458,7 @@ export class AcpClient extends EventEmitter {
         windowsHide: true,
       });
 
-      this.process.stdout!.on('data', (data: Buffer) => {
-        this.buffer += data.toString('utf-8');
-        this.processBuffer();
-      });
+      this.process.stdout!.on('data', (data: Buffer) => this.feedStdout(data));
 
       this.process.stderr!.on('data', (data: Buffer) => {
         const msg = data.toString('utf-8').trim();
@@ -1085,20 +1086,34 @@ export class AcpClient extends EventEmitter {
     this.process.stdin.write(line);
   }
 
-  private processBuffer() {
-    const lines = this.buffer.split('\n');
-    this.buffer = lines.pop() || '';
+  /**
+   * 收一块 stdout（NDJSON：一行一条消息）。**只在新来的这一块里找换行**，凑齐一行才拼起来解码 ——
+   * 原来每块都 `buffer += chunk` 再整段 `split('\n')`：一行 20MB（读 PDF 的工具结果是整段 base64）按 16KB 一块来，
+   * 每块都把攒着的整段重扫、重拷一遍，平方级（实测 20MB 单行 16KB 一块 ≈ 5 秒、块更小更慢），主进程全程卡住。
+   * 按字节攒也顺手避开了「一个汉字被拆在两块里、各自解码成乱码」。公开给测试直接喂。
+   */
+  feedStdout(chunk: Buffer): void {
+    let start = 0;
+    for (let nl = chunk.indexOf(0x0a); nl !== -1; nl = chunk.indexOf(0x0a, start)) {
+      const part = chunk.subarray(start, nl);
+      const line = this.pendingStdout.length
+        ? Buffer.concat([...this.pendingStdout, part]).toString('utf-8')
+        : part.toString('utf-8');
+      this.pendingStdout = [];
+      start = nl + 1;
+      this.handleLine(line);
+    }
+    if (start < chunk.length) this.pendingStdout.push(chunk.subarray(start));
+  }
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      
-      try {
-        const msg = JSON.parse(trimmed);
-        this.handleMessage(msg);
-      } catch {
-        // Skip non-JSON lines (e.g., log output)
-      }
+  private handleLine(line: string) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const msg = JSON.parse(trimmed);
+      this.handleMessage(msg);
+    } catch {
+      // Skip non-JSON lines (e.g., log output)
     }
   }
 
@@ -1133,7 +1148,8 @@ export class AcpClient extends EventEmitter {
           const e: any = new Error(authMissing
             ? adapterAuthMessage(this.engine as Exclude<Engine, 'kiro'>)
             : kiroNotLoggedIn ? kiroNotLoggedInText(this.remote?.sshHost)
-            : (msg.error.message || JSON.stringify(msg.error)));
+            /* 截到几 KB（hugePayload.ts）：后端可能把整段工具结果（读 PDF 的 20MB base64）原样塞进错误消息 */
+            : capText(String(msg.error.message || JSON.stringify(msg.error)), ERROR_TEXT_MAX));
           if (authMissing || kiroNotLoggedIn) e.data = msg.error.data ?? msg.error.message;
           else if (msg.error.data !== undefined) e.data = msg.error.data;
           if (kiroNotLoggedIn) e.kiroNotLoggedIn = true;
@@ -1240,8 +1256,10 @@ export class AcpClient extends EventEmitter {
       }
       /* 权限请求只带 toolCallId / title；写文件闸要的 kind / rawInput 在这里（只有远程会话接了闸才记） */
       const su = params?.update?.sessionUpdate;
-      if (this.remoteWriteGuard && (su === 'tool_call' || su === 'tool_call_update')) this.toolLedger.remember(params.update);
-      this.emit('update', this.tagPrompt(params || {}));
+      /* 超长的工具结果先截掉再往下交（index.ts 按会话接上 `toolUpdateFilter`，见 hugePayload.ts）—— 写文件闸要的 kind / rawInput 不受影响 */
+      const p = (su === 'tool_call' || su === 'tool_call_update') && this.toolUpdateFilter ? this.toolUpdateFilter(params) : params;
+      if (this.remoteWriteGuard && (su === 'tool_call' || su === 'tool_call_update')) this.toolLedger.remember(p.update);
+      this.emit('update', this.tagPrompt(p || {}));
     } else if (method.startsWith('_kiro.dev/')) {
       // Kiro-specific notifications (mcp init, commands, etc.)
       this.emit('update', { 

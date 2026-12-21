@@ -18,6 +18,7 @@ import type { QuestionCard } from './elicitation.ts';
 import type { SessionCost } from './sessionCost.ts';
 import type { TurnUsage } from './turnUsage.ts';
 import type { TurnSubagent } from './subagents.ts';
+import { capStoredToolCalls } from './hugePayload.ts';
 
 /**
  * Durable session store (design §4, §7). Foundation contract — DO NOT break:
@@ -1129,6 +1130,8 @@ export function rewriteTranscript(id: string, messages: StoredMessage[], opts?: 
   /* 回复的去重标记（replyTo / replyComplete）以盘上为准补回去 —— 渲染层那一份可能没带（`carryReplyMarks`） */
   let onDisk = '';
   try { onDisk = fs.readFileSync(file, 'utf-8'); } catch { /* 还没有这份文件 */ }
+  /* 渲染层那份的工具输出可能是整段（读 PDF 的 20MB base64，实测 transcript 涨到 42MB）：先截到上限再遮、再写（`hugePayload.capStoredToolCalls`） */
+  messages = messages.map((m) => capStoredToolCalls(m));
   /* 渲染层那份可能还是这一轮的原值：先按落盘的样子遮掉凭证，再和盘上（已遮）那份比 —— 不然完整回复会被当成「内容不同」 */
   messages = messages.map((m) => redactDeep(m).value);
   /* 盘上完整收尾的回复不改、盘上比这份列表更新的不丢（截断点 `cutAt` 之后的除外，见 `guardedRewriteList`） */

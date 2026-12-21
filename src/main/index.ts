@@ -35,7 +35,7 @@ import { HandoffRefused, detachedTurnMessageId, dropFollowUp, enlistFollowUp as 
 import { contextLogLine } from './contextReminder';
 import { armCompactTimeout, compactOnExecutorGone, compactCostOf, compactionStatusOf, routeCompactFrame, compactFinishedLine, compactHolds, compactStartedLine, compactUsagePatch, noteCompactTurnEnd, noteCompactUsage, releasedBeforeDone, settleCompactWait, startCompactWait, stopCompactWait, type CompactWait } from './compactWait.ts';
 import { normalizeToolOutputKb } from './toolOutputLimits';
-import { TOOL_OUTPUT_DIR, expandToolOutputForDisplay } from './toolOutputCap';
+import { TOOL_OUTPUT_DIR, expandToolOutputForDisplay, saveFullToolOutput } from './toolOutputCap';
 import { busyEnterLogLine, detachedTurnEnded, steerDisplay, steeringDegradedLogLine, steeringFailureLogLine, steeringPromptBlocks } from './busyEnterCaps';
 import { ackRequeued, addPendingHandoff, handoffFacts, markHandoffStarted, persistThenRelease, readPendingHandoffs, recoverableHandoffs, removePendingHandoff, restoreStartedHandoffs, restoredUserMessage, type PendingHandoff } from './pendingHandoffs';
 import { isReplayOutsideTurn, outsideTurnVerdict } from './replayGuard';
@@ -237,6 +237,7 @@ import { logger } from './logger';
 import { REDACTED, redactDeep, redactString, setRedactionConfig } from './redact';
 import { redactSweep, type SweepSummary } from './redactSweep';
 import { migrateConfigSecrets, plaintextSecrets, revealSection, sealSection, type SecretBox } from './configSecrets';
+import { capErrorMessage, capText, ERROR_TEXT_MAX, promptErrorTexts, shrinkToolUpdate } from './hugePayload.ts';
 import { createLagMonitor, createSerialLane, lagPhases, yieldToLoop } from './mainLag';
 import { formatRerunTrace, formatSendTrace, sanitizeSendTrace } from './sendLog.ts';
 import { sanitizeRendererDiag } from './rendererDiag.ts';
@@ -390,7 +391,13 @@ function startupMark(phase: string, extra?: string): void {
   **所有平台都记，macOS 也一样**：macOS 上主进程卡住时窗口收不到鼠标事件（点了没反应），渲染层自己卡住记的是另一个 scope
   `[rendererlag]`（rendererDiag.ts）—— 两行分开看就知道是哪一边卡的。
 */
-createLagMonitor({ log: (line) => logger.warn('mainlag', line) }).start();
+/* 系统睡眠 / 挂起醒来的那一跳不记成 blocked（mainLag.ts 的 SLEEP_GAP_MS）：单调时钟 + powerMonitor 的 suspend / resume（app ready 之后才挂得上）；
+  睡过的那一跳记 `[mainlag] slept=<ms>`（不带 blocked=） */
+const mainLagMonitor = createLagMonitor({ log: (line) => logger.warn('mainlag', line) }).start();
+void app.whenReady().then(() => {
+  powerMonitor.addListener('suspend', () => mainLagMonitor.noteSuspend());
+  powerMonitor.addListener('resume', () => mainLagMonitor.noteResume());
+}).catch(() => { /* 挂不上就只靠单调时钟分辨 */ });
 /** MB 级的读 transcript / 重建 history.md 排成一条队：多条会话同时 attach 时一个接一个（每个自己分片让出），不一次叠满 */
 const heavyLane = createSerialLane();
 /** 正在准备发送（异步读历史 / 记忆）的会话：空闲回收不收它们（sendPrep.ts） */
@@ -1931,6 +1938,25 @@ function toolOutputForDisplay(data: any, sessionId: string): any {
   return changed ? { ...data, update: { ...u, content } } : data;
 }
 
+/**
+ * 工具调用里超长的字符串截掉（判据和形状见 `hugePayload.shrinkToolUpdate`）；工具输出的完整文本异步写到
+ * 会话 files 目录的 `.kirolex-tool-output/`（7 天后清，同 `toolOutputCap`），提示里只留路径。没超长的原样返回（`cut: false`）。
+ * `maxText` = 截之前最长那段工具输出的字符数。
+ */
+function shrinkHugeToolUpdate(sessionId: string, data: any): { data: any; maxText: number } {
+  const r = shrinkToolUpdate(data, {
+    save: (text) => {
+      /* 每段一个独立的文件（同一秒好几段也不撞名、不覆盖，见 saveFullToolOutput） */
+      const { file, written } = saveFullToolOutput(path.join(getSessionDir(sessionId), SESSION_FILES_DIR), text);
+      void written.catch((e: any) => logger.warn('tool', `超长工具输出落盘失败 sessionId=${sessionId}: ${e?.message || e}`));
+      return file;
+    },
+  });
+  if (!r.cut) return { data, maxText: r.maxText };
+  logger.warn('tool', `超长工具结果已截断 sessionId=${sessionId} id=${String(data?.update?.toolCallId || '').slice(-8)} 最长一段=${r.maxText}字符（界面和记账只用截过的）`);
+  return { data: r.data, maxText: r.maxText };
+}
+
 /** Strip kiro-cli's DECORATION from a one-shot answer so the text can be used as
  *  data. It emits ANSI colour plus a '> ' prompt marker ahead of the reply — the
  *  captured bytes for a title request are literally
@@ -2883,7 +2909,9 @@ async function primeHistoryPlanned(sessionId: string, entry: SessionEntry): Prom
           // version of this loop logged only `message`, which is why a 4-minute
           // chunk-7 failure was undiagnosable after the fact.
           let detail = '';
-          try { detail = err?.data ? (typeof err.data === 'string' ? err.data : JSON.stringify(err.data)) : ''; } catch {}
+          /* 截到几 KB（hugePayload.ts）：后端可能把整段工具结果（20MB base64）塞进错误里 */
+          capErrorMessage(err);
+          try { detail = err?.data ? capText(typeof err.data === 'string' ? err.data : JSON.stringify(err.data), ERROR_TEXT_MAX) : ''; } catch {}
           const msg = `${err?.message || 'prime failed'}${detail ? ` — ${detail}` : ''}`;
           entry.primeLastError = msg;
           // A turn is still settling in the backend (often context compaction).
@@ -12343,6 +12371,15 @@ function wireSession(sessionId: string, entry: SessionEntry) {
     mainWindow?.webContents.send('acp:update', { ...data, sessionId, ...(childSessionId ? { childSessionId } : null) });
   });
   entry.replayUpdates = (list) => { for (const d of list) onUpdate(d, true); };
+  /*
+    **超长的工具结果在进主进程的处理之前就截掉**（`shrinkHugeToolUpdate`）——「读 PDF 返回 20MB base64」：整段原样往下走的话，
+    这里的记账、发给界面的 IPC、界面缓存、界面再带回来的整份重写 transcript 全是 20MB。截之前的长度记进 `maxToolOutputThisTurn`。
+  */
+  client.toolUpdateFilter = (params) => {
+    const r = shrinkHugeToolUpdate(sessionId, params);
+    if (r.maxText > (entry.maxToolOutputThisTurn || 0)) entry.maxToolOutputThisTurn = r.maxText;
+    return r.data;
+  };
   /** onUpdate 里父回复的记账读的 update：kiro 原生子代理自己的正文 / 思考在这里被吃掉（归到它那一行，`takeSubagentOutput`），不拼进父回复 */
   function ownUpdate(d: any): any { return takeSubagentOutput(sessionId, entry, d); }
   /*
@@ -15963,7 +16000,8 @@ ${hint}` : ''}` };
             // available". Now: take over the SAME kiro-cli session with the next
             // model in the chain, persist + announce it, and resend once.
             let detail = '';
-            try { detail = err?.data ? (typeof err.data === 'string' ? err.data : JSON.stringify(err.data)) : ''; } catch {}
+            capErrorMessage(err);   // 截到几 KB（hugePayload.ts）
+            try { detail = err?.data ? capText(typeof err.data === 'string' ? err.data : JSON.stringify(err.data), ERROR_TEXT_MAX) : ''; } catch {}
             const text = `${err?.message || ''} ${detail}`;
             // The ride-along context was part of THIS failed request, so the backend
             // may never have received it. Drop the marker: the next message injects
@@ -16180,8 +16218,13 @@ ${hint}` : ''}` };
       // for many backend faults (bad session state, stale lock, concurrent
       // prompt). Log the full error + any JSON-RPC `data` detail so it is
       // diagnosable, and enrich the thrown message when it's the bare form.
-      let detail = '';
-      try { detail = err?.data ? ` — ${typeof err.data === 'string' ? err.data : JSON.stringify(err.data)}` : ''; } catch {}
+      /*
+        **先截到几 KB**（`hugePayload.promptErrorTexts`）——「读 PDF 返回 20MB base64」那次后端回 422，把整段工具结果原样塞进了
+        err.message / err.data：下面十几处分类正则、遮凭证、日志、诊断包、重发判断、抛给界面的报错全在 2000 万字符上跑，
+        日志一行 21MB。之后这里所有地方都只碰截过的这一份（err.message 原地换成截过的）。
+      */
+      capErrorMessage(err);
+      const detail = promptErrorTexts(err).detail;
       /* 这一轮的规模跟着错误一起进日志 —— 「好像 curl 那个大 json 的时候断掉了」这种判断
          原来只能靠人去翻 tool 行数。 */
       if ((err as any)?.kiroNotLoggedIn && !entry.profile.remote?.sshHost) {

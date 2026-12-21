@@ -25,9 +25,16 @@ import path from 'path';
 import type { HostOps } from './hostOps.ts';
 import { kiroCliLogPath } from './kiroCliLog.ts';
 import { redactDeep, redactFileText, redactString } from './redact.ts';
+import { capText } from './hugePayload.ts';
 
 export const KEEP_PER_SESSION = 5;
 export const COOLDOWN_MS = 60_000;
+/**
+ * 诊断包里 `prompt.txt` 最多多少字符（头 + 尾 + 原长）、`meta.json` 的错误原文最多多少字符。
+ * 「读 PDF 返回 20MB base64」那次错误原文就是整个 PDF：整段遮凭证、整段落盘既卡主进程又没有诊断价值。
+ */
+export const BUNDLE_PROMPT_MAX = 1024 * 1024;
+export const BUNDLE_ERROR_MAX = 4000;
 
 export interface BundleInput {
   sessionId: string;
@@ -91,7 +98,7 @@ export async function writeFailureBundle(input: BundleInput): Promise<string | n
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
     const dir = path.join(bundleRoot(input.home), input.sessionId, stamp);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'prompt.txt'), redactString(input.promptText ?? ''));   // 诊断包里的凭证遮掉（redact.ts）
+    fs.writeFileSync(path.join(dir, 'prompt.txt'), redactString(capText(input.promptText ?? '', BUNDLE_PROMPT_MAX)));   // 诊断包里的凭证遮掉（redact.ts）
     fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(redactDeep({
       at: new Date(now).toISOString(),
       sessionId: input.sessionId,
@@ -101,7 +108,7 @@ export async function writeFailureBundle(input: BundleInput): Promise<string | n
       toolsThisTurn: input.toolsThisTurn ?? 0,
       maxToolOutput: input.maxToolOutput ?? 0,
       promptChars: (input.promptText || '').length,
-      error: String(input.error || '').slice(0, 2000),
+      error: capText(String(input.error || ''), BUNDLE_ERROR_MAX),
     }).value, null, 2));
     /* kiro-cli 自己那份会话（状态 + 历史）—— 这是唯一能看到"后端手里是什么"的东西。
        路径挂在**跑 kiro-cli 那台机器**的 HOME 下，所以 home 从 host 问，不是 os.homedir()。 */

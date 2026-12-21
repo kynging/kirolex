@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { redactString } from './redact.ts';
+import { capText, LOG_LINE_MAX } from './hugePayload.ts';
 
 /**
  * Minimal persistent logger for the Electron main process.
@@ -104,13 +105,14 @@ function rotateIfNeeded() {
   }
 }
 
-type Level = 'INFO' | 'WARN' | 'ERROR';
+export type Level = 'INFO' | 'WARN' | 'ERROR';
 
-function write(level: Level, scope: string, message: string, extra?: unknown) {
-  ensureDir();
-  pruneOnce();
-  rotateIfNeeded();
-  const ts = new Date().toISOString();
+/**
+ * 一行日志（带结尾的换行）。**整行截到 `LOG_LINE_MAX`**（头 + 尾 + 原长，`hugePayload.capText`）——
+ * 一次 422 把 20MB 的 PDF base64 原样写进了一行，日志涨到 21MB，遮凭证的正则也在整段上跑。
+ * 先截再遮：遮凭证只在几 KB 上跑。
+ */
+export function formatLogLine(level: Level, scope: string, message: string, extra?: unknown, ts = new Date().toISOString()): string {
   let line = `${ts} [${level}] [${scope}] ${message}`;
   if (extra !== undefined) {
     let extraStr: string;
@@ -123,7 +125,16 @@ function write(level: Level, scope: string, message: string, extra?: unknown) {
     }
     line += ` :: ${extraStr}`;
   }
+  line = capText(line, LOG_LINE_MAX);
   line = redactString(line) + '\n';   // 日志里不留凭证明文（redact.ts）
+  return line;
+}
+
+function write(level: Level, scope: string, message: string, extra?: unknown) {
+  ensureDir();
+  pruneOnce();
+  rotateIfNeeded();
+  const line = formatLogLine(level, scope, message, extra);
   try { fs.appendFileSync(LOG_PATH, line); } catch {}
   const consoleFn = level === 'ERROR' ? console.error : level === 'WARN' ? console.warn : console.log;
   consoleFn(line.trimEnd());
