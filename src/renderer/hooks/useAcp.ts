@@ -4,11 +4,11 @@ import { type SubagentRow, type TurnSubagent, asTurnSubagents, appendSubagentOut
 import { withTurnSubagents } from '../subagentGroups.ts';
 import { traceSend, traceRerun } from '../sendTrace.ts';
 import { stopAndWaitOldTurn, deliverRerun, isBusyRejection, planQueuedRerunCut, RERUN_WAIT_MS, type RerunStep } from '../rerunWait.ts';
-import { noteSetSessions, setRendererPhaseSource, startRendererLagMonitor } from '../rendererLag.ts';
+import { logRendererDiag, noteSetSessions, setRendererPhaseSource, startRendererLagMonitor } from '../rendererLag.ts';
 import { isNotConnectedError, queuedSendRefusal } from '../connectingSend.ts';
 import { uiGet, uiSet, uiRemove } from '../uiStore';
 import { TASK_LISTS_KEY, normalizeTaskList, parseTaskLists, serializeTaskLists, updateTaskLists, type TaskLists } from '../taskList';
-import { remoteWarmCut, sessionsToWarm } from '../projectActivity';
+import { IDLE_DAYS, lastProjectWarmStats, recentSessionsToWarm, remoteWarmCut, sessionsToWarm, startupWarmLogLine, startupWarmPrefs } from '../projectActivity';
 import { attachedFromMain } from '../attachedSync';
 import { currentFirst, outputProvesAttached, runPerMachine, withThrottleRetry } from '../warmAttach';
 import type { TurnOutcome } from '../idleNotify';
@@ -2663,11 +2663,27 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
          */
         let splitIds: string[] = [];
         try { const raw = uiGet('kirolex-split-session'); const v = raw ? JSON.parse(raw) : []; if (Array.isArray(v)) splitIds = v; } catch {}
-        const warmIds = new Set(remoteWarmCut(
-          sessionsToWarm(sessionsRef.current, { now: Date.now(), limit, keepId: lastSid }),
-          sessionsRef.current,
-          { visible: [lastSid, ...splitIds] },
-        ));
+        /*
+          **按设置「启动时自动连接」分两路**（projectActivity.ts）：默认 recent = 最近 N 天用过的、没归档的全连，
+          不限 project，远程只受每台上限；lastProject = 上面两段说的旧行为，原样保留。两路都记一行 `[warm] startup …`。
+        */
+        const warmPrefs = startupWarmPrefs(uiGet('kirolex-settings'));
+        const now = Date.now();
+        let warmIds: Set<string>;
+        if (warmPrefs.mode === 'recent') {
+          const plan = recentSessionsToWarm(sessionsRef.current, { now, limit, keepId: lastSid, days: warmPrefs.days, visible: [lastSid, ...splitIds], perHost: warmPrefs.perHost });
+          warmIds = new Set(plan.ids);
+          logRendererDiag('warm', startupWarmLogLine({ mode: warmPrefs.mode, days: warmPrefs.days, ...plan }));
+        } else {
+          const ids = remoteWarmCut(
+            sessionsToWarm(sessionsRef.current, { now: Date.now(), limit, keepId: lastSid }),
+            sessionsRef.current,
+            { visible: [lastSid, ...splitIds] },
+          );
+          warmIds = new Set(ids);
+          /* 旧行为的 7 天闸不跟着设置变（「旧行为选项下保持原样」），日志里写它实际用的那个 */
+          logRendererDiag('warm', startupWarmLogLine({ mode: warmPrefs.mode, days: IDLE_DAYS, ...lastProjectWarmStats(sessionsRef.current, ids, { now, keepId: lastSid }) }));
+        }
         /* 当前会话先连（同一台机器的一条接一条，见下面 runPerMachine） */
         toAttach = currentFirst(sessionsRef.current.filter((s) => warmIds.has(s.id)), lastSid);
         toAttach.forEach((s) => { if (!attachedIdsRef.current.has(s.id)) markConnecting(s.id); });

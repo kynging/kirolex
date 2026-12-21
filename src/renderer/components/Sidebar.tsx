@@ -1,4 +1,4 @@
-import { projectsToCollapse, projectsToWarmNow } from '../projectActivity';
+import { projectsToCollapse, projectsToWarmNow, startupWarmPrefs } from '../projectActivity';
 import { restoreGetJson, restoreSet } from '../uiRestore';
 /** 侧栏折叠了哪些组 —— 活过 reload；「重启后恢复界面状态」开着时也活过重启（见 `restoredCollapse`）。 */
 const COLLAPSED_KEY = 'kirolex-sidebar-collapsed';
@@ -865,7 +865,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     autoCollapsed.current = true;
     /* reload 回来的：用你上次的折叠，不重算 */
     if (restoredCollapse.current) return;
-    const cold = projectsToCollapse(sessions, { now: Date.now(), keepId: currentSessionId });
+    /* 跟着设置「启动时自动连接」：recent（默认）下有近期会话的 project 不折，lastProject 下照旧只留热的那个 */
+    const warmPrefs = startupWarmPrefs(uiGet('kirolex-settings'));
+    const cold = projectsToCollapse(sessions, { now: Date.now(), keepId: currentSessionId, mode: warmPrefs.mode, days: warmPrefs.days });
     if (cold.length) {
       collapsedBeforeAuto.current = collapsed;
       setCollapsed((prev) => new Set([...prev, ...cold]));

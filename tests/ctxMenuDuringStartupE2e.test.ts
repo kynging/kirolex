@@ -105,9 +105,12 @@ test('真起应用（macOS 界面）：新建中 + 同时水化 / attach 多条�
     /* 一台远程机器（TEST-NET 地址，永远连不到真机器）：新建对话框里选它 */
     remotes: [{ id: 'devbox', label: 'devbox', sshHost: 'kx@192.0.2.10' }],
   }, null, 2));
-  const old = Date.now() - 3 * 24 * 3600_000;
+  /* Beta 那 5 条要 10 天前（超过「启动时自动连接」默认的 7 天）：启动时冷着、折叠，下面的恢复事件才会去 attach 它们 */
+  const recent = Date.now() - 3 * 24 * 3600_000;
+  const stale = Date.now() - 10 * 24 * 3600_000;
   const seeds: string[] = [];
   for (let i = 0; i < 8; i++) {
+    const old = i >= 3 ? stale : recent;
     const id = `s_17960000${String(i).padStart(5, '0')}_ctx${i}`;
     seeds.push(id);
     fs.mkdirSync(path.join(sessionsDir, id), { recursive: true });

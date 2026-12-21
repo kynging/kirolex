@@ -20,6 +20,7 @@ import { useEffect, useState } from 'react';
 import type { Settings } from '../App';
 import { normalizeExternalMode } from '../externalChange';
 import { AUTO_COMPACT_DEFAULT_PCT, AUTO_COMPACT_MAX_PCT, AUTO_COMPACT_MIN_PCT, normalizeAutoCompactPct } from '../../main/contextReminder.ts';
+import { REMOTE_WARM_PER_HOST_MAX, WARM_DAYS_MAX, WARM_DAYS_MIN, startupWarmPrefs } from '../projectActivity';
 import { TOOL_OUTPUT_DEFAULT_KB, TOOL_OUTPUT_MAX_KB, TOOL_OUTPUT_MIN_KB, normalizeToolOutputKb } from '../../main/toolOutputLimits.ts';
 
 type SettingsTab = 'appearance' | 'session' | 'usage' | 'machines' | 'security' | 'switches';
@@ -590,6 +591,40 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </div>
               <p className="settings-hint">{t('After the executor drops mid-turn, restarts, or is interrupted by the watchdog, the turn is resent automatically, up to this many times (with backoff between retries). 0 = never resend automatically. Turns you stopped yourself don’t count.')}</p>
             </div>
+            {/* 「启动时自动连接」（projectActivity.ts）：默认最近 N 天用过的全连，旧行为留作选项 */}
+            {(() => {
+              const warm = startupWarmPrefs(settings);
+              const recent = warm.mode === 'recent';
+              const set = (patch: Partial<Settings>) => onChange({ ...settings, ...patch });
+              return (
+                <div className="settings-item">
+                  <label className="settings-label">{t('Connect automatically at startup')}</label>
+                  <div className="settings-control">
+                    <select value={warm.mode} onChange={(e) => set({ startupWarmMode: e.target.value === 'lastProject' ? 'lastProject' : 'recent' })} style={{ minWidth: 220 }}>
+                      <option value="recent">{t('Recently used chats (all projects)')}</option>
+                      <option value="lastProject">{t('Only the last active project + Unassigned (saves memory)')}</option>
+                    </select>
+                  </div>
+                  <div className="settings-control">
+                    <span className="settings-value">{t('Used in the last')}</span>
+                    <button className="settings-btn" disabled={!recent || warm.days <= WARM_DAYS_MIN}
+                      onClick={() => set({ startupWarmDays: Math.max(WARM_DAYS_MIN, warm.days - 1) })}>−</button>
+                    <span className="settings-value">{t('{n} days', { n: warm.days })}</span>
+                    <button className="settings-btn" disabled={!recent || warm.days >= WARM_DAYS_MAX}
+                      onClick={() => set({ startupWarmDays: Math.min(WARM_DAYS_MAX, warm.days + 1) })}>＋</button>
+                  </div>
+                  <div className="settings-control">
+                    <span className="settings-value">{t('At most per remote machine')}</span>
+                    <button className="settings-btn" disabled={!recent || warm.perHost <= 1}
+                      onClick={() => set({ startupWarmPerHost: Math.max(1, warm.perHost - 1) })}>−</button>
+                    <span className="settings-value">{warm.perHost}</span>
+                    <button className="settings-btn" disabled={!recent || warm.perHost >= REMOTE_WARM_PER_HOST_MAX}
+                      onClick={() => set({ startupWarmPerHost: Math.min(REMOTE_WARM_PER_HOST_MAX, warm.perHost + 1) })}>＋</button>
+                  </div>
+                  <p className="settings-hint">{t('Recently used chats (default): when KiroLex starts, every chat that is not archived and was used in the last N days ({min}–{max}, default 7) is connected, in any project or Unassigned; projects with none of those start folded. Only the last active project + Unassigned: the older behaviour, which uses less memory (each connected chat is a backend process of roughly 0.4 GB). Either way the chat you land on is always connected first, archived chats are never connected, and the total stays under the executor limit (most recently used first). Remote chats on one machine share one SSH connection, so at most this many per machine are connected at startup (default 8); raise it only for machines set up with "Install AI tools". The rest connect when you open them. Takes effect at the next start.', { min: WARM_DAYS_MIN, max: WARM_DAYS_MAX })}</p>
+                </div>
+              );
+            })()}
             {/* 上下文越满每轮越贵：到阈值时自动压缩（默认关，阈值 75，50–90）—— 判据 main/contextReminder.ts */}
             <div className="settings-item">
               <label className="settings-label">{t('Auto-compact when context reaches X%')}</label>

@@ -260,6 +260,13 @@ export const ZH_SHELL: Record<string, string> = {
   /* 侧栏会话菜单：主动调出排查选择器（recoveryRequest.ts） */
   'Troubleshoot stuck chat…': '排查卡住 / 被拦…',
   'Troubleshoot a stuck or blocked chat: switch model or engine, roll back to an earlier message, or start a new backend session.': '排查卡住或被拦的会话：换模型或引擎、回滚到之前的某条消息，或者换一个后端会话。',
+  // ── SettingsDialog 会话页：启动时自动连接（projectActivity.ts）──
+  'Connect automatically at startup': '启动时自动连接',
+  'Recently used chats (all projects)': '最近用过的会话（所有 project）',
+  'Only the last active project + Unassigned (saves memory)': '只连上一个活跃的 project + 未分组（省内存）',
+  'Used in the last': '最近',
+  'At most per remote machine': '每台远程机器最多',
+  'Recently used chats (default): when KiroLex starts, every chat that is not archived and was used in the last N days ({min}–{max}, default 7) is connected, in any project or Unassigned; projects with none of those start folded. Only the last active project + Unassigned: the older behaviour, which uses less memory (each connected chat is a backend process of roughly 0.4 GB). Either way the chat you land on is always connected first, archived chats are never connected, and the total stays under the executor limit (most recently used first). Remote chats on one machine share one SSH connection, so at most this many per machine are connected at startup (default 8); raise it only for machines set up with "Install AI tools". The rest connect when you open them. Takes effect at the next start.': '最近用过的会话（默认）：KiroLex 启动时，所有没归档、最近 N 天（{min}–{max}，默认 7）用过的会话都自动连接，不管在哪个 project 还是未分组；一条这样的会话都没有的 project 启动时折叠。只连上一个活跃的 project + 未分组：原来的行为，更省内存（每条连着的会话是一个约 0.4 GB 的后端进程）。两种都会先连你落在的那条会话，已归档的一律不连，总数不超过执行器上限（超了先连最近用过的）。同一台远程机器上的会话共用一条 SSH 连接，所以启动时每台最多连这么多条（默认 8）；只有跑过「安装 AI 工具」的机器才建议调高。其余的点开时再连。下次启动生效。',
   // ── SettingsDialog 会话页：自动压缩 ──
   'Auto-compact when context reaches X%': '上下文到 X% 时自动压缩',
   'Local tool output limit': '本机工具输出上限',

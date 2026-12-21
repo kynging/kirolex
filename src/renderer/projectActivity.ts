@@ -45,8 +45,22 @@ export interface WarmCandidate {
   /** Last activity. `Session.timestamp` in the renderer — the field the sidebar already sorts by. */
   timestamp: number;
   archived?: boolean;
+  /** 远程会话的机器（`remoteId` 优先，和 warmAttach.runPerMachine 同一个键）—— 只有 recent 模式的每台上限用 */
+  remoteHost?: string;
+  remoteId?: string;
+  /**
+   * 真正的最后活动（最后一条对话消息的 ts，主进程记录的 `lastActivityAt`）。`timestamp` 水化时来自 `record.updatedAt`，
+   * 写执行器状态、改配置也会刷新它 —— 所以 recent 模式按这个判「最近用过」（`activityAt`），缺了才退回 `timestamp`。
+   * 旧模式不看它（「旧模式输出与现在一致」）。
+   */
+  lastActivityAt?: number;
 }
 
+/** recent 模式的「最后活动」：有效的 `lastActivityAt` 优先，否则 `timestamp`。筛选、排序、折叠、日志统计共用这一个。 */
+export const activityAt = (s: WarmCandidate): number => {
+  const a = Number(s?.lastActivityAt);
+  return Number.isFinite(a) && a > 0 ? a : Number(s?.timestamp) || 0;
+};
 const named = (s: WarmCandidate): string => (typeof s.projectId === 'string' ? s.projectId.trim() : '');
 const usable = (s: WarmCandidate): boolean =>
   !!s?.id && !String(s.id).startsWith('pending_') && !s.archived;
@@ -159,8 +173,19 @@ export function warmedProject(
  */
 export function projectsToCollapse(
   sessions: WarmCandidate[],
-  opts: { now: number; keepId?: string | null; days?: number },
+  opts: { now: number; keepId?: string | null; days?: number; mode?: StartupWarmMode },
 ): string[] {
+  /*
+    recent 模式（新默认）：有会话会被自动连接的 project 不折 —— 也就是有一条**没归档**、N 天内动过的会话，
+    或者落屏那条在它里面；全部会话都超过 N 天的才折。和 `recentSessionsToWarm` 用同一个「近期」判据。
+  */
+  if (opts.mode === 'recent') {
+    const cutoff = opts.now - (opts.days ?? IDLE_DAYS) * DAY_MS;
+    const kept = opts.keepId ? sessions.find((s) => s.id === opts.keepId && usable(s)) : undefined;
+    const live = new Set(sessions.filter((s) => usable(s) && activityAt(s) >= cutoff).map(named));
+    if (kept) live.add(named(kept));
+    return [...lastActiveByProject(sessions).keys()].filter((p) => !live.has(p)).sort();
+  }
   const warm = warmedProject(sessions, opts);
   return [...lastActiveByProject(sessions).keys()].filter((p) => p !== warm).sort();
 }
@@ -186,7 +211,110 @@ export function sessionsToWarm(sessions: WarmCandidate[], opts: WarmOptions): st
   return live.slice(0, Math.max(0, limit)).map((s) => s.id);
 }
 
-/** 启动时除了看得见的那几条，远程会话再多连几条「最近用过的」。 */
+/**
+ * ## 启动时自动连接：两种模式（设置 → 会话「启动时自动连接」）
+ *
+ * 「启动时自动连接最近用过的所有未归档会话（不限 project）」（2026-12-21）推翻了上面 2026-08 那条
+ * 「默认只预热上一个活跃的 project 和 unassigned」：
+ *   `recent`       （默认）所有没归档、最后活动在最近 N 天内的会话，跨所有 project 和未分组 —— `recentSessionsToWarm`
+ *   `lastProject`  旧行为，给想省内存的人 —— `sessionsToWarm` + `remoteWarmCut`，一字未改
+ * 两种模式下落屏那条都必连、排最前；总数都受执行器上限 `limit` 约束；归档的一律不连。
+ */
+export type StartupWarmMode = 'recent' | 'lastProject';
+export const WARM_DAYS_MIN = 1;
+export const WARM_DAYS_MAX = 30;
+/**
+ * **recent 模式下同一台远程机器启动时最多连几条**（看得见的不受它限，但占名额）。
+ *
+ * 为什么还要每台上限：一台机器的所有远程执行器共用 ssh ControlMaster 主连接，每个占一个 session。
+ * sshMux 现在的能力（d4fc601）是 bootstrap 把 sshd `MaxSessions` 调到 64、满了**再开一条**主连接重试一次——
+ * 也就是没跑过「安装 AI 工具」的机器（MaxSessions 还是默认 10）最多两条主连接约 20 个 session，而这些 session
+ * 还要分给切换组合、远端清理这些一次性命令。启动时一口气把一台机器连满，之后的操作就会报
+ * `Session open refused by peer`。8 条在 10 的单连接下也留了余量；跑过 bootstrap 的机器可以在设置里调高（最多 64）。
+ * 原来的 RECENT_REMOTE_WARM=2 只在 lastProject 模式里还用。
+ */
+export const REMOTE_WARM_PER_HOST_DEFAULT = 8;
+export const REMOTE_WARM_PER_HOST_MAX = 64;
+
+export interface StartupWarmPrefs { mode: StartupWarmMode; days: number; perHost: number }
+
+const clampInt = (v: unknown, min: number, max: number, def: number): number => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && v !== null && v !== '' ? Math.min(max, Math.max(min, n)) : def;
+};
+
+/** 从渲染层设置（`kirolex-settings` 的 JSON 串，或已解析的对象）读这三项；读不出就是默认。 */
+export function startupWarmPrefs(raw: unknown): StartupWarmPrefs {
+  let o: Record<string, unknown> = {};
+  try {
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (v && typeof v === 'object') o = v as Record<string, unknown>;
+  } catch { /* 坏的就当没设过 */ }
+  return {
+    mode: o.startupWarmMode === 'lastProject' ? 'lastProject' : 'recent',
+    days: clampInt(o.startupWarmDays, WARM_DAYS_MIN, WARM_DAYS_MAX, IDLE_DAYS),
+    perHost: clampInt(o.startupWarmPerHost, 1, REMOTE_WARM_PER_HOST_MAX, REMOTE_WARM_PER_HOST_DEFAULT),
+  };
+}
+
+export interface WarmStats { picked: number; skippedArchived: number; capped: number }
+
+/** 归档了、但按「近期」（或落屏 / 可见）本该被连的那些 —— 日志里的 skippedArchived */
+function archivedSkipped(sessions: WarmCandidate[], cutoff: number, keep: ReadonlySet<string>, at: (s: WarmCandidate) => number): number {
+  return sessions.filter((s) => !!s?.id && s.archived && (at(s) >= cutoff || keep.has(s.id))).length;
+}
+
+/**
+ * recent 模式（新默认）启动时给哪些会话起 executor。
+ *
+ * 候选 = 没归档的、N 天内动过的会话，不管在哪个 project 还是未分组；外加落屏那条（`keepId`）和分屏里看得见的
+ * （`visible`），它们不看时间。排序：落屏那条 → 其余可见的 → 按最后活动倒序；按这个顺序取到 `limit` 条为止，
+ * 同一台远程机器超过 `perHost` 条的跳过（可见的不受限）。`capped` = 被上限（总数或每台）砍掉的候选数。
+ */
+export function recentSessionsToWarm(
+  sessions: WarmCandidate[],
+  opts: { now: number; limit: number; keepId?: string | null; days?: number; visible?: Array<string | null | undefined>; perHost?: number },
+): WarmStats & { ids: string[] } {
+  const { now, limit, keepId, days = IDLE_DAYS, perHost = REMOTE_WARM_PER_HOST_DEFAULT } = opts;
+  const cutoff = now - days * DAY_MS;
+  const visible = new Set((opts.visible || []).filter(Boolean) as string[]);
+  if (keepId) visible.add(keepId);
+  const at = activityAt;
+  const rank = (s: WarmCandidate) => (s.id === keepId ? 0 : visible.has(s.id) ? 1 : 2);
+  const candidates = sessions
+    .filter((s) => usable(s) && (visible.has(s.id) || at(s) >= cutoff))
+    .sort((a, b) => rank(a) - rank(b) || at(b) - at(a));
+  const perMachine = new Map<string, number>();
+  const ids: string[] = [];
+  let capped = 0;
+  for (const s of candidates) {
+    const machine = s.remoteId || s.remoteHost || '';
+    const used = machine ? perMachine.get(machine) ?? 0 : 0;
+    if (ids.length >= Math.max(0, limit) || (machine && !visible.has(s.id) && used >= perHost)) { capped++; continue; }
+    ids.push(s.id);
+    if (machine) perMachine.set(machine, used + 1);
+  }
+  return { ids, picked: ids.length, skippedArchived: archivedSkipped(sessions, cutoff, visible, at), capped };
+}
+
+/** lastProject 模式的日志统计：`capped` = 没有上限 / 远程裁剪时本该连、最后没连的数 */
+export function lastProjectWarmStats(
+  sessions: WarmCandidate[],
+  picked: string[],
+  opts: { now: number; keepId?: string | null; days?: number },
+): WarmStats {
+  const days = opts.days ?? IDLE_DAYS;
+  const uncapped = sessionsToWarm(sessions, { now: opts.now, limit: Infinity, keepId: opts.keepId, days });
+  const keep = new Set(opts.keepId ? [opts.keepId] : []);
+  return { picked: picked.length, skippedArchived: archivedSkipped(sessions, opts.now - days * DAY_MS, keep, (s) => Number(s.timestamp) || 0), capped: Math.max(0, uncapped.length - picked.length) };
+}
+
+/** 主进程日志那一行（scope `warm`，logger 自己加 `[warm]`） */
+export function startupWarmLogLine(d: WarmStats & { mode: StartupWarmMode; days: number }): string {
+  return `startup mode=${d.mode} days=${d.days} picked=${d.picked} skippedArchived=${d.skippedArchived} capped=${d.capped}`;
+}
+
+/** lastProject 模式：启动时除了看得见的那几条，远程会话再多连几条「最近用过的」。 */
 export const RECENT_REMOTE_WARM = 2;
 
 /**

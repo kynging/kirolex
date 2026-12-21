@@ -839,6 +839,15 @@ export interface Settings {
   /** 被非人为原因打断（执行器死了、重启、看门狗）的那一轮最多自动重发几次。0 = 不重发。默认 10。 */
   autoRetryMax?: number;
   /**
+   * 启动时自动连接哪些会话（projectActivity.ts `startupWarmPrefs`）：默认 'recent' = 最近 N 天用过的、没归档的全连，
+   * 不限 project；'lastProject' = 旧行为，只上一个活跃的 project + 未分组。
+   */
+  startupWarmMode?: 'recent' | 'lastProject';
+  /** recent 模式的 N 天，1–30，默认 7（`IDLE_DAYS`）。 */
+  startupWarmDays?: number;
+  /** recent 模式下同一台远程机器启动时最多连几条，1–64，默认 8（`REMOTE_WARM_PER_HOST_DEFAULT`）。 */
+  startupWarmPerHost?: number;
+  /**
    * 重启后恢复界面状态 —— 左侧会话栏收没收起、各组折叠、comment 模式和每份文件里的 comment 标记。
    * 关了只活过窗口 reload（见 `uiRestore`）。默认开。
    */
