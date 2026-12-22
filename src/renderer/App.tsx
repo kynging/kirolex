@@ -40,7 +40,7 @@ import { WorkspacePanel } from './components/WorkspacePanel';
 import { ReviewPane, isDeckPath, moveReviewMarks } from './components/ReviewPane';
 import { PreviewChangeLayer } from './components/PreviewChangeLayer';
 import { previewTooLarge } from './previewChanges';
-import { FileEventCoalescer, fileChangeAction, loadedVersionAction, normalizeExternalMode, pendingMarksIn, REVIEW_MARKS_KEY, type ExternalChangeMode, type FileChangeOrigin } from './externalChange';
+import { FileEventCoalescer, fileChangeAction, loadedVersionAction, pendingMarksIn, REVIEW_MARKS_KEY, type FileChangeOrigin } from './externalChange';
 import { PreviewFind } from './components/PreviewFind';
 import { findOwner, isInPreview, previewSearchable } from './previewFind';
 import { scrollHostOf, restoreScroll } from './tabScroll';
@@ -867,11 +867,6 @@ export interface Settings {
    * 现成的（settings 是 React state，一变整棵树重渲染），而语言正是渲染输入。
    */
   language: Lang;
-  /**
-   * 右侧预览里的文件**在 KiroLex 外**被改了（别的编辑器、外部程序、git 切换）怎么办：`prompt`（默认）= 标签顶上出提示条让你选；
-   * `reload` = 自动重新加载 —— 这份文件上有没提交的批注 / 草稿时仍然先问。KiroLex 自己的写入不看这一项，总是直接更新。
-   */
-  externalFileChange?: ExternalChangeMode;
 }
 
 export type SplitGrid = '1x1' | '1x2' | '2x1' | '2x2';
@@ -888,7 +883,7 @@ export const SPLIT_GRIDS: Record<SplitGrid, { rows: number; cols: number; capaci
   // grids fall back to 2x2 (see loadSettings).
 };
 
-const DEFAULT_SETTINGS: Settings = { fontSize: 12, uiZoom: UI_ZOOM_DEFAULT, fontFamily: '', monoFontFamily: '', theme: 'dark', contrast: 'standard', accentColor: '', themeDark: 'kirolex-dark', themeLight: 'kirolex-light', syncAppearance: true, mergeQueuedMessages: false, autoCompactContext: false, autoCompactPct: AUTO_COMPACT_DEFAULT_PCT, toolOutputKb: TOOL_OUTPUT_DEFAULT_KB, memoryFullEveryTurn: false, memoryFullInterval: MEMORY_FULL_INTERVAL_DEFAULT, autoFoldThinking: false, autoFoldTools: true, recoverInterruptedTurns: true, autoRetryMax: 10, restoreUiState: true, engineAccents: true, splitGrid: '1x2', externalFileChange: 'prompt', language: 'zh' };
+const DEFAULT_SETTINGS: Settings = { fontSize: 12, uiZoom: UI_ZOOM_DEFAULT, fontFamily: '', monoFontFamily: '', theme: 'dark', contrast: 'standard', accentColor: '', themeDark: 'kirolex-dark', themeLight: 'kirolex-light', syncAppearance: true, mergeQueuedMessages: false, autoCompactContext: false, autoCompactPct: AUTO_COMPACT_DEFAULT_PCT, toolOutputKb: TOOL_OUTPUT_DEFAULT_KB, memoryFullEveryTurn: false, memoryFullInterval: MEMORY_FULL_INTERVAL_DEFAULT, autoFoldThinking: false, autoFoldTools: true, recoverInterruptedTurns: true, autoRetryMax: 10, restoreUiState: true, engineAccents: true, splitGrid: '1x2', language: 'zh' };
 
 /** One open file in the viewer. Content and view state live PER TAB so switching
  *  back restores exactly what you were looking at. */
@@ -1108,7 +1103,8 @@ function loadSettings(): Settings {
       merged.toolOutputKb = normalizeToolOutputKb(merged.toolOutputKb);
       merged.memoryFullEveryTurn = merged.memoryFullEveryTurn === true;
       merged.memoryFullInterval = normalizeMemoryFullInterval(merged.memoryFullInterval);
-      merged.externalFileChange = normalizeExternalMode(merged.externalFileChange);
+      /* 旧版设置里的「外部修改时：提示 / 自动重新加载」这一项已经去掉（外部修改总是实时更新）—— 读到就丢掉，不报错 */
+      delete (merged as Settings & { externalFileChange?: unknown }).externalFileChange;
       return merged;
     }
   } catch {}
@@ -1793,9 +1789,6 @@ const App: React.FC = () => {
     };
   }, []);
   const [settings, setSettings] = useState<Settings>(loadSettings);
-  /** 文件变化的监听只挂一次（见 `onWorkspaceFileChanged` 那段），从 ref 读此刻的设置 */
-  const externalModeRef = useRef<ExternalChangeMode>('prompt');
-  externalModeRef.current = normalizeExternalMode(settings.externalFileChange);
   // App 自己在 <LangProvider> 外面（它就是那个 Provider 的父组件），useT() 在这里只会拿到默认的中文 ——
   // 所以 App 里的文案直接按 settings.language 取。身份随语言变，进了 useMemo/useCallback 依赖也会跟着重算。
   const t = useMemo(
@@ -2847,7 +2840,7 @@ const App: React.FC = () => {
    *  was out of date. `raw` and the scroll position are preserved deliberately -- a
    *  refresh must not throw away the rendered/source choice or jump to the top. */
   const refreshFileTab = useCallback(async (tabId: string, filePath: string) => {
-    /* 这次读是「KiroLex 写了这一版」触发的：读回来的必须正是那一版，否则留着旧预览、按外部修改提示（见 loadedVersionAction） */
+    /* 这次读是「KiroLex 写了这一版」触发的：读回来的不是那一版（中间被外面改了）就按外部修改处理：有草稿时留着旧预览、出提示条（见 loadedVersionAction） */
     const expectVersion = verifyHashRef.current[tabId];
     delete verifyHashRef.current[tabId];
     try {
@@ -2855,7 +2848,7 @@ const App: React.FC = () => {
       const owner = fileTabsRef.current.find((t) => t.id === tabId)?.ownerSessionId;
       const result = await window.kiroApi.workspaceRead(owner || currentSessionId, filePath);
       if (loadedVersionAction({
-        expected: expectVersion, loaded: result?.versionHash, mode: externalModeRef.current,
+        expected: expectVersion, loaded: result?.versionHash,
         pendingMarks: pendingMarksIn(restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY), owner, filePath),
       }) === 'prompt') {
         setFileTabs((prev) => prev.map((x) => (x.id === tabId ? { ...x, external: Date.now(), stale: false } : x)));
@@ -2899,12 +2892,12 @@ const App: React.FC = () => {
         return;
       }
       /*
-        **外部改的不自动重载**（主进程按内容哈希判的来源，见 main/writeOrigin.ts）：标签顶上出提示条，正文先留着旧的。
-        设置成自动重新加载时照样直接读 —— 但这份文件上有没提交的批注 / 草稿时总是先问（`fileChangeAction`）。
+        外部改的也直接实时读（主进程按内容哈希判的来源，见 main/writeOrigin.ts）—— 唯一的例外：这份文件上有没提交的
+        批注 / 草稿时先问（标签顶上出提示条，正文先留着旧的，`fileChangeAction`），静默重载会让按行号挂着的草稿对到别的行上。
       */
       const marks = restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY);
       const held = new Set(hits.filter((hit) => fileChangeAction({
-        origin, mode: externalModeRef.current, pendingMarks: pendingMarksIn(marks, hit.ownerSessionId, hit.path),
+        origin, pendingMarks: pendingMarksIn(marks, hit.ownerSessionId, hit.path),
       }) === 'prompt').map((hit) => hit.id));
       if (held.size) {
         const at = Date.now();
@@ -6010,18 +6003,10 @@ const App: React.FC = () => {
                 ))}
               </div>
               <div className="workspace-file-actions">
-                {/* Manual refresh as well as the watcher: fs.watch does not fire for
-                    every writer on every filesystem (network mounts, some containers),
-                    and a button costs nothing when it does not. */}
-                {fileViewer && !fileViewer.gone && (
-                  <button
-                    className="text-btn"
-                    title={t('Re-read this file from disk (keeps scroll position and current view)')}
-                    onClick={() => void refreshFileTab(fileViewer.id, fileViewer.path)}
-                  >
-                    ⟳ {t('Refresh')}
-                  </button>
-                )}
+                {/*
+                  没有「⟳ 刷新」了（2026-12-22：「不要重新加载按钮，文件变了就实时更新」）—— 文件一变就自动读：
+                  fs.watch 盯着目录，不触发的文件系统（网络盘、某些容器）有主进程每 2 秒一次的 stat 轮询兜底（`VIEWER_POLL_MS`）。
+                */}
                 {fileViewer && (
                   <button
                     className="text-btn"

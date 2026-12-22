@@ -20885,7 +20885,7 @@ ${hint}` : ''}` };
   let viewerPoll: NodeJS.Timeout | null = null;
   const VIEWER_POLL_MS = 2000;
   /** 哈希对不上时等多久复核一次（见 `viewerChanged`） */
-  const ORIGIN_RECHECK_MS = 1200;
+  const ORIGIN_RECHECK_MS = 600;
 
   function stopViewerWatch(): void {
     for (const w of viewerWatchers.values()) { try { w.close(); } catch { /* already closed */ } }

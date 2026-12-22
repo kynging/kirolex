@@ -41,10 +41,11 @@ describe('预览侧栏顶部排版', () => {
     assert.match(panel, /className="file-panel-top"/);
   });
 
-  test('右侧依次是 ⟳ 刷新、📂 打开位置、✕；没有 Download', () => {
+  test('右侧依次是 📂 打开位置、✕；没有 ⟳ 刷新（2026-12-22：文件变了就实时更新）、没有 Download', () => {
     const panel = APP.slice(APP.indexOf('className="workspace-file-panel"'), APP.indexOf('className="workspace-file-modal-body"'));
-    const a = panel.indexOf("⟳ {t('Refresh')}"), b = panel.indexOf("📂 {t('Open location')}"), c = panel.indexOf('settings-close');
-    assert.ok(a > 0 && a < b && b < c, '顺序：刷新 → 打开位置 → 关闭');
+    const b = panel.indexOf("📂 {t('Open location')}"), c = panel.indexOf('settings-close');
+    assert.ok(b > 0 && b < c, '顺序：打开位置 → 关闭');
+    assert.ok(!panel.includes("⟳ {t('Refresh')}"), '没有刷新按钮');
     assert.ok(!panel.includes('Download'));
     assert.ok(panel.includes(`isMac ? t('Show in Finder') : t('Show in Explorer')`));
     assert.ok(panel.includes('disabled={!!fileViewer.gone}'));

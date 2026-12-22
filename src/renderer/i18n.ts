@@ -233,8 +233,6 @@ const ZH_BASE: Record<string, string> = {
   'Show the raw file': '显示文件原文',
   '◉ Rendered': '◉ 渲染',
   '◎ Raw': '◎ 原文',
-  'Re-read this file from disk (keeps scroll position and current view)':
-    '从磁盘重新读取这个文件（保留滚动位置和当前视图）',
   'Close panel': '关闭面板',
   'Close tab': '关闭标签',
   'Formatted for display (the file itself is minified JSON). Click “Raw” to see it unformatted.':

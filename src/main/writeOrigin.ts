@@ -2,7 +2,7 @@
  * **右侧预览里一份文件变了 —— 是 KiroLex 写的，还是外面改的？**（PURE，测试 `tests/writeOrigin.test.ts`）
  *
  * KiroLex 自己的写入（本会话模型的写文件工具、`local_write`、侧栏批注写回、改讲稿的脚本……）是默认改动入口：
- * 预览直接更新并标出改了哪里。别的来源（别的编辑器、外部程序、git 切换）不自动重载，预览顶上出提示条让用户选。
+ * 预览直接更新并标出改了哪里。别的来源（别的编辑器、外部程序、git 切换）也实时重载，只有那份文件上有没提交的批注 / 草稿时先出提示条问一句。
  *
  * 判据**只有内容哈希**：写之前（或写的同时）记下「写完之后这份文件应该是什么内容」的哈希（`expect`），
  * watcher 收到变化时读出盘上内容算哈希（`classify`）—— 对得上 = `kirolex`，对不上 = `external`。
@@ -10,7 +10,7 @@
  *   - 模型的写文件工具不经过 KiroLex 写盘（执行器自己写），但 ACP 的工具调用里带着它要写什么：
  *     整份新内容（Write / create）、或者「把哪段换成哪段」（Edit / str_replace / diff）。按写之前那一版正文把这次改动
  *     算出来（`editCandidates`），记下结果的哈希；
- *   - 跑命令（execute）不知道它会写什么、写成什么样 —— **不认**，它造成的变化按外部修改提示。
+ *   - 跑命令（execute）不知道它会写什么、写成什么样 —— **不认**，它造成的变化按外部修改处理。
  *     模型命令跑着的时候你在别的编辑器里改了文件，同样是对不上 → 提示，不会被当成 KiroLex 写的直接重载。
  */
 import { createHash } from 'node:crypto';
@@ -262,7 +262,7 @@ function replaceIn(pre: string, oldText: string, newText: string, all?: boolean)
 /**
  * 这次改动写完之后文件**可能**是什么内容（每种都记哈希；写盘的结果只要是其中之一就算 KiroLex 的）。
  * `pres` = 写之前那一版正文的几个候选（此刻盘上的、预览上次读到的、再上一次的 —— 工具更新和 watcher 谁先到不一定）。
- * 算不出来（原文里找不到要换的那段）就没有候选：这次变化会按外部修改提示，宁可多问一次，不冒认。
+ * 算不出来（原文里找不到要换的那段）就没有候选：这次变化按外部修改处理，不冒认。
  */
 export function editCandidates(pres: Array<string | null | undefined>, edit: ToolEdit): string[] {
   const out = new Set<string>();

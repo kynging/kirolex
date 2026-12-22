@@ -18,7 +18,6 @@ import { mergeHelperModelLists, planHelperRoute, helperChoiceText, LOCAL_MACHINE
 import React from 'react';
 import { useEffect, useState } from 'react';
 import type { Settings } from '../App';
-import { normalizeExternalMode } from '../externalChange';
 import { AUTO_COMPACT_DEFAULT_PCT, AUTO_COMPACT_MAX_PCT, AUTO_COMPACT_MIN_PCT, normalizeAutoCompactPct } from '../../main/contextReminder.ts';
 import { REMOTE_WARM_PER_HOST_MAX, WARM_DAYS_MAX, WARM_DAYS_MIN, startupWarmPrefs } from '../projectActivity';
 import { TOOL_OUTPUT_DEFAULT_KB, TOOL_OUTPUT_MAX_KB, TOOL_OUTPUT_MIN_KB, normalizeToolOutputKb } from '../../main/toolOutputLimits.ts';
@@ -671,21 +670,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <option value="2x2">{t('2 rows × 2 cols (maximum)')}</option>
                 </select>
               </div>
-            </div>
-            {/* 右侧预览：文件在 KiroLex 外被改了怎么办（KiroLex 自己的写入总是直接更新，见 externalChange.ts） */}
-            <div className="settings-item">
-              <label className="settings-label">{t('When a previewed file is changed outside KiroLex')}</label>
-              <div className="settings-control">
-                <select
-                  value={normalizeExternalMode(settings.externalFileChange)}
-                  onChange={(event) => onChange({ ...settings, externalFileChange: normalizeExternalMode(event.target.value) })}
-                  style={{ minWidth: 160 }}
-                >
-                  <option value="prompt">{t('Ask (default)')}</option>
-                  <option value="reload">{t('Reload automatically')}</option>
-                </select>
-              </div>
-              <p className="settings-hint">{t('Changes KiroLex makes itself (the model’s file tools, comment write-backs, speaker-notes edits) always update the preview right away and mark what changed. This only decides what happens with other changes (another editor, an outside program, a git checkout): show a bar at the top of the tab and let you choose, or reload right away. If the file still has unsubmitted comments or drafts, KiroLex asks first either way.')}</p>
             </div>
 
             <div className="settings-item">

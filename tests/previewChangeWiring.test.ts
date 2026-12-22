@@ -81,8 +81,9 @@ describe('渲染端：怎么处理', () => {
   const at = APP.indexOf('// Apply a disk change: refresh the visible tab immediately, mark the others stale.');
   const handler = APP.slice(at, APP.indexOf('}, [refreshFileTab]);', at));
 
-  test('外部修改（按设置 + 有没有草稿判）不重载，只给标签挂上提示', () => {
-    assert.match(handler, /fileChangeAction\(\{\s*origin, mode: externalModeRef\.current, pendingMarks: pendingMarksIn\(marks, hit\.ownerSessionId, hit\.path\),/);
+  test('外部修改只在这份文件有草稿时不重载、给标签挂上提示；没草稿就和 KiroLex 的写入一样直接读', () => {
+    assert.match(handler, /fileChangeAction\(\{\s*origin, pendingMarks: pendingMarksIn\(marks, hit\.ownerSessionId, hit\.path\),/);
+    assert.doesNotMatch(APP, /externalModeRef/);
     assert.match(handler, /held\.has\(t\.id\) \? \{ \.\.\.t, external: at, stale: false \} : t/);
     assert.match(handler, /if \(held\.has\(hit\.id\)\) continue;/);
   });
@@ -149,12 +150,27 @@ describe('渲染端：怎么处理', () => {
   });
 });
 
-describe('设置', () => {
-  test('「外部修改时：提示（默认）/ 自动重新加载」', () => {
-    assert.match(SETTINGS, /<option value="prompt">\{t\('Ask \(default\)'\)\}<\/option>/);
-    assert.match(SETTINGS, /<option value="reload">\{t\('Reload automatically'\)\}<\/option>/);
-    assert.match(APP, /externalFileChange: 'prompt', language: 'zh' \};/);
-    assert.match(APP, /merged\.externalFileChange = normalizeExternalMode\(merged\.externalFileChange\);/);
+describe('设置（2026-12-22：去掉「外部修改时：提示 / 自动重新加载」）', () => {
+  test('设置里没有外部修改模式这一项', () => {
+    assert.doesNotMatch(SETTINGS, /externalFileChange|normalizeExternalMode|When a previewed file is changed outside KiroLex/);
+    assert.doesNotMatch(SETTINGS, /\{t\('Ask \(default\)'\)\}|\{t\('Reload automatically'\)\}/);
+    assert.doesNotMatch(read('src', 'renderer', 'externalChange.ts'), /ExternalChangeMode|normalizeExternalMode/);
+  });
+
+  test('默认设置里不再有这一项；旧设置里存着的 prompt 读到就丢掉，不报错', () => {
+    assert.doesNotMatch(APP.slice(APP.indexOf('const DEFAULT_SETTINGS'), APP.indexOf('\n', APP.indexOf('const DEFAULT_SETTINGS'))), /externalFileChange/);
+    assert.match(APP, /delete \(merged as Settings & \{ externalFileChange\?: unknown \}\)\.externalFileChange;/);
+  });
+});
+
+describe('预览栏顶上没有「⟳ 刷新」按钮（文件变了就实时更新）', () => {
+  test('预览栏顶部只剩 📂 打开位置 和 ✕', () => {
+    const at = APP.indexOf('<div className="workspace-file-actions">');
+    const actions = APP.slice(at, APP.indexOf('<div className="preview-find-anchor">', at));
+    assert.doesNotMatch(actions, /⟳ \{t\('Refresh'\)\}|t\('Refresh'\)|void refreshFileTab/);
+    assert.match(actions, /📂 \{t\('Open location'\)\}/);
+    assert.match(actions, /onClick=\{\(\) => dropTabsOf\(\[currentSessionId\]\)\}/);
+    assert.doesNotMatch(APP, /Re-read this file from disk/);
   });
 });
 

@@ -94,10 +94,12 @@ describe('a refresh keeps what the user chose', () => {
     assert.match(app, /if \(tab\?\.stale \|\| tab\?\.unread\) void refreshFileTab\(tab\.id, tab\.path\);/);
   });
 
-  test('a manual refresh exists too', () => {
-    // fs.watch does not fire for every writer on every filesystem (network mounts,
-    // some container bind mounts), and the button costs nothing when it does.
-    assert.match(app, /⟳ 刷新/);
-    assert.match(app, /onClick=\{\(\) => void refreshFileTab\(fileViewer\.id, fileViewer\.path\)\}/);
+  test('no manual refresh button: the watcher plus the stat poll keep the viewer live', () => {
+    // 2026-12-22: "不要重新加载按钮，文件变了就实时更新". The button only existed for
+    // filesystems where fs.watch does not fire, and the main-process poll (VIEWER_POLL_MS)
+    // already covers those -- so the viewer refreshes itself everywhere.
+    assert.doesNotMatch(app, /⟳ \{t\('Refresh'\)\}/);
+    assert.doesNotMatch(app, /onClick=\{\(\) => void refreshFileTab\(fileViewer\.id, fileViewer\.path\)\}/);
+    assert.match(main, /const VIEWER_POLL_MS = 2000;/);
   });
 });

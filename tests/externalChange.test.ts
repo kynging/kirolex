@@ -9,34 +9,25 @@
  */
 import { test, describe, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { fileChangeAction, loadedVersionAction, normalizeExternalMode, countSavedMarks, pendingMarksIn, FileEventCoalescer } from '../src/renderer/externalChange.ts';
+import { fileChangeAction, loadedVersionAction, countSavedMarks, pendingMarksIn, FileEventCoalescer } from '../src/renderer/externalChange.ts';
 
-describe('来源判断 → 动作', () => {
-  test('KiroLex 写入（哈希对得上）→ 直接更新', () => {
-    assert.equal(fileChangeAction({ origin: 'kirolex', mode: 'prompt', pendingMarks: 0 }), 'reload');
-    assert.equal(fileChangeAction({ origin: 'kirolex', mode: 'prompt', pendingMarks: 3 }), 'reload');
+describe('来源判断 → 动作（2026-12-22：文件变了就实时更新，只有草稿时先问）', () => {
+  test('KiroLex 写入 → 直接更新（有没有草稿都一样，和原来一致）', () => {
+    assert.equal(fileChangeAction({ origin: 'kirolex', pendingMarks: 0 }), 'reload');
+    assert.equal(fileChangeAction({ origin: 'kirolex', pendingMarks: 3 }), 'reload');
   });
 
-  test('外部修改 → 出提示，不重载（默认设置）', () => {
-    assert.equal(fileChangeAction({ origin: 'external', mode: 'prompt', pendingMarks: 0 }), 'prompt');
+  test('外部修改、这份文件上没有草稿 → 直接实时重新加载（不再出「重新加载 / 忽略」提示条）', () => {
+    assert.equal(fileChangeAction({ origin: 'external', pendingMarks: 0 }), 'reload');
   });
 
-  test('设置成自动重新加载 → 外部修改也直接重载', () => {
-    assert.equal(fileChangeAction({ origin: 'external', mode: 'reload', pendingMarks: 0 }), 'reload');
-  });
-
-  test('有没提交的批注 / 草稿时，就算设置了自动重新加载也先问（不静默动草稿）', () => {
-    assert.equal(fileChangeAction({ origin: 'external', mode: 'reload', pendingMarks: 2 }), 'prompt');
+  test('外部修改、有没提交的批注 / 草稿 → 先问（草稿按行号挂，静默重载会让它们对到别的行上）', () => {
+    assert.equal(fileChangeAction({ origin: 'external', pendingMarks: 1 }), 'prompt');
+    assert.equal(fileChangeAction({ origin: 'external', pendingMarks: 2 }), 'prompt');
   });
 
   test('主进程没给来源（旧版本）→ 照旧直接更新', () => {
-    assert.equal(fileChangeAction({ origin: undefined, mode: 'prompt', pendingMarks: 0 }), 'reload');
-  });
-
-  test('设置值：坏值 / 没设过都是「提示」', () => {
-    assert.equal(normalizeExternalMode(undefined), 'prompt');
-    assert.equal(normalizeExternalMode('nonsense'), 'prompt');
-    assert.equal(normalizeExternalMode('reload'), 'reload');
+    assert.equal(fileChangeAction({ origin: undefined, pendingMarks: 0 }), 'reload');
   });
 });
 
@@ -105,7 +96,7 @@ describe('连续写入合并', () => {
 });
 
 describe('判成 KiroLex 写的那一版 ↔ 真正读进来的那一版', () => {
-  test('时序：模型写了 v1（事件带 v1 的哈希）→ 合并等待期间用户在外部存了 v2 → 读到 v2：不换上，出提示', async () => {
+  test('时序：模型写了 v1（事件带 v1 的哈希）→ 合并等待期间用户在外部存了 v2 → 读到 v2：没草稿照常换上，有草稿不换上、先问', async () => {
     const { WriteLedger, contentHash } = await import('../src/main/writeOrigin.ts');
     const ledger = new WriteLedger();
     let disk = 'v0';
@@ -116,17 +107,18 @@ describe('判成 KiroLex 写的那一版 ↔ 真正读进来的那一版', () =>
     const eventHash = contentHash(disk);                      // 事件带着这一版
     disk = 'v2 saved in VS Code';                             // 渲染端 500ms 合并等待期间，外部保存
     const loaded = contentHash(disk);                         // workspace:read 读到的那一版
-    assert.equal(loadedVersionAction({ expected: eventHash, loaded, mode: 'prompt', pendingMarks: 0 }), 'prompt');
-    assert.equal(loadedVersionAction({ expected: eventHash, loaded, mode: 'reload', pendingMarks: 2 }), 'prompt', '有草稿时自动重载也先问');
+    assert.equal(loadedVersionAction({ expected: eventHash, loaded, pendingMarks: 0 }), 'accept', '外部修改也实时更新');
+    assert.equal(loadedVersionAction({ expected: eventHash, loaded, pendingMarks: 2 }), 'prompt', '有草稿时先问');
   });
 
-  test('读到的就是那一版 → 换上；设置成自动重新加载且没草稿 → 读到别的也换上（本来就要自动重载外部修改）', () => {
-    assert.equal(loadedVersionAction({ expected: 'h1', loaded: 'h1', mode: 'prompt', pendingMarks: 0 }), 'accept');
-    assert.equal(loadedVersionAction({ expected: 'h1', loaded: 'h2', mode: 'reload', pendingMarks: 0 }), 'accept');
+  test('读到的就是那一版 → 换上（有草稿也换：那是 KiroLex 自己写的）', () => {
+    assert.equal(loadedVersionAction({ expected: 'h1', loaded: 'h1', pendingMarks: 0 }), 'accept');
+    assert.equal(loadedVersionAction({ expected: 'h1', loaded: 'h1', pendingMarks: 3 }), 'accept');
   });
 
-  test('不是「KiroLex 写了」触发的读（手动刷新 / 点重新加载）照常换上；读到的版本说不清当对不上', () => {
-    assert.equal(loadedVersionAction({ expected: undefined, loaded: 'h2', mode: 'prompt', pendingMarks: 0 }), 'accept');
-    assert.equal(loadedVersionAction({ expected: 'h1', loaded: null, mode: 'prompt', pendingMarks: 0 }), 'prompt');
+  test('不是「KiroLex 写了」触发的读（点提示条上的重新加载、开回来的标签）照常换上；读到的版本说不清当外部修改', () => {
+    assert.equal(loadedVersionAction({ expected: undefined, loaded: 'h2', pendingMarks: 2 }), 'accept');
+    assert.equal(loadedVersionAction({ expected: 'h1', loaded: null, pendingMarks: 2 }), 'prompt');
+    assert.equal(loadedVersionAction({ expected: 'h1', loaded: null, pendingMarks: 0 }), 'accept');
   });
 });

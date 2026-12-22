@@ -172,9 +172,4 @@ export const ZH_REVIEW: Record<string, string> = {
   'Ignore': '忽略',
   'This file still has {n} unsubmitted comments / drafts. Reloading does not delete them, but they are attached by line number: if the outside change edited or moved those lines, a draft can end up on a different line, or be dropped the next time comments are opened because its line no longer matches. Ignore keeps the old text and the drafts as they are.':
     '这份文件上还有 {n} 条没提交的批注 / 草稿。重新加载不会删掉它们，但它们是按行号挂的：外部改动改了或挪了那几行时，草稿会挂到别的行上，下次打开批注时也可能因为对不上原文而被丢掉。点「忽略」则旧内容和草稿都原样留着。',
-  'When a previewed file is changed outside KiroLex': '预览中的文件在 KiroLex 外被修改时',
-  'Ask (default)': '提示（默认）',
-  'Reload automatically': '自动重新加载',
-  'Changes KiroLex makes itself (the model’s file tools, comment write-backs, speaker-notes edits) always update the preview right away and mark what changed. This only decides what happens with other changes (another editor, an outside program, a git checkout): show a bar at the top of the tab and let you choose, or reload right away. If the file still has unsubmitted comments or drafts, KiroLex asks first either way.':
-    'KiroLex 自己的写入（模型的写文件工具、批注写回、改讲稿）总是直接更新预览并标出改了哪里。这一项只管别的来源的修改（别的编辑器、外部程序、git 切换）：在标签顶部出提示条让你选，还是直接重新加载。文件上还有没提交的批注 / 草稿时，两种设置都会先问。',
 };
