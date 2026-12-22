@@ -109,7 +109,27 @@ export function takeOverDetails(job: ScheduleView, lang: Lang = 'zh'): string {
   ];
   if (job.until) lines.push('', t(lang, 'Goal (until): {goal}', { goal: job.until }));
   if (job.checkCommand) lines.push('', t(lang, 'Check command (runs in a shell on this computer):'), job.checkCommand);
+  lines.push('', `${t(lang, 'Expires')}: ${expiryText(job, lang)}`);
   return lines.join('\n');
+}
+
+function expiryText(job: ScheduleView, lang: Lang): string {
+  return typeof job.expiresAt === 'number' && Number.isFinite(job.expiresAt)
+    ? new Date(job.expiresAt).toLocaleString(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : t(lang, 'Never expires');
+}
+
+/**
+ * 确认框里按字段分段显示的全文（ConfirmDialog 的 `detailSections`）：提示词 / 检查命令（代码块）/ 目标 / 周期 / 过期时间，各自一个小标题。
+ * 内容和 `takeOverDetails`（「复制全文」用的那份）一样，一个字不省。
+ */
+export function takeOverSections(job: ScheduleView, lang: Lang = 'zh'): Array<{ label: string; text: string; code?: boolean }> {
+  const out: Array<{ label: string; text: string; code?: boolean }> = [{ label: t(lang, 'Prompt (sent each time)'), text: job.prompt }];
+  if (job.checkCommand) out.push({ label: t(lang, 'Check command (runs in a shell on this computer):'), text: job.checkCommand, code: true });
+  if (job.until) out.push({ label: t(lang, 'Goal'), text: job.until });
+  out.push({ label: t(lang, 'Schedule'), text: job.describe });
+  out.push({ label: t(lang, 'Expires'), text: expiryText(job, lang) });
+  return out;
 }
 
 export interface ScheduleSummary {

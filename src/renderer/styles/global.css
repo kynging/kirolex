@@ -3382,6 +3382,51 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   box-sizing: border-box;
 }
 .permission-dialog.has-detail > p { flex-shrink: 0; }
+/*
+  确认框（ConfirmDialog）：整体限高约窗口 90%，标题和按钮行固定看得见，中间（说明 + 全文）单独滚动；
+  全文等宽、保留换行、长行自动换行（不出横向滚动条）
+*/
+.permission-dialog.confirm-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+  box-sizing: border-box;
+}
+.permission-dialog.confirm-dialog > h3,
+.permission-dialog.confirm-dialog > .actions { flex-shrink: 0; }
+.confirm-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  margin-bottom: 12px;
+  padding-right: 4px;
+}
+.confirm-dialog-body > p { margin-bottom: 12px; }
+/* 全文在可滚动的中间区里：它自己不再单独滚动（只换行，不出横向滚动条） */
+.confirm-dialog-body > pre,
+.confirm-dialog-section > pre { overflow: visible; overflow-x: hidden; margin-bottom: 0; min-height: 0; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); }
+.confirm-dialog-copy-row { display: flex; justify-content: flex-end; margin-bottom: 6px; }
+.confirm-dialog-copy {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.confirm-dialog-copy:hover { background: var(--bg-hover); color: var(--text-primary); }
+.confirm-dialog-sections { display: flex; flex-direction: column; gap: 10px; }
+.confirm-dialog-section-label { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 4px; }
+.confirm-dialog-section-text {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+.confirm-dialog-code { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); }
 .permission-dialog.has-detail > .actions { flex-shrink: 0; }
 .confirm-dialog-detail {
   flex: 1 1 auto;

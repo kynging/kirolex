@@ -74,7 +74,7 @@ import type { SlashCommand, PermissionRequest } from '../hooks/useAcp';
 // runs there (a schedule has to fire with no window open); it is pure, so the renderer
 // imports the same module rather than keeping a second copy of the rules.
 import { validateSchedule, describeSchedule, DEFAULT_MAX_RUNS, MIN_INTERVAL_SEC, type ScheduleSpec } from '../../main/schedule';
-import { takeOverDetails, type ScheduleSummary } from '../scheduleView';
+import { takeOverDetails, takeOverSections, type ScheduleSummary } from '../scheduleView';
 import { ScheduleExpiryPopover, type ScheduleExpiryChange } from './ScheduleExpiryPopover';
 import { bgCardStatus, bgElapsedText, bgEndedText, bgJobTitle, bgMetaItems, bgRerunDetails, bgRunnerLost, type BgJobDetailView, type BgJobRow } from '../bgJobsView';
 import { decidePaste } from '../pasteDecision';
@@ -6802,7 +6802,10 @@ ${t('Click to see what it is doing')}`}
                     setTakeOverError(null);
                     setConfirm({
                       title: t('Let this computer run this scheduled task too?'),
-                      message: `${t('Scheduled tasks run on whichever computer is online. Once you confirm, this computer can run this one too (it runs on this computer\'s shell). Check the full task:')}\n\n${takeOverDetails(job, findLang)}`,
+                      /* message 只放一句说明；全文放 detail（可滚动、可复制），按字段分段显示 —— 再长的提示词也不会把按钮挤出窗口 */
+                      message: t('Scheduled tasks run on whichever computer is online. Once you confirm, this computer can run this one too (it runs on this computer\'s shell). Check the full task:'),
+                      detail: takeOverDetails(job, findLang),
+                      detailSections: takeOverSections(job, findLang),
                       confirmLabel: t('Confirm'),
                       onConfirm: () => {
                         void onApproveSchedule(job.id, job.defHash || '').then((r) => {
