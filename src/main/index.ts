@@ -138,7 +138,7 @@ import { autoCompactDue, compactLedgerKey, gatedCompaction, localDay, runLargeCo
 import { backupMemoryFile, memoryFileForBackup, readCompactLedger, recordCompactDay, restoreMemoryBackup } from './largeMemoryFiles.ts';
 import { memoryCompactGroup } from './memoryCompactNote.ts';
 import { shouldConsolidate, buildConsolidationPrompt, autoConsolidationSkipReason, applyAutoConsolidation, CONSOLIDATE_EVERY } from './sessionMemory.ts';
-import { PromptSuggestionStore, SuggestionTurnLedger, lastAssistantReplyOf, parseSuggestionLines, suggestionGate, suggestionSourceFor, suggestionsPrompt, type SuggestionGate, type SuggestionSource } from './promptSuggestions.ts';
+import { PromptSuggestionStore, SuggestionTurnLedger, cleanSuggestions, lastAssistantReplyOf, parseSuggestionLines, suggestionGate, suggestionSourceFor, suggestionsPrompt, type SuggestionGate, type SuggestionSource } from './promptSuggestions.ts';
 import { CODEX_SUGGEST_TIMEOUT_MS, codexFinalMessage, codexToolAttempt, codexSuggestArgs, codexTopLevelString, localCodexLaunch, parseRemoteCodexOutput, remoteCodexSuggestScript } from './codexSuggestions.ts';
 import { remoteAdapterLaunchFor } from './remoteAdapterProbe.ts';
 import { globalModuleRoots } from './engines.ts';
@@ -12410,7 +12410,8 @@ function wireSession(sessionId: string, entry: SessionEntry) {
   */
   client.on('prompt-suggestions', (d: { suggestions?: string[] }) => {
     if (superseded()) return;
-    const list = Array.isArray(d?.suggestions) ? d.suggestions.slice(0, 3) : [];
+    /* 统一清洗（去 Markdown / 编号、去重、最多 3 条） */
+    const list = Array.isArray(d?.suggestions) ? cleanSuggestions(d.suggestions) : [];
     nativeSuggestions.set(sessionId, list);
     logger.info('suggestions', `source=native-${engineOf(entry.profile)} received ${list.length} sessionId=${sessionId}`);
     mainWindow?.webContents.send('acp:prompt-suggestions', { sessionId, suggestions: list });

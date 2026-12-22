@@ -5823,7 +5823,8 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
 .prompt-suggestions {
   width: var(--chat-col-width); /* match .message width so the composer aligns with messages */
   display: flex;
-  flex-wrap: wrap;
+  /* 建议条只占一行：不换行，片在可用宽度里缩小、超宽省略号 */
+  flex-wrap: nowrap;
   gap: 6px;
   margin: 0 auto 8px;
   padding: 0 2px;
@@ -5838,6 +5839,13 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.2;
+  /* 一行显示：不换行，超宽省略号（完整文本在悬停 title 里）；放不下时按自身宽度比例缩小 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }

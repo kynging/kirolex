@@ -32,7 +32,7 @@ import { noteEngineSwitchResult } from '../engineSwitch';
 import { shouldApplyHandoff } from '../handoffDraft';
 import { formatMemoryBytes, type MemoryScope, type MemoryWarning } from '../../main/memoryPolicy';
 import { activeSubagents, type SubagentRow, type TurnSubagent } from '../../main/subagents';
-import { fixedSuggestionFallback, planSuggestionLookup } from '../../main/promptSuggestions.ts';
+import { MAX_SUGGESTIONS, fixedSuggestionFallback, planSuggestionLookup, suggestionLabel } from '../../main/promptSuggestions.ts';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { rehypeSourceLines } from '../mdSourceLines';
@@ -3741,7 +3741,9 @@ export const ChatInputBox = memo<{
               key={chip.value}
               className="prompt-chip choice-chip"
               onClick={() => setInput((prev) => (prev.trim() ? `${prev.replace(/\s+$/, '')} ${chip.value}` : chip.value))}
-              title={t('Click to fill it into the input box (not sent yet), so you can still add to it')}
+              /* 悬停看完整的那一项（片上可能截断了）；操作说明放在 aria-label */
+              title={chip.value}
+              aria-label={`${chip.value} — ${t('Click to fill it into the input box (not sent yet), so you can still add to it')}`}
             >
               {chip.label}
             </button>
@@ -3751,16 +3753,17 @@ export const ChatInputBox = memo<{
 
       {featureFlags.promptSuggestions !== false && !isStreaming && !isLooping && suggestions.length > 0 && (
         <div className="prompt-suggestions" aria-label={t('Starter prompts')}>
-          {suggestions.map((suggestion) => (
+          {/* 任何引擎最多 3 个；片上是截短的一句（suggestionLabel），悬停看、点了填进去的是完整文本 */}
+          {suggestions.slice(0, MAX_SUGGESTIONS).map((suggestion) => (
             <button
               key={suggestion}
               /* 提示词既是显示文案也是**真正插入输入框的文字** —— 所以整条走 `t()`：
                  中文界面插入中文提示。`key` 保留原始英文 key（稳定身份，不随语言变）。 */
               className={`prompt-chip ${selectedSuggestions.has(t(suggestion).trim()) ? 'selected' : ''}`}
               onClick={() => toggleSuggestion(t(suggestion))}
-              title={t('Click to add this prompt (pick several); click again to remove. You can keep typing too.')}
+              title={`${t(suggestion)}\n${t('Click to add this prompt (pick several); click again to remove. You can keep typing too.')}`}
             >
-              {t(suggestion)}
+              {suggestionLabel(t(suggestion))}
             </button>
           ))}
         </div>

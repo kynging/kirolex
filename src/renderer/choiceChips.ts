@@ -26,17 +26,22 @@
  * 4. **每项都短**（默认 ≤ 80 字符）。长段落的编号列表是文档，不是菜单。
  * 5. **最多 6 项**。更多的话它几乎肯定是一份清单而不是一次选择。
  *
+ * 认出来之后，每项和追问建议一样过统一清洗（`main/promptSuggestions.ts`）：片上是去了 `**` / 编号、限了长的一句；
+ * 悬停看、点了填进去的是清洗过的完整文本；最多显示 3 个片（任何来源最多 3 条）。
+ *
  * ## 点了之后**不自动发**
  *
  * 只把那一项填进输入框。自动发会让人失去"再补一句"的机会（"2，但用 TypeScript"），
  * 而那恰恰是这类选择最常见的回答形状。而且误判时填进去还能删掉，发出去就收不回了。
  */
 
+import { MAX_SUGGESTIONS, cleanSuggestionText, suggestionDedupeKey, suggestionLabel } from '../main/promptSuggestions.ts';
+
 /** 一个可点的选项。 */
 export interface ChoiceChip {
-  /** 显示在片上的字（编号 + 内容，截断过的）。 */
+  /** 显示在片上的字（清洗过、截断过的，不带编号）。 */
   label: string;
-  /** 点下去要填进输入框的文字（原样，不截断）。 */
+  /** 点下去要填进输入框的文字（清洗过的完整文本，不截断）。 */
   value: string;
 }
 
@@ -103,14 +108,16 @@ export function extractChoiceChips(text: string): ChoiceChip[] {
   const asked = /[?？]/.test(before) || /[：:]\s*$/.test(prevLine);
   if (!asked) return [];
 
-  /* 去重（同一项写两遍的话片也会重复），并保持原顺序 */
+  /* 清洗 + 去重（同一项写两遍的话片也会重复；忽略大小写和标点），并保持原顺序；和追问建议一样最多 3 个片 */
   const seen = new Set<string>();
   const chips: ChoiceChip[] = [];
   for (const it of items) {
-    const value = it.body;
-    if (seen.has(value)) continue;
-    seen.add(value);
-    chips.push({ label: `${it.tag}. ${value}`, value });
+    if (chips.length >= MAX_SUGGESTIONS) break;
+    const value = cleanSuggestionText(it.body);
+    const key = suggestionDedupeKey(value);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    chips.push({ label: suggestionLabel(value), value });
   }
   return chips;
 }

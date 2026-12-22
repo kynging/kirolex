@@ -20,35 +20,115 @@ export function suggestionSourceFor(engine: string | undefined): SuggestionSourc
   return 'kiro';
 }
 
-/** 生成追问建议的提示词 —— kiro 和 Codex 用的是**同一份**（3 条、和对话同一种语言）。 */
+/** 生成追问建议的提示词 —— kiro 和 Codex 用的是**同一份**（3 条、和对话同一种语言、每条一句短纯文本）。 */
 export function suggestionsPrompt(convo: string): string {
-  return `Based on the conversation below, propose 3 short follow-up prompts the user might send next. Each must be a concrete, actionable next step in the SAME language as the conversation, max 12 words, no numbering, no quotes. Reply with ONLY the 3 prompts, one per line.\n\n${convo}`;
+  return `Based on the conversation below, propose 3 short follow-up prompts the user might send next. Each must be a concrete, actionable next step in the SAME language as the conversation: at most 20 Chinese characters, or at most 10 words in other languages. One short sentence of plain text each: no Markdown (no **, no backticks, no links), no numbering, no bullets, no quotes. Reply with ONLY the 3 prompts, one per line.\n\n${convo}`;
 }
 
-/** 模型回的那几行 → 最多 3 条建议（去掉列表符号 / 编号 / 引号，太长的不要）。 */
+/** 模型回的那几行 → 最多 3 条建议（每行过一遍 `cleanSuggestionText`，取最后 3 条 —— 前面可能有一句开场白）。 */
 export function parseSuggestionLines(clean: string): string[] {
-  return String(clean || '')
-    .split('\n')
-    // Per line, on top of the leading marker cleanLiteOutput already removed:
-    // list bullets/numbering, and a marker on any line but the first.
-    .map((l) => l.replace(/^\s*(?:>\s*)?[-*\d.)、]*\s*/, '').replace(/^["'“”「『]+|["'“”」』]+$/g, '').trim())
-    .filter((l) => l.length > 0 && l.length <= 80)
-    .slice(-3);
+  const lines = String(clean || '').split('\n').map(cleanSuggestionText).filter(Boolean);
+  return cleanSuggestions(lines, lines.length).slice(-MAX_SUGGESTIONS);
+}
+
+/*
+ * **统一清洗**：Claude 原生预测 / Codex / kiro 那几行 / 回复里的选项片都过这里 ——
+ * 「只要 3 个就行」「为什么还是那么长而且有那么多 1 2 3 和 ** 之类的」。
+ *   · `cleanSuggestionText`：去 Markdown、去列表编号、去首尾引号、多行合成一行 —— 这是**完整文本**（点了填进去的、悬停看到的）；
+ *   · `suggestionLabel`：片上显示的那一截（中日韩按 1、别的按 0.5 计宽，上限 `SUGGESTION_MAX_WIDTH`，超了在词 / 标点边界截断加「…」）；
+ *   · `cleanSuggestions`：清洗 + 去重（忽略大小写和标点）+ 丢空的 + 最多 3 条。
+ */
+export const MAX_SUGGESTIONS = 3;
+/** 片上最多多宽：约 30 个汉字 / 60 个英文字符 */
+export const SUGGESTION_MAX_WIDTH = 30;
+
+const WIDE = /[ᄀ-ᅟ⺀-〾ぁ-㏿㐀-䶿一-鿿가-힣豈-﫿︰-﹏＀-｠￠-￦…]/;
+const charWidth = (ch: string) => (WIDE.test(ch) || ch.codePointAt(0)! > 0xffff ? 1 : 0.5);
+/** 宽度：中日韩（含全角标点、「…」）按 1，别的按 0.5 */
+export function suggestionWidth(s: string): number {
+  let w = 0;
+  for (const ch of String(s || '')) w += charWidth(ch);
+  return w;
+}
+
+/** 列表编号（`1.` `2)` `(3)` `A.` `一、` `①`）：前面得是行首 / 空白 / 标点才算（`v2.0`、`统一、` 不算） */
+const INLINE_NUMBERING = /(^|[\s,，;；:：。.!！?？、(（])(?:\d{1,2}[.)）、](?!\d)|[(（]\d{1,2}[)）]|[A-Za-z][.)）](?=\s)|[一二三四五六七八九十]{1,3}、|[①-⑳❶-❿])\s*/g;
+const EDGE_QUOTES = /^["'“”‘’「」『』]+|["'“”‘’「」『』]+$/g;
+
+/** 一条建议 → 一行纯文本（完整的，不截断）。 */
+export function cleanSuggestionText(raw: string): string {
+  let s = String(raw ?? '')
+    .split(/\r?\n/)
+    /* 每行行首：引用 >、标题 #、列表符号 */
+    .map((l) => l.replace(/^\s*(?:>\s*)*(?:#{1,6}\s+)?(?:[-*+•·]\s+)?/, ''))
+    .join(' ');
+  s = s
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')        // [文字](url) / ![alt](url) → 文字
+    .replace(/`+/g, '')
+    .replace(/\*+|__+|~~/g, '');
+  /* 编号去两遍：「1. ① x」这种第一个去掉之后第二个才露出来 */
+  for (let i = 0; i < 2; i++) s = s.replace(INLINE_NUMBERING, '$1');
+  s = s.replace(/\s+/g, ' ').trim();
+  /* 去掉编号后句首可能剩一个孤立的标点 */
+  s = s.replace(/^[,，;；:：、.]\s*/, '');
+  return s.replace(EDGE_QUOTES, '').trim();
+}
+
+/** 片上显示的那一截：不超过 `max` 宽；超了在词 / 标点边界截断，末尾加「…」。 */
+export function suggestionLabel(text: string, max = SUGGESTION_MAX_WIDTH): string {
+  const s = String(text || '');
+  if (suggestionWidth(s) <= max) return s;
+  const chars = Array.from(s);
+  const budget = max - charWidth('…');
+  let n = 0, w = 0;
+  while (n < chars.length && w + charWidth(chars[n]) <= budget) w += charWidth(chars[n++]);
+  /* 优先停在标点 / 空格处（别太靠前：至少留下六成）；不然落在中日韩字旁边也行；都不行（半个英文词）就退到上一个空格 */
+  const isBreak = (ch: string) => /[\s,，;；:：。.!！?？、)）\]】」』]/.test(ch);
+  let cut = -1;
+  for (let i = n; i > 0; i--) {
+    if (isBreak(chars[i - 1]) || isBreak(chars[i] ?? '')) { cut = i; break; }
+  }
+  if (cut < n * 0.6) {
+    if (WIDE.test(chars[n - 1]) || WIDE.test(chars[n] ?? '')) cut = n;
+    else {
+      const sp = chars.slice(0, n).lastIndexOf(' ');
+      cut = sp > 0 ? sp : n;
+    }
+  }
+  const head = chars.slice(0, cut).join('').replace(/[\s,，;；:：、.。]+$/, '');
+  return `${head || chars.slice(0, n).join('')}…`;
+}
+
+/** 去重用的键：忽略大小写、标点和空白 */
+export const suggestionDedupeKey = (s: string) => String(s || '').toLowerCase().replace(/[\p{P}\p{S}\s]+/gu, '');
+
+/** 一组建议 → 清洗过、去了重、没有空的，最多 `max` 条（默认 3，按原顺序取前面的）。 */
+export function cleanSuggestions(list: readonly unknown[], max = MAX_SUGGESTIONS): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list || []) {
+    if (out.length >= max) break;
+    const text = cleanSuggestionText(typeof item === 'string' ? item : '');
+    const key = suggestionDedupeKey(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out;
 }
 
 /**
  * 一条 `session/update` 的 update 是不是「下一句预测」：是 → 那几条文字（`[]` = 清掉上一条）；不是 → null。
  * 形状（claude-agent-acp 0.94 `prompt-suggestions.js`）：
  * `{ sessionUpdate: 'session_info_update', _meta: { promptSuggestions: { suggestions: [{ text }] } } }`。
- * 空白的 text 不算一条（CLI 可能预测出一串空格）。
+ * 空白的 text 不算一条（CLI 可能预测出一串空格）；Markdown / 编号去掉、重复的去掉、最多 3 条。
  */
 export function promptSuggestionsFromUpdate(update: any): string[] | null {
   if (update?.sessionUpdate !== 'session_info_update') return null;
   const ps = update?._meta?.promptSuggestions;
   if (!ps || typeof ps !== 'object' || !Array.isArray(ps.suggestions)) return null;
-  return ps.suggestions
-    .map((s: any) => (typeof s?.text === 'string' ? s.text.trim() : ''))
-    .filter((t: string) => t.length > 0);
+  /* 清洗、去重，只取前 3 条（`cleanSuggestions`） */
+  return cleanSuggestions(ps.suggestions.map((s: any) => (typeof s?.text === 'string' ? s.text : '')));
 }
 
 /** 每条会话最新的那一份原生预测。空列表 = 清掉（这一轮没有预测，不能留着上一轮的）。 */

@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { AcpClient, buildRemoteAdapterCommand, parseRemotePid } from '../src/main/acp-client.ts';
 import { noticesFromStderr } from '../src/main/stderrNotice.ts';
-import { PromptSuggestionStore, SuggestionTurnLedger, fixedSuggestionFallback, planSuggestionLookup, parseSuggestionLines, promptSuggestionsFromUpdate, suggestionSourceFor, suggestionsPrompt } from '../src/main/promptSuggestions.ts';
+import { PromptSuggestionStore, SUGGESTION_MAX_WIDTH, SuggestionTurnLedger, cleanSuggestionText, cleanSuggestions, fixedSuggestionFallback, suggestionLabel, suggestionWidth, planSuggestionLookup, parseSuggestionLines, promptSuggestionsFromUpdate, suggestionSourceFor, suggestionsPrompt } from '../src/main/promptSuggestions.ts';
 import { CLAUDE_SUGGESTION_TAP_SOURCE, REMOTE_TAP_MARKER, claudeSuggestionTapImport, remoteClaudeTapExecLine, withClaudeSuggestionTap } from '../src/main/claudeSuggestionTap.ts';
 import { CODEX_DISABLED_FEATURES, CODEX_SUGGEST_TIMEOUT_MS, REMOTE_CODEX_SUGGEST_OK, codexFinalMessage, codexSuggestArgs, codexToolAttempt, codexTopLevelString, localCodexLaunch, parseRemoteCodexOutput, remoteCodexSuggestScript } from '../src/main/codexSuggestions.ts';
 
@@ -551,5 +551,86 @@ describe('Claude Code：切走 / 重新挂载后以主进程那份为准（后�
     assert.equal((C.match(/const cached = \(!nativeEngine && k && suggestionCache\.get\(k\)\) \|\| \[\];/g) || []).length, 2, '初始状态和切会话两处');
     assert.match(C, /suggestionsForRef\.current = cached\.length && !nativeEngine \? k : null;/);
     assert.match(C, /else if \(r\?\.source === 'native-claude'\) \{ suggestionCache\.delete\(key\); setDynamicSuggestions\(\{ key: null, items: \[\] \}\); return; \}/);
+  });
+});
+
+describe('统一清洗：最多 3 条、每条一句短纯文本（cleanSuggestions / suggestionLabel）', () => {
+  test('Claude 原生给 6 条 → 只留前 3 条', () => {
+    assert.deepEqual(promptSuggestionsFromUpdate(info(['一', '二', '三', '四', '五', '六'])), ['一', '二', '三']);
+  });
+
+  test('中文：去 ** / 行首编号，超长在边界截断、末尾「…」；完整文本留着给悬停和填入', () => {
+    const raw = '1. **继续查 SFDC 的 nextStep**，并把结果写进周报的项目进展部分以便下周跟进';
+    const [full] = cleanSuggestions([raw]);
+    assert.equal(full, '继续查 SFDC 的 nextStep，并把结果写进周报的项目进展部分以便下周跟进');
+    const label = suggestionLabel(full);
+    assert.ok(!label.includes('**') && !/\d\./.test(label), label);
+    assert.ok(suggestionWidth(label) <= SUGGESTION_MAX_WIDTH, `${label} 宽 ${suggestionWidth(label)}`);
+    assert.ok(label.endsWith('…'), label);
+    assert.ok(full.startsWith(label.slice(0, -1)), '截的是前面那一段');
+  });
+
+  test('英文：去 Markdown / 编号，按词截断（不截半个词）', () => {
+    const raw = '2) **Run the `npm test` suite** and then [open the report](https://x.y/z) to check which integration cases failed overnight';
+    const [full] = cleanSuggestions([raw]);
+    assert.equal(full, 'Run the npm test suite and then open the report to check which integration cases failed overnight');
+    const label = suggestionLabel(full);
+    assert.ok(label.endsWith('…'), label);
+    assert.ok(suggestionWidth(label) <= SUGGESTION_MAX_WIDTH, label);
+    const words = label.slice(0, -1).trim().split(' ');
+    assert.ok(full.split(' ').slice(0, words.length).join(' ') === words.join(' '), `截在词边界：${label}`);
+  });
+
+  test('句中的列表编号、圈号、中文序号、标题、引用、首尾引号、多行 → 一行纯文本', () => {
+    assert.equal(cleanSuggestionText('检查 1. 日志 2) 配置'), '检查 日志 配置');
+    assert.equal(cleanSuggestionText('① 先跑测试；② 再看日志'), '先跑测试；再看日志');
+    assert.equal(cleanSuggestionText('一、整理周报'), '整理周报');
+    assert.equal(cleanSuggestionText('## 标题\n> 引用一句\n  __第二行__'), '标题 引用一句 第二行');
+    assert.equal(cleanSuggestionText('“看看 A. 方案”'), '看看 方案');
+    /* 不是列表编号的不动 */
+    assert.equal(cleanSuggestionText('升级到 v2.0 和 1.5 版本'), '升级到 v2.0 和 1.5 版本');
+    assert.equal(cleanSuggestionText('统一、规范 next_step'), '统一、规范 next_step');
+  });
+
+  test('短的不截；去重忽略大小写和标点；空的丢掉；最多 3 条', () => {
+    assert.equal(suggestionLabel('跑测试'), '跑测试');
+    assert.deepEqual(cleanSuggestions(['Run tests.', '**run tests**', '  ', '**', '看日志', '写文档', '发周报']), ['Run tests.', '看日志', '写文档']);
+  });
+
+  test('kiro / Codex 那几行也走它：带 ** 和编号的行清干净，最多 3 条', () => {
+    assert.deepEqual(parseSuggestionLines('1. **跑测试**\n2. **看日志**：查 `error`\n3. 写文档\n4. 发周报'), ['看日志：查 error', '写文档', '发周报']);
+  });
+
+  test('kiro 提示词收紧：中文 ≤ 20 字、英文 ≤ 10 词、纯文本无 Markdown 无编号', () => {
+    const p = suggestionsPrompt('User: hi');
+    assert.match(p, /20 Chinese characters/);
+    assert.match(p, /10 words/);
+    assert.match(p, /plain text/i);
+    assert.match(p, /no Markdown/);
+    assert.match(p, /no numbering/);
+  });
+
+  test('选项片同样走清洗：显示的字没有 ** / 编号、限长；填进去的是完整的干净文本', async () => {
+    const { extractChoiceChips } = await import('../src/renderer/choiceChips.ts');
+    const chips = extractChoiceChips('你选哪个？\n1. **直接改**\n2. **先出方案**，把每个模块的接口和数据流都画出来再动手改代码，顺便列出风险\n3. 直接改');
+    assert.equal(chips.length, 2, '重复项去掉');
+    assert.deepEqual(chips[0], { label: '直接改', value: '直接改' });
+    assert.ok(!chips[1].label.includes('**') && !/^\d/.test(chips[1].label), chips[1].label);
+    assert.ok(chips[1].label.endsWith('…'));
+    assert.equal(chips[1].value, '先出方案，把每个模块的接口和数据流都画出来再动手改代码，顺便列出风险');
+    /* 四项、五项的选项 → 也只给 3 个片 */
+    assert.deepEqual(extractChoiceChips('选哪个？\n1. 甲\n2. 乙\n3. 丙\n4. 丁').map((c) => c.value), ['甲', '乙', '丙']);
+    assert.equal(extractChoiceChips('选哪个？\nA) a\nB) b\nC) c\nD) d\nE) e').length, 3);
+  });
+
+  test('接线：主进程推送 / 存之前清洗；界面建议条最多 3 个、一行省略、title 是完整文本', () => {
+    assert.match(M, /cleanSuggestions\(d\.suggestions\)/);
+    const CA = read('src', 'renderer', 'components', 'ChatArea.tsx');
+    assert.match(CA, /suggestions\.slice\(0, MAX_SUGGESTIONS\)/);
+    assert.match(CA, /suggestionLabel\(t\(suggestion\)\)/);
+    assert.match(CA, /title=\{chip\.value\}/);
+    const css = read('src', 'renderer', 'styles', 'global.css');
+    assert.match(css, /\.prompt-chip \{[^}]*min-width: 0;[^}]*white-space: nowrap;[^}]*text-overflow: ellipsis;/);
+    assert.match(css, /\n\.prompt-suggestions \{[^}]*flex-wrap: nowrap;/, '整条建议只占一行');
   });
 });
