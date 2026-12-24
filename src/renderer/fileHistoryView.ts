@@ -24,6 +24,7 @@ export function historyReasonKey(reason: string): string {
     case 'external': case 'changed': return 'Before it changed on disk';
     case 'restore': return 'Before a restore';
     case 'seen': return 'As it was then';
+    case 'base': return 'Baseline for tracked changes (kept until you finalize)';
     default: return 'Earlier version';
   }
 }

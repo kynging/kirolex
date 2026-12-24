@@ -1,6 +1,8 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CommentBox, CommentOpener } from './CommentBox';
-import { PdfView, quoteSpot, type QuoteSelection, type QuoteBadgeSpec } from './PdfView';
+import { PdfView, quoteSpot, type QuoteSelection, type QuoteBadgeSpec, type PdfRevisionApi } from './PdfView';
+import { rejectInstruction, rejectStillThere, type RevItem } from '../revisionModel';
+import { docTextSince } from '../revisionClient';
 import {
   anchorFromRange, locateQuote, parseQuoteKey, quoteAlive, quoteHandOffRules, quoteKey, quotePromptLine, quotesToSave, restoreQuotes,
   liveQuotes, newQuoteId, shortQuote, quoteListPage, type QuoteHit, type QuoteKind, type QuoteMark, type QuoteStatus,
@@ -280,6 +282,34 @@ export function moveReviewMarks(from: string, to: string): void {
  * 挪了行号也找得到。deck 那侧当场改得了的（`.pptx` 一页的字、一页讲稿）照样当场改，改不了的（加页、删页、
  * `.pdf`、整份的意见）拼成**一条**消息发给那条会话。
  */
+/** 一份 deck / pdf（只读的历史 blob）→ 转好的 PDF 字节（比较版本用；转不了给 null） */
+async function deckPdfBytes(file: string): Promise<Uint8Array | null> {
+  try {
+    const r: any = await window.kiroApi.previewDeck?.(undefined, file);
+    if (!r?.ok || !r.pdf) return null;
+    const b: any = await window.kiroApi.previewPdfBytes?.(undefined, r.pdf);
+    if (!b?.ok || !b.base64) return null;
+    const bin = atob(String(b.base64));
+    const buf = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) buf[i] = bin.charCodeAt(i);
+    return buf;
+  } catch { return null; }
+}
+
+/** 修订模式「原始版本」：钉住的基准快照，只读渲染（不给会话 = 没有批注 / 改写入口；blob 本身也是只读文件） */
+const RevisionOriginal: React.FC<{ sessionId?: string; path: string }> = ({ sessionId, path }) => {
+  const t = useT();
+  const [blob, setBlob] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void window.kiroApi.revisionReadBase?.(sessionId, path).then((r) => { if (live) setBlob(r?.ok && r.blob ? r.blob : null); }).catch(() => { if (live) setBlob(null); });
+    return () => { live = false; };
+  }, [sessionId, path]);
+  if (blob === undefined) return <p className="rv-pdf-progress">{t('Loading…')}</p>;
+  if (!blob) return <p className="rv-review-why">{t('The baseline snapshot of this file is not available, so the original version cannot be shown.')}</p>;
+  return <ReviewPane key={blob} path={blob} />;
+};
+
 export const ReviewPane: React.FC<{
   path: string;
   /** 文本文件的正文。按**行**切块在 `lineBlocks` 里做。PDF / deck 不传。 */
@@ -317,7 +347,12 @@ export const ReviewPane: React.FC<{
    * 每块 `<li>` 带上它覆盖的源文件行号（`data-sl` / `data-el`）供它定位，标记和草稿的数据一点不动。
    */
   changeLayer?: (list: React.ReactNode) => React.ReactNode;
-}> = ({ path, text = '', markdown, onSubmit, commenting, sessionId, onRewritten, changedAt, changeLayer }) => {
+  /**
+   * **修订模式**（Word / PPT / PDF，照 Word「审阅 → 修订」）：预览栏的标签页给 true —— 累计标出基准以来的全部改动、逐处接受 / 拒绝。
+   * 「🕘 历史」/ 原始版本那种只读预览不给。
+   */
+  revisions?: boolean;
+}> = ({ path, text = '', markdown, onSubmit, commenting, sessionId, onRewritten, changedAt, changeLayer, revisions }) => {
   const t = useT();
   const lang = useLang();
   const isDeck = isDeckPath(path);
@@ -1794,6 +1829,51 @@ export const ReviewPane: React.FC<{
   const pagePlan = (line: string, page: number): WordLivePlan => async (tag) => ({ ok: true, prompt: wordLivePrompt({ path, line, tag }), page });
 
   /**
+   * **修订模式：Word / PPT / PDF 单处「拒绝」**—— 只能交给打开这份文件的会话精确改回（不自己拼 docx XML）：指令写明页号、原文、现文、
+   * 上下文、只改这一处（`rejectInstruction`），走 Word 实时改的**同一个队列**（写前备份、轮到时重核）。重核：轮到它时按最新那一版
+   * 文档再找一次「现文 + 上下文」，找不到（那一处已经又被改过了）就不发、说原因（能取页文字的 Word / PDF 才核，PPT 照发）。
+   * 改回去之后这一处和基准一样了，标记自然消失；没改成的原因挂在顶部条上，可以再点一次「拒绝」重试。
+   */
+  /** 等到文件最后一次变化之后重新取过的文字层（最多 90 秒；取不到 = 不发，说原因，可以再点一次拒绝） */
+  const freshDocText = async (cancelled: () => boolean): Promise<string[] | null> => {
+    const until = Date.now() + 90_000;
+    while (!cancelled()) {
+      const tx = docTextSince(sessionId, path, fileChangedAt.get(normPath(path)) || 0);
+      if (tx) return tx;
+      if (Date.now() > until) return null;
+      await new Promise((resolve) => window.setTimeout(resolve, 300));
+    }
+    return null;
+  };
+  const rejectViaSession = (chosen: RevItem[]) => {
+    const first = chosen[0];
+    if (!first) return;
+    const label = t('↶ Undo “{text}”', { text: shortQuote(first.new || first.old) });
+    queueWordLive(`rev:${first.id}`, 'revise', first.page, '', async (tag, cancelled) => {
+      /* Word / PDF 用批注那套页文字；PPT 用修订模式自己取的文字层（PdfView 记下的）—— 都要是文件最后一次变化之后的那一版 */
+      const texts = quotable ? await freshTexts(cancelled) : await freshDocText(cancelled);
+      if (!texts) return { ok: false, code: 'pending' };
+      const still = chosen.filter((c) => rejectStillThere(texts, c));
+      if (!still.length) return { ok: false, code: 'gone' };
+      return { ok: true, prompt: wordLivePrompt({ path, line: still.map(rejectInstruction).join('\n'), tag }), page: still[0].page };
+    }, label);
+  };
+  /** 拒绝那几处：还在队里 / 在改 → 说一声；没改成 → 原因 */
+  const revJobs = jobs.filter((j) => j.persist?.key?.startsWith('rev:'));
+  const revFail = Object.entries(applyNote).filter(([k]) => k.startsWith('rev:')).map(([, v]) => v).pop();
+  const revisionApi: PdfRevisionApi | undefined = revisions ? {
+    sessionId, path, name: fileName,
+    ...(wordLive || (on && !!onSubmit) ? { reject: rejectViaSession } : {}),
+    rejectWhy: !sessionId ? t('Undoing one change needs the chat that opened this file') : t('This file cannot be changed by its chat right now'),
+    note: revJobs.length ? t('Undoing {n} change(s) in the chat that opened this file…', { n: revJobs.length }) : revFail ? t('Could not undo: {why} (click Reject again to retry)', { why: revFail }) : null,
+    renderOriginal: (version) => <RevisionOriginal key={version || 'none'} sessionId={sessionId} path={path} />,
+    loadVersionPdf: async (id) => {
+      const r = await window.kiroApi.historyRead?.(sessionId, path, id).catch(() => null);
+      return r?.ok && r.blob ? deckPdfBytes(r.blob) : null;
+    },
+  } : undefined;
+
+  /**
    * Word 实时改：一条对着原文的（💬 / ＋ 写完按 Enter 或「发送」；✕ 点了就发）。
    * 先在当前这一版文档里找它：**找不到（原文已变）不发**；还没核对完的，刚选出来的（`fresh`，选区本身就在这一版上）照发，
    * 放回来的那种等核对完再发。
@@ -2432,6 +2512,7 @@ export const ReviewPane: React.FC<{
           <PdfView
             bytes={bytes!}
             onPages={setPageCount}
+            revision={revisionApi}
             /* **版面那条通道的入口在页底下** ——「ppt comment 的在 ppt 下面，note comment 的在 note 下面」 */
             belowFor={(page) => pageToolRow(page)}
             sideFor={showNotes ? (page) => noteCell(page) : undefined}

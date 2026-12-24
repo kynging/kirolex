@@ -154,6 +154,19 @@ export function pagePairs(before: string[] | null, after: string[]): Array<{ pag
 }
 
 /**
+ * 基准里**整页删掉了**的那几页（基准页号，从 1 起）—— 和 `pagePairs` 同一套 LCS：一处改动里旧页比新页多出来的那几页。
+ */
+export function removedBasePages(before: string[] | null, after: string[]): number[] {
+  if (!before) return [];
+  const out: number[] = [];
+  for (const c of diffChanges(before.join('\n'), after.join('\n'))) {
+    const newCount = c.to - c.from + 1;
+    for (let q = c.origFrom + Math.max(0, newCount); q <= c.origTo; q += 1) out.push(q);
+  }
+  return out;
+}
+
+/**
  * 「本次改了 N 处」的逐处列表（PPT / PDF）：页内逐字比出来的每一处，加上退回页级的那几页（整页算一处）；
  * 按页、再按页内先后排。`pages` = 顶部条上写的「第 x、y 页」。
  */

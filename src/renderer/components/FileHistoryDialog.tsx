@@ -16,9 +16,11 @@ interface Props {
   onClose(): void;
   /** 恢复成功之后（重新读一下预览） */
   onRestored(): void;
+  /** 「与当前比较」：把这一版临时当基准，在预览里显示所有修订（修订模式；不改钉住的基准） */
+  onCompare?(id: string, at: number): void;
 }
 
-export const FileHistoryDialog: React.FC<Props> = ({ sessionId, path, onClose, onRestored }) => {
+export const FileHistoryDialog: React.FC<Props> = ({ sessionId, path, onClose, onRestored, onCompare }) => {
   const t = useT();
   const [list, setList] = useState<HistoryEntry[] | null>(null);
   const [sel, setSel] = useState<string | null>(null);
@@ -111,6 +113,10 @@ export const FileHistoryDialog: React.FC<Props> = ({ sessionId, path, onClose, o
             {picked && (
               <div className="file-history-bar">
                 <span>{t('Read-only: the version from {when}', { when: historyWhen(picked.at, now) })}</span>
+                {onCompare && (
+                  <button type="button" className="pv-ext-btn" title={t('Show all changes between this version and the current one in the preview (the pinned baseline is not changed; close the comparison to go back)')}
+                    onClick={() => onCompare(picked.id, picked.at)}>{t('Compare with current')}</button>
+                )}
                 <button type="button" className="pv-ext-btn primary" onClick={restore} disabled={viewState !== 'ok'}>{t('Restore this version')}</button>
               </div>
             )}

@@ -251,3 +251,106 @@ export async function extractPageItems(
   }
   return { items: out };
 }
+
+/* ── 修订模式（revisionModel.ts）：累计改动 → 页上的标记 ─────────────────────────── */
+
+/** 当前版本整份文档的一行：第几页、这一行（字和每个字的框，页面坐标 scale = 1） */
+export interface FlatLine { page: number; line: PdfLine }
+
+/**
+ * 页上的一块修订标记（比例坐标 0–1）：
+ *   - `add` / `mod`：新文字的框（绿底 + 下划线）；
+ *   - `del`：行内删掉了几个字 —— 原文该在的位置一个红色插入符（`w = 0`）；
+ *   - `delblock`：整行 / 整段删掉了 —— 原位置一条细的红色虚线（`h = 0`）。
+ * `label`：原文标签挂在哪（这一处的第一块才有；新增没有原文就没有）；`lineKey` = 同一行的标签一起排开。
+ */
+export interface RevMark {
+  id: string; kind: 'add' | 'mod' | 'del' | 'delblock';
+  x: number; y: number; w: number; h: number;
+  anchor: boolean;
+  label?: { x: number; y: number; lineKey: string };
+}
+
+/** 每页的修订标记。`items` 的行号 / 列号是 `flat`（当前版本所有页的行连起来）里的；`size` = 每页 scale = 1 时多大 */
+export function revisionMarks(
+  items: Array<{ id: string; kind: 'add' | 'del' | 'mod'; from: number; to: number; col?: [number, number]; whole: boolean }>,
+  flat: FlatLine[], size: Record<number, { width: number; height: number }>,
+): Record<number, RevMark[]> {
+  const out: Record<number, RevMark[]> = {};
+  const push = (page: number, m: RevMark) => { (out[page] ||= []).push(m); };
+  const frac = (page: number, r: Rect) => {
+    const s = size[page];
+    return s && s.width > 0 && s.height > 0 ? { x: r.x / s.width, y: r.y / s.height, w: r.w / s.width, h: r.h / s.height } : null;
+  };
+  for (const it of items) {
+    let first = true;
+    const add = (page: number, kind: RevMark['kind'], r: Rect, lineIdx: number, withLabel: boolean) => {
+      const f = frac(page, r);
+      if (!f) return;
+      push(page, { id: it.id, kind, ...f, anchor: first, ...(first && withLabel ? { label: { x: f.x, y: f.y, lineKey: `${page}:${lineIdx}` } } : {}) });
+      first = false;
+    };
+    if (!it.whole && it.col) {
+      const fl = flat[it.from - 1];
+      if (!fl) continue;
+      const [c0, c1] = it.col;
+      const boxes = fl.line.boxes;
+      if (c1 > c0) {
+        const r = union(boxes.slice(c0, c1).filter(Boolean));
+        if (r) add(fl.page, it.kind === 'add' ? 'add' : 'mod', r, it.from, it.kind === 'mod');
+      } else {
+        const at = boxes[c0] || boxes[boxes.length - 1];
+        if (at) add(fl.page, 'del', { x: boxes[c0] ? at.x : at.x + at.w, y: at.y, w: 0, h: at.h }, it.from, true);
+      }
+      continue;
+    }
+    if (it.kind === 'del') {
+      /* 整行 / 整段删掉：落在当前版本里它后面那一行的上沿；删到末尾就是最后一行的下沿 */
+      const next = flat[it.from - 1];
+      const prev = flat[it.from - 2];
+      const ref = next || prev;
+      if (!ref) continue;
+      const r = union(ref.line.boxes);
+      if (!r) continue;
+      add(ref.page, 'delblock', { x: r.x, y: next ? r.y : r.y + r.h, w: r.w, h: 0 }, next ? it.from : it.from - 1, true);
+      continue;
+    }
+    for (let l = it.from; l <= it.to; l += 1) {
+      const fl = flat[l - 1];
+      const r = fl ? union(fl.line.boxes) : null;
+      if (fl && r) add(fl.page, it.kind === 'add' ? 'add' : 'mod', r, l, it.kind === 'mod');
+    }
+  }
+  return out;
+}
+
+/** 这一页的右边距占页宽多少（批注框能不能放在页边）：1 - 最靠右的字的右边 / 页宽；没有字 = 0 */
+export function rightMargin(lines: PdfLine[], width: number): number {
+  if (!(width > 0)) return 0;
+  let right = 0;
+  for (const l of lines) for (const b of l.boxes) right = Math.max(right, b.x + b.w);
+  return right > 0 ? Math.max(0, 1 - right / width) : 0;
+}
+
+/**
+ * **一页在某种显示模式下画什么**（PdfMarksLayer 照这个画，测试按四种模式各断言一遍）：
+ *   - 所有标记：每块标记 + 有原文的那几处的原文标签（行内或页边批注框）；
+ *   - 简单标记：只画修订栏 —— 每处改动一条（这一页上它占的那几行的高度）；
+ *   - 无标记 / 原始版本：什么都不画（原始版本那时整页换成基准快照，见 PdfView）。
+ */
+export function revisionDraw(
+  display: 'all' | 'simple' | 'none' | 'original', marks: RevMark[], hasOld: (id: string) => boolean,
+): { marks: RevMark[]; labels: RevMark[]; bars: Array<{ id: string; y0: number; y1: number }> } {
+  if (display === 'simple') {
+    const spans = new Map<string, { y0: number; y1: number }>();
+    for (const m of marks) {
+      const y0 = m.y;
+      const y1 = m.y + Math.max(m.h, 0.006);
+      const cur = spans.get(m.id);
+      spans.set(m.id, cur ? { y0: Math.min(cur.y0, y0), y1: Math.max(cur.y1, y1) } : { y0, y1 });
+    }
+    return { marks: [], labels: [], bars: [...spans].map(([id, s]) => ({ id, ...s })) };
+  }
+  if (display !== 'all') return { marks: [], labels: [], bars: [] };
+  return { marks, labels: marks.filter((m) => !!m.label && hasOld(m.id)), bars: [] };
+}

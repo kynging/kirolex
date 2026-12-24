@@ -1,10 +1,20 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
-import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex } from '../previewChanges';
-import { diffPageText, extractPageItems, type PdfMark, type PdfTextItem } from '../pdfTextDiff';
+import { PrintBaseline, printAllPages, pagePairs, changedPages, removedBasePages, shouldAutoJump, stepIndex } from '../previewChanges';
+import { extractPageItems, groupLines, revisionDraw, revisionMarks, rightMargin, type FlatLine, type PdfLine, type PdfTextItem, type RevMark } from '../pdfTextDiff';
+import {
+  attributeChanges, balloonPlace, diffRevisions, relocateIndex, gonePageCount, displayAfterSettle, displayPlan, revisionBarShown, labelWidthPx, layoutLineLabels, stackBalloons, truncateLabel, BASE_MAX_BYTES,
+  type RevBalloon, type RevBase, type RevDisplay, type RevItem,
+} from '../revisionModel';
+import {
+  acceptRevisions, compareFor, finalizeRevision, getBalloon, getDisplay, rejectAllRevisions, setBalloon as saveBalloon, setDisplay as saveDisplay,
+  noteDocText, stopCompare, syncRevision, useRevisionVersion, type RevisionRecord,
+} from '../revisionClient';
+import { RevisionBar, RevisionPanel, RevOldLabel, useRevisionKeys, type RevActions } from './RevisionUi';
+import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
 // eslint-disable-next-line import/no-unresolved
@@ -17,47 +27,144 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 */
 (pdfjs as any).GlobalWorkerOptions.workerSrc = workerUrl;
 
+/** 一页上要画的修订（PdfView 算好交下来）：标记、每处改动、显示模式、原文放哪、当前 / 展开的那一处、操作 */
+interface PageRev {
+  marks: RevMark[];
+  items: Record<string, RevItem>;
+  display: RevDisplay;
+  /** 这一页原文放哪（页边够宽才是批注框，见 `balloonPlace`） */
+  balloon: RevBalloon;
+  /** 这一页的右边距（占页宽） */
+  margin: number;
+  current: string | null;
+  openId: string | null;
+  setOpenId: (id: string | null) => void;
+  actions: RevActions | null;
+  /** 简单标记下点修订栏：切到所有标记并定位到那一处 */
+  onBar: (id: string) => void;
+}
+
+/** 原文标签多高（px）—— 放在那一行上方的行间距里 */
+const LABEL_H = 15;
+/** 页边批注框多高（px，一行截断的原文） */
+const BALLOON_H = 20;
+
 /**
- * **一页里改了哪几个字** —— 叠在页 canvas 上的一层（不动 canvas 本身）。标记是占页宽 / 页高的比例，
- * 缩略图和放大视图画多大都对得上（`pdfTextDiff.ts`）。新增绿底淡入、修改底色约 1.5 秒后渐隐成淡色底，
- * 删除的地方一道红色细线，悬停看原文、点一下展开。下一次改动之前一直留着淡色底，方便事后看。
+ * **页上的修订标记**（照 Word「审阅 → 修订」）—— 叠在页 canvas 上的一层（不动 canvas 本身），标记是占页宽 / 页高的比例，
+ * 画多大都对得上（`revisionMarks`）：
+ *   - 新增 / 修改后的新文字：绿底 + 绿色下划线；**修改**的那一处上方常显一个红色删除线原文小标签；
+ *   - 行内删字：原位一个红色插入符（细竖线 + 小三角）+ 常显的删除线原文标签；整段删除：一条细的红色虚线 +「删了一段：…」；
+ *   - 同一行几个标签依次排开不重叠，放不下收成「−N 处 / 原文 ▸」（`layoutLineLabels`）；页边够宽时原文放进右边的批注框、
+ *     细虚线连到正文位置（`stackBalloons`）；
+ *   - 最近一次写入的（`recent`）先亮一下、颜色更深、左侧带细条；之前的更淡 —— 原文标签都留着，直到定稿；
+ *   - 简单标记：只在改过的行左边画一条红色竖线（修订栏），点它切到所有标记并定位；无标记 / 原始版本：什么都不画。
+ * 标记本身不接鼠标（下面的文字层要能选字写批注），只有标签 / 批注框 / 修订栏能点。
  */
-const PdfMarksLayer: React.FC<{ marks: PdfMark[]; page: number; gen: number; current?: string | null }> = ({ marks, page, gen, current }) => {
+const PdfMarksLayer: React.FC<{ rev: PageRev; pageW: number; pageH: number }> = ({ rev, pageW, pageH }) => {
   const t = useT();
-  const [open, setOpen] = useState<number | null>(null);
+  const pct = (v: number) => `${(v * 100).toFixed(3)}%`;
+  /* 这一种显示模式下画什么（`revisionDraw`：所有标记 / 简单标记的修订栏 / 无标记、原始版本什么都不画） */
+  const draw = revisionDraw(rev.display, rev.marks, (id) => !!rev.items[id]?.old);
+  if (draw.bars.length) {
+    return (
+      <div className="pv-pdf-marks">
+        {draw.bars.map((b) => (
+          <button key={b.id} type="button" className={`pv-rev-change-bar${rev.items[b.id]?.recent ? ' recent' : ''}`} data-rev-id={b.id}
+            title={t('Changed here (click to show all markup)')} aria-label={t('Changed here (click to show all markup)')}
+            style={{ top: pct(b.y0), height: pct(b.y1 - b.y0) }} onClick={(e) => { e.stopPropagation(); rev.onBar(b.id); }} />
+        ))}
+      </div>
+    );
+  }
+  if (!draw.marks.length) return null;
+  const withOld = draw.labels;
+  const margin = rev.balloon === 'margin';
+  /* 页边批注框：按行高往下摞，不重叠、不出页底 */
+  const balloonYs = margin ? stackBalloons(withOld.map((m) => ({ y: m.label!.y * pageH - 2, h: BALLOON_H })), pageH) : [];
+  const bx = (1 - rev.margin) * pageW + 4;
+  const bw = Math.max(40, rev.margin * pageW - 8);
+  /* 行内：同一行的标签一起排 */
+  const lines = new Map<string, RevMark[]>();
+  if (!margin) for (const m of withOld) lines.set(m.label!.lineKey, [...(lines.get(m.label!.lineKey) || []), m]);
   return (
-    <div className="pv-pdf-marks" key={gen}>
-      {marks.map((m, i) => {
-        const key = `${page}:${m.change}`;
-        /* 逐处跳转找每一处的第一块（`data-pv-change`） */
-        const anchor = marks.findIndex((x) => x.change === m.change) === i ? key : undefined;
-        const style: React.CSSProperties = { left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, ...(m.kind === 'del' ? {} : { height: `${m.h * 100}%` }) };
-        const cls = `pv-pdf-mark pv-${m.kind}${current === key ? ' current' : ''}`;
-        if (m.kind === 'del') {
+    <div className="pv-pdf-marks">
+      {draw.marks.map((m, i) => {
+        const it = rev.items[m.id];
+        if (!it) return null;
+        const style: React.CSSProperties = { left: pct(m.x), top: pct(m.y), width: pct(m.w), height: pct(m.h) };
+        const cls = `pv-pdf-mark pv-${m.kind}${it.recent ? ' recent' : ''}${rev.current === m.id ? ' current' : ''}`;
+        return <div key={`${m.id}:${i}`} className={cls} style={style} data-rev-id={m.anchor ? m.id : undefined} />;
+      })}
+      {margin && withOld.length > 0 && (
+        <svg className="pv-rev-links" width={pageW} height={pageH} aria-hidden="true">
+          {withOld.map((m, i) => (
+            <line key={m.id} x1={m.label!.x * pageW} y1={m.label!.y * pageH} x2={bx} y2={balloonYs[i] + BALLOON_H / 2} />
+          ))}
+        </svg>
+      )}
+      {margin && withOld.map((m, i) => (
+        <RevOldLabel key={`b:${m.id}`} item={rev.items[m.id]} open={rev.openId === m.id} setOpen={(v) => rev.setOpenId(v ? m.id : null)}
+          actions={rev.actions} className={`pv-rev-balloon${rev.current === m.id ? ' current' : ''}`}
+          style={{ left: bx, top: balloonYs[i], width: bw }} />
+      ))}
+      {!margin && [...lines].map(([lineKey, ms]) => {
+        const right = pageW - 4;
+        const lay = layoutLineLabels(ms.map((m) => ({ id: m.id, x: m.label!.x * pageW, w: labelWidthPx(truncateLabel(rev.items[m.id].old, rev.items[m.id].whole && rev.items[m.id].kind === 'del' ? 12 : undefined).text) + (rev.items[m.id].whole && rev.items[m.id].kind === 'del' ? 70 : 0) })), right);
+        const top = Math.max(0, ms[0].label!.y * pageH - LABEL_H - 1);
+        if (lay.collapsed) {
+          /* 挤不下：收成一个小按钮，点开列出这一行的每一处 */
+          const allDel = ms.every((m) => rev.items[m.id].kind === 'del');
+          const open = rev.openId === lineKey || ms.some((m) => m.id === rev.openId);
           return (
-            <div
-              key={i}
-              className={cls}
-              style={style}
-              data-pv-change={anchor}
-              title={t('Deleted here: {text}', { text: m.original || '' })}
-              /* 点删除线 = 看原文，不是「点开这一页」 */
-              onClick={(e) => { e.stopPropagation(); setOpen((cur) => (cur === i ? null : i)); }}
-            >
-              {open === i && (
-                <div className="pv-pdf-del-pop" onClick={(e) => e.stopPropagation()}>
-                  <div className="pv-del-head">{t('Deleted text')}</div>
-                  <pre>{m.original}</pre>
-                </div>
+            <span key={lineKey} className={`pv-rev-label pv-rev-label-many${open ? ' open' : ''}`} style={{ left: Math.min(ms[0].label!.x * pageW, right - 80), top }}
+              onClick={(e) => { e.stopPropagation(); rev.setOpenId(open ? null : lineKey); }}>
+              <span className="pv-rev-label-btn">{allDel ? t('−{n} deletions', { n: ms.length }) : t('Original ▸ ({n})', { n: ms.length })}</span>
+              {open && (
+                <span className="pv-rev-pop" onClick={(e) => e.stopPropagation()}>
+                  {ms.map((m) => (
+                    <span key={m.id} className={`pv-rev-pop-row${m.id === rev.current ? ' current' : ''}`}>
+                      <del className="pv-rev-pop-old">{rev.items[m.id].old}</del>
+                      {rev.items[m.id].new && <ins className="pv-rev-pop-new">{rev.items[m.id].new}</ins>}
+                      {rev.actions && (
+                        <span className="pv-rev-pop-acts">
+                          <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => rev.actions!.accept([rev.items[m.id]])}>✓ {t('Accept')}</button>
+                          <button type="button" className="pv-change-btn pv-rev-reject" onClick={() => rev.actions!.reject([rev.items[m.id]])}>↶ {t('Reject')}</button>
+                        </span>
+                      )}
+                    </span>
+                  ))}
+                </span>
               )}
-            </div>
+            </span>
           );
         }
-        return <div key={i} className={cls} style={style} data-pv-change={anchor} title={m.original ? t('Was: {text}', { text: m.original }) : undefined} />;
+        return lay.placed.map((p) => (
+          <RevOldLabel key={`l:${p.id}`} item={rev.items[p.id]} open={rev.openId === p.id} setOpen={(v) => rev.setOpenId(v ? p.id : null)}
+            actions={rev.actions} className={`pv-rev-inline${rev.current === p.id ? ' current' : ''}${p.x > pageW * 0.6 ? ' flip' : ''}`}
+            style={{ left: p.x, top }} />
+        ));
       })}
     </div>
   );
 };
+
+/** 修订模式要的东西（ReviewPane 给）：哪条会话的哪份文件、单处拒绝怎么做、原始版本怎么画、比较版本那一版的 PDF */
+export interface PdfRevisionApi {
+  sessionId?: string;
+  path: string;
+  /** 文件名（确认框里说） */
+  name: string;
+  /** Word / PPT / PDF 单处「拒绝」：交给打开这份文件的会话精确改回（走 Word 实时改的同一个队列）。没有 = 不能单处拒绝（`rejectWhy`） */
+  reject?: (items: RevItem[]) => void;
+  rejectWhy?: string;
+  /** 拒绝那一处正在改 / 没改成的原因 */
+  note?: string | null;
+  /** 原始版本：只读渲染钉住的基准快照 */
+  /** `version` = 钉住的那份基准快照是哪一版（定稿换了基准就重新加载） */
+  renderOriginal?: (version?: string) => React.ReactNode;
+  /** 「🕘 历史 → 与当前比较」：那一版的 PDF 字节 */
+  loadVersionPdf?: (id: string) => Promise<Uint8Array | null>;
+}
 
 /** 页上的一条批注高亮：哪一条（键）、哪一种、这一页文字里的 [start, end)。 */
 export interface QuoteHl {
@@ -290,14 +397,12 @@ const PdfPage: React.FC<{
   index: number;
   /** CSS 宽度（不含 dpr）。变了就重画 —— canvas 是位图，拉伸会糊。 */
   width: number;
-  /** 这一页里改了哪几个字（没有 = 不叠标记层） */
-  marks?: PdfMark[];
-  markGen?: number;
-  current?: string | null;
+  /** 这一页上的修订（累计改动；没有 = 不叠标记层） */
+  rev?: PageRev;
   /** 叠文字层（能选字）+ 这一页的批注高亮 —— 不给就没有文字层（PPT 那侧照旧） */
   quoteMarks?: QuoteHl[];
   quotePins?: QuotePin[];
-}> = ({ doc, index, width, marks, markGen = 0, current, quoteMarks, quotePins }) => {
+}> = ({ doc, index, width, rev, quoteMarks, quotePins }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   /** 这一页 scale = 1 时多宽（文字层按 CSS 宽度 / 它 换算） */
@@ -401,7 +506,7 @@ const PdfPage: React.FC<{
           style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
         />
         {quoteMarks && near && baseW > 0 && width > 0 && <PdfTextLayer doc={doc} index={index} scale={width / baseW} marks={quoteMarks} pins={quotePins} />}
-        {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={index} gen={markGen} current={current} />}
+        {rev && rev.marks.length > 0 && <PdfMarksLayer rev={rev} pageW={width || 240} pageH={Math.round((width || 240) * ratio)} />}
       </div>
       {pageWhy && (
         <p className="rv-pdf-page-why">{t('Couldn\'t render page {index}: {why}', { index, why: pageWhy })}</p>
@@ -486,32 +591,45 @@ async function pageTextOf(doc: any, n: number): Promise<{ items: PdfTextItem[]; 
   } catch { return null; }
 }
 
+/** 当前这一版整份文档的文字层（修订模式比对用）：所有页的行连起来 + 每行在第几页、每页多大、哪几页取不到字 */
+interface DocText {
+  flat: FlatLine[];
+  doc: RevBase;
+  size: Record<number, { width: number; height: number }>;
+  /** 每页的行（量右边距用） */
+  byPage: Record<number, PdfLine[]>;
+  /** 取不到文字（出错 / 一页超过 5000 项）的页、没有文字（扫描件 / 纯图）的页 —— 这几页退回页级 */
+  opaque: number[];
+  /** 文字层太大（> 5MB）或整份都取不到：不存文字层基准，退回页级（原因进日志） */
+  baseWhy?: string;
+}
+
 /**
- * **变了的那几页逐字比**（只比指纹变了的页）：新旧两版同一页各取文字项比（`diffPageText`）；整页新加的页拿空的旧版比
- * （整页都标新增）。取不到文字 / 没有文字 / 文字项太多 / 文字没变（只是图变了）→ 这一页退回页级。
- * 每比几页歇一下，长文档不卡界面。`stop()` 为真（组件卸了）就放弃。
+ * **整份文档每页的文字 → 一行一个字符串**（`groupLines`，和逐字标注同一套）。分批取、每几页歇一下（`pageTextOf` 本身对
+ * 单页超过 `MAX_PAGE_ITEMS` 的页在拆字之前就退回）；`stop()` 为真（换了文档 / 卸了）就放弃。
  */
-async function compareChangedPages(
-  oldDoc: any, newDoc: any, pairs: Array<{ page: number; old: number | null }>, stop: () => boolean,
-): Promise<{ byPage: Record<number, PdfMark[]>; textPages: Record<number, number>; fallback: number[] } | null> {
-  const byPage: Record<number, PdfMark[]> = {};
-  const textPages: Record<number, number> = {};
-  const fallback: number[] = [];
-  for (let i = 0; i < pairs.length; i += 1) {
+async function documentText(doc: any, stop: () => boolean): Promise<DocText | null> {
+  const flat: FlatLine[] = [];
+  const size: DocText['size'] = {};
+  const byPage: DocText['byPage'] = {};
+  const opaque: number[] = [];
+  const n = Number(doc?.numPages) || 0;
+  for (let p = 1; p <= n; p += 1) {
     if (stop()) return null;
-    const { page, old } = pairs[i];
-    const now = await pageTextOf(newDoc, page);
-    /* 新版这一页文字项太多 / 取不到：不再去取旧版，直接退回页级 */
-    const was = !now || 'tooMany' in now ? null
-      : old === null ? { items: [] as PdfTextItem[] } : oldDoc ? await pageTextOf(oldDoc, old) : null;
-    const res = now && !('tooMany' in now) && !(was && 'tooMany' in was)
-      ? diffPageText(was && 'items' in was ? was.items : null, now.items, now)
-      : null;
-    if (res && !res.fallback && res.changes > 0) { byPage[page] = res.marks; textPages[page] = res.changes; }
-    else fallback.push(page);
-    if (i % 4 === 3) await new Promise((resolve) => setTimeout(resolve, 0));
+    const r = await pageTextOf(doc, p);
+    if (stop()) return null;
+    if (!r || 'tooMany' in r || !r.items.length) { opaque.push(p); }
+    else {
+      size[p] = { width: r.width, height: r.height };
+      byPage[p] = groupLines(r.items);
+      for (const line of byPage[p]) flat.push({ page: p, line });
+    }
+    if (p % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return { byPage, textPages, fallback };
+  const doc0: RevBase = { lines: flat.map((l) => l.line.text), pageOf: flat.map((l) => l.page) };
+  const bytes = JSON.stringify(doc0).length;
+  const baseWhy = !flat.length ? 'no-text' : bytes > BASE_MAX_BYTES ? 'too-large' : undefined;
+  return { flat, doc: doc0, size, byPage, opaque, ...(baseWhy ? { baseWhy } : {}) };
 }
 
 /**
@@ -578,7 +696,12 @@ export const PdfView: React.FC<{
    * 不给就没有文字层 —— PPT 那侧的行为一点不变。
    */
   quoteLayer?: QuoteLayerApi;
-}> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer }) => {
+  /**
+   * **修订模式**（照 Word「审阅 → 修订」，2026-12-24）—— 给了就以基准版本为起点累计标出全部改动（不只是上一次写入的），
+   * 逐处接受 / 拒绝、定稿、显示模式、审阅窗格（revisionModel.ts / revisionClient.ts）。不给（「🕘 历史」/ 原始版本那种只读预览）就不标。
+   */
+  revision?: PdfRevisionApi;
+}> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer, revision }) => {
   const t = useT();
   /** 文字层的回调放 ref 里 —— 上层每次渲染给一个新对象，不能拿它当 effect 的依赖 */
   const quoteRef = useRef(quoteLayer);
@@ -643,34 +766,97 @@ export const PdfView: React.FC<{
   const [doc, setDoc] = useState<any>(null);
   const [pages, setPages] = useState(0);
   const [why, setWhy] = useState<string | null>(null);
-  /** 当前这份文档每一页的指纹（`pagePrints`）—— 下一份进来时和它比，标出变了的页；还没算完是 null（不比） */
+  /** 当前这份文档每一页的指纹（`pagePrints`）—— 下一份进来时和它比：一页都没变就不重算累计改动 */
   const baselineRef = useRef(new PrintBaseline());
-  /** 退回页级的那几页（取不到文字 / 只是图变了 …）：闪一下 + 角标。下一次改动时整个换掉 */
-  const [pageChanges, setPageChanges] = useState<{ changed: number[]; removed: number; gen: number; open: boolean } | null>(null);
+  /** 修订模式的回调放 ref 里（上层每次渲染给一个新对象） */
+  const revRef = useRef(revision);
+  revRef.current = revision;
+  const revOn = !!revision;
   /**
-   * **这一次改了哪几处**（页内逐字 + 退回页级的整页）：顶部条「本次改了 N 处（第 x、y 页）↑ ↓」、页上的标记层都看它。
-   * 下一次改动之前一直留着（✕ 只收起顶部条）。`held` = 用户正在看 / 选字 / 写字，没自动跳过去。
+   * **基准 → 当前的全部改动**（revisionModel.ts）—— 这里只是**按盘上那份记录算出来的视图**：每一版新内容进来，不是拿这一版的差别
+   * 去顶掉前面的，而是和基准整份比一遍（`syncRevision`，基准 / 每处改动的来源都在 `~/.kirolex/revisions/`）；切会话、重新挂载、
+   * 重启 KiroLex 后照样按盘上的记录算回同一份列表。`fallback` = 取不到文字的那几页里基准以来变过的（页级）；
+   * `compare` = 「🕘 历史 → 与当前比较」的临时基准（只读，不改钉住的基准）。
    */
-  const [textChanges, setTextChanges] = useState<{
-    gen: number; byPage: Record<number, PdfMark[]>; list: Array<{ page: number; change: number | null }>;
-    pages: number[]; removed: number; open: boolean; held: boolean;
+  const [revView, setRevView] = useState<{
+    items: RevItem[]; fallback: number[]; removed: number; pageLevel: boolean; record: RevisionRecord | null; compare?: { when: string };
   } | null>(null);
+  /** 顶部条开着（✕ 只收起它，不清标记；下一次写入落地时再打开） */
+  const [barOpen, setBarOpen] = useState(true);
+  /** 新一次写入落地时用户正在看 / 选字 / 写字，没自动跳过去 */
+  const [held, setHeld] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(false);
+  /** 展开着全文的那一处原文标签（逐处跳到删除 / 修改处时自动展开） */
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [display, setDisplayState] = useState<RevDisplay>(() => (revision ? getDisplay(revision.path) : 'all'));
+  const [balloonPref, setBalloonPref] = useState<RevBalloon>(getBalloon);
+  /** 拒绝所有修订没成的原因 / 单处拒绝不可用时的说明 */
+  const [revNote, setRevNote] = useState<string | null>(null);
+  /** 新一次写入落地（记录的写入序号往前走了）—— 自动跳到本次第一处 */
+  const [jumpGen, setJumpGen] = useState(0);
   const [changeIdx, setChangeIdx] = useState(-1);
-  /**
-   * **指纹基准对应的那份文档** —— 逐字比要拿旧版同一页的文字，所以它在下一份比完之前不销毁（换文档时只销毁不是基准的那份）。
-   * 和 `PrintBaseline` 的基准同步换：哪份文档的指纹成了基准，它就是这一份。
-   */
-  const baseDocRef = useRef<any>(null);
+  /** 当前这一版的文字层 + 页指纹（比对、接受、定稿都对着它） */
+  const curRef = useRef<(DocText & { prints: string[] }) | null>(null);
+  /** 上一次算出来时记录的写入序号（null = 这次挂载还没算过：从盘上恢复不算「新写入」，不自动跳） */
+  const lastSeqRef = useRef<number | null>(null);
+  /** 正在显示的那份文档 —— 换上新的一份之后再销毁它（换的期间旧那份还在显示） */
+  const shownDocRef = useRef<any>(null);
   /** 第几次换文档（比较结果回来时只认最新的那次） */
   const loadSeqRef = useRef(0);
   /** 用户最近一次在页列表里动手（滚轮 / 按下 / 按键 / 触摸）的时间 —— 刚动过就不自动跳 */
   const lastInputRef = useRef(0);
   const mountedRef = useRef(true);
-  /* 卸载时把留着当基准的那份也销毁 */
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; try { baseDocRef.current?.destroy?.(); } catch {} baseDocRef.current = null; };
+    return () => { mountedRef.current = false; try { shownDocRef.current?.destroy?.(); } catch {} shownDocRef.current = null; };
   }, []);
+  /** 盘上的记录变了（接受 / 定稿 / 别处改了）、偏好变了、开始 / 结束比较 —— 重新算一遍 */
+  const revVersion = useRevisionVersion();
+  /**
+   * **按盘上的记录重新算**：比较版本时拿那一版当临时基准（不落盘、不改钉住的基准）；否则 `syncRevision` ——
+   * 第一次打开时这一版就是基准，之后和基准整份比、按签名接上来源，内容变了就算一次新写入（新出现的改动是「本次」）。
+   */
+  const recompute = useCallback(async () => {
+    const api = revRef.current;
+    const cur = curRef.current;
+    if (!api || !cur) return;
+    const cmp = compareFor(api.sessionId, api.path);
+    if (cmp && api.loadVersionPdf) {
+      const other = await (async () => {
+        const b = await api.loadVersionPdf!(cmp.id);
+        if (!b) return null;
+        const od = await (pdfjs as any).getDocument({ data: b.slice() }).promise;
+        try { return await documentText(od, () => !mountedRef.current); } finally { try { od.destroy?.(); } catch {} }
+      })().catch(() => null);
+      if (!mountedRef.current || curRef.current !== cur) return;
+      if (other) {
+        const { items } = attributeChanges([], diffRevisions(other.doc, cur.doc), null);
+        setRevView({ items, fallback: [], removed: 0, pageLevel: false, record: null, compare: { when: historyWhen(cmp.at, Date.now()) } });
+        setBarOpen(true);
+        return;
+      }
+      setRevNote(t('Could not load that version for comparison'));
+    }
+    /*
+      页级：取不到文字的页里（或者整份都没有文字层基准时所有页里）基准以来页指纹变了的 —— 交给 syncRevision 一起落盘
+      （计数、标签小圆点、钉住基准快照、重启后恢复都算它们）
+    */
+    const opaque = new Set(cur.opaque);
+    const pagesOf = (r: RevisionRecord) => (r.prints ? pagePairs(r.prints, cur.prints).map((p) => p.page).filter((p) => !r.base || opaque.has(p)) : []);
+    /* 整页删掉的基准页（页级：没有文字层基准，或者那一页在基准里就取不到文字）—— 文字层能比的页，删掉的字已经是文字改动了 */
+    const gonePagesOf = (r: RevisionRecord) => (r.prints ? removedBasePages(r.prints, cur.prints).filter((q) => !r.base || (r.opaque || []).includes(q)) : []);
+    const v = await syncRevision({ sid: api.sessionId, path: api.path, cur: cur.doc, prints: cur.prints, opaque: cur.opaque, baseWhy: cur.baseWhy, pagesOf, gonePagesOf });
+    if (!mountedRef.current || curRef.current !== cur) return;
+    const rec = v.record;
+    const fallback = v.fallback;
+    const removed = rec?.prints ? changedPages(rec.prints, cur.prints).removed : 0;
+    setRevView({ items: v.items, fallback, removed, pageLevel: v.pageLevel, record: rec });
+    const seq = rec?.seq ?? 0;
+    if (lastSeqRef.current !== null && seq > lastSeqRef.current) { setBarOpen(true); setJumpGen((g) => g + 1); }
+    lastSeqRef.current = seq;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => { if (revOn) void recompute(); }, [revVersion, revOn, recompute]);
   /**
    * 每页按多宽画 —— **canvas 是位图，容器变宽它不会自己变**。
    *
@@ -704,42 +890,31 @@ export const PdfView: React.FC<{
         loaded = d;
         if (cancelled) return;
         docSrcRef.current = bytes;
+        /* 换上新的一份；之前显示的那份这时才销毁 */
+        const prevDoc = shownDocRef.current;
+        shownDocRef.current = d;
         setDoc(d);
+        if (prevDoc && prevDoc !== d) window.setTimeout(() => { try { prevDoc.destroy?.(); } catch {} }, 0);
         setPages(d.numPages);
         onPages?.(d.numPages);
         /*
-          **标出变了的页** ——「PPT / PDF 做不到逐字定位，只在页缩略图上标出变了的页（角标 + 闪一下），顶部条列出页号」。
-          新文档在后台一页页算指纹，和最近一份**算完整的**指纹比（`PrintBaseline`）：算的期间又来了一次更新，
-          这一份作废、基准不动，下一份照样和它比；第一次打开没得比。
+          **修订模式：和基准整份比**（不是和上一版比）—— 新文档在后台一页页算指纹（`PrintBaseline`，和上一份比：一页都没变就不重算），
+          再分批取整份文档的文字层（`documentText`，单页超过 5000 项的退回页级），交给 `recompute` 和盘上钉住的基准比。
+          算的期间又来了一次更新，这一份作废，下一份照样和基准比。
         */
         const job = baselineRef.current.start();
         const seq = ++loadSeqRef.current;
-        void pagePrints(d, () => cancelled).then((prints) => {
+        void pagePrints(d, () => cancelled).then(async (prints) => {
           if (cancelled || !prints) return;
           const diff = baselineRef.current.finish(job, prints);
-          if (seq !== loadSeqRef.current) return;
-          /* 这份的指纹成了基准：文档也换成这份（旧的那份比完页内文字再销毁） */
-          const oldDoc = baseDocRef.current;
-          baseDocRef.current = d;
-          if (!diff) { if (oldDoc && oldDoc !== d) { try { oldDoc.destroy?.(); } catch {} } return; }
-          if (!diff.changed.length && !diff.removed) {
-            setPageChanges(null); setTextChanges(null);
-            if (oldDoc && oldDoc !== d) { try { oldDoc.destroy?.(); } catch {} }
-            return;
-          }
-          /*
-            **页内具体改了哪几个字**（2026-12-24：「不能只标页」）：只对指纹变了的页取文字逐字比。
-            不跟着换文档取消 —— 比的是两份已经到手的文档；结果回来时不是最新那次就丢掉。
-          */
-          void compareChangedPages(oldDoc, d, pagePairs(job.before, prints), () => !mountedRef.current).then((res) => {
-            if (oldDoc && oldDoc !== d && oldDoc !== baseDocRef.current) { try { oldDoc.destroy?.(); } catch {} }
-            if (!res || seq !== loadSeqRef.current) return;
-            const gen = Date.now();
-            const { list, pages } = pdfChangeList(res.textPages, res.fallback);
-            setPageChanges(res.fallback.length || diff.removed ? { changed: res.fallback, removed: diff.removed, gen, open: false } : null);
-            setTextChanges({ gen, byPage: res.byPage, list, pages, removed: diff.removed, open: true, held: false });
-            setChangeIdx(-1);
-          });
+          if (seq !== loadSeqRef.current || !revRef.current) return;
+          /* 页指纹一页都没变：文字层也没变 —— 记一下「这一版也核对过了」（单处拒绝轮到时重核看它），不重算 */
+          if (diff && !diff.changed.length && !diff.removed && curRef.current) { noteDocText(revRef.current.sessionId, revRef.current.path, curRef.current.doc.lines); return; }
+          const text = await documentText(d, () => cancelled || !mountedRef.current);
+          if (!text || cancelled || seq !== loadSeqRef.current) return;
+          curRef.current = { ...text, prints };
+          noteDocText(revRef.current?.sessionId, revRef.current?.path || '', text.doc.lines);
+          await recompute();
         });
       } catch (err: any) {
         if (cancelled) return;
@@ -750,10 +925,10 @@ export const PdfView: React.FC<{
     return () => {
       cancelled = true;
       /*
-        取消解析，否则切走之后 worker 还在啃一份没人要的文档。**指纹基准对应的那份不销毁** —— 下一份进来时要拿它的文字逐字比
-        （它在下一份比完之后销毁，见上面）。
+        取消解析，否则切走之后 worker 还在啃一份没人要的文档。**正在显示的那份不销毁** —— 新的一份解析好、换上去之后再销毁
+        （见上面），不然还没画到的页会报「文档已销毁」。
       */
-      if (loaded && loaded === baseDocRef.current) return;
+      if (loaded && loaded === shownDocRef.current) return;
       try { task.destroy?.(); } catch {}
     };
   }, [bytes, onPages]);
@@ -843,31 +1018,127 @@ export const PdfView: React.FC<{
     return () => ro.disconnect();
   }, [pages]);
 
+  const items = revView?.items || [];
+  const byId: Record<string, RevItem> = Object.fromEntries(items.map((x) => [x.id, x]));
+  /** ↑ ↓ 逐处跳的顺序：每一处文字改动 + 页级退回的整页，按页排（同一页里按先后） */
+  const nav: Array<{ id: string | null; page: number }> = [...items.map((x) => ({ id: x.id, page: x.page })), ...(revView?.fallback || []).map((p) => ({ id: null, page: p }))]
+    .sort((a, b) => a.page - b.page);
+  const navCur = changeIdx >= 0 ? nav[changeIdx] : undefined;
+  const currentItem = navCur?.id ? byId[navCur.id] : undefined;
   /** 把第 i 处滚到页列表可见区域的中间（退回页级的整页就是滚到那一页顶上） */
   const jumpToChange = (i: number, onlyIfHidden = false) => {
     const host = hostRef.current;
-    const item = textChanges?.list[i];
+    const item = nav[i];
     if (!item || !host) return;
-    const el = (item.change === null
+    const el = (item.id === null
       ? host.children[item.page - 1]
-      : host.querySelector(`[data-pv-change="${item.page}:${item.change}"]`)) as HTMLElement | null;
+      : host.querySelector(`[data-rev-id="${CSS.escape(item.id)}"]`) || host.children[item.page - 1]) as HTMLElement | null;
     if (!el) return;
     const hostRect = host.getBoundingClientRect();
     const r = el.getBoundingClientRect();
     /* 自动跳：已经在看得见的地方就不动 */
     if (onlyIfHidden && r.top >= hostRect.top && r.bottom <= hostRect.bottom) return;
-    const top = item.change === null
+    const top = item.id === null
       ? r.top - hostRect.top + host.scrollTop - 6
       : r.top - hostRect.top + host.scrollTop - host.clientHeight / 2 + r.height / 2;
     const reduce = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     host.scrollTo({ top: Math.max(0, top), behavior: reduce ? 'auto' : 'smooth' });
   };
+  /** 跳到第 i 处：删除 / 修改的那一处自动展开它的原文全文 */
+  const focusChange = (i: number, onlyIfHidden = false) => {
+    setChangeIdx(i);
+    const id = nav[i]?.id;
+    setOpenId(id && byId[id]?.old ? id : null);
+    jumpToChange(i, onlyIfHidden);
+  };
   const go = (dir: 1 | -1) => {
-    const next = stepIndex(changeIdx, textChanges?.list.length || 0, dir);
+    const next = stepIndex(changeIdx, nav.length, dir);
     if (next < 0) return;
-    setChangeIdx(next);
-    setTextChanges((c) => (c ? { ...c, held: false } : c));
-    jumpToChange(next);
+    setHeld(false);
+    navTargetRef.current = null;
+    focusChange(next);
+  };
+  useRevisionKeys(() => rootRef.current, go, revOn && nav.length > 0);
+  /*
+    **逐处跳转按 id 认，不按序号**：接受 / 拒绝之后那一处从列表里消失，序号会错位。
+    `navTargetRef` = 「并移到下一处」要去的那一处；`navCurRef` = 此刻指着的那一处。列表一变就按它们重新找序号（`relocateIndex`），
+    找到目标就定位过去、展开它的原文；末尾那一处没了就夹在范围里。
+  */
+  const navKeys = nav.map((n) => n.id ?? `page:${n.page}`);
+  const navTargetRef = useRef<string | null>(null);
+  const navCurRef = useRef<string | null>(null);
+  useEffect(() => { navCurRef.current = navKeys[changeIdx] ?? null; }, [changeIdx]); // eslint-disable-line react-hooks/exhaustive-deps
+  const focusId = (id: string | null) => {
+    navTargetRef.current = id;
+    const i = id ? navKeys.indexOf(id) : -1;
+    if (i >= 0) focusChange(i);
+  };
+  useEffect(() => {
+    if (!revView) return;
+    const target = navTargetRef.current;
+    const i = relocateIndex(navKeys, { target, curId: navCurRef.current, idx: changeIdx });
+    if (target && i >= 0 && navKeys[i] === target) {
+      navTargetRef.current = null;
+      /* 标记层刚换过，等它排完版再滚 */
+      window.requestAnimationFrame(() => { if (mountedRef.current) focusChange(i); });
+    } else if (i !== changeIdx) setChangeIdx(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revView]);
+  const setDisplay = (m: RevDisplay) => {
+    setDisplayState(m);
+    if (revision) saveDisplay(revision.path, m);
+  };
+  /** 接受 / 拒绝 / 定稿 / 拒绝所有修订 —— 比较版本时是只读的（不给操作） */
+  const actions: RevActions = {
+    accept: (chosen) => {
+      const api = revRef.current;
+      const cur = curRef.current;
+      if (!api || !cur || !chosen.length) return;
+      void acceptRevisions(api.sessionId, api.path, cur.doc, chosen).then((v) => {
+        if (mountedRef.current && curRef.current === cur) setRevView((rv) => (rv ? { ...rv, items: v.items, record: v.record } : rv));
+      });
+    },
+    reject: (chosen) => {
+      const api = revRef.current;
+      if (!api || !chosen.length) return;
+      if (!api.reject) { setRevNote(api.rejectWhy || t('Undoing one change needs the chat that opened this file')); return; }
+      setRevNote(null);
+      api.reject(chosen);
+    },
+    finalize: () => {
+      const api = revRef.current;
+      const cur = curRef.current;
+      if (!api || !cur) return;
+      void finalizeRevision(api.sessionId, api.path, cur.doc, { prints: cur.prints, opaque: cur.opaque }).then(() => { setChangeIdx(-1); setOpenId(null); setDisplay(displayAfterSettle(display)); });
+    },
+    rejectAll: () => {
+      const api = revRef.current;
+      if (!api) return;
+      setRevNote(null);
+      void rejectAllRevisions(api.sessionId, api.path).then((err) => {
+        if (err && mountedRef.current) setRevNote(t('Reject all failed: {error}', { error: err }));
+        else { setChangeIdx(-1); setOpenId(null); setDisplay(displayAfterSettle(display)); }
+      });
+    },
+  };
+  const readOnly = !!revView?.compare;
+  const plan = displayPlan(display);
+  const showOriginal = revOn && display === 'original' && !!revision?.renderOriginal;
+  const fallbackSet = new Set(revView?.fallback || []);
+  /** 每页的修订标记（比例坐标）—— 页上标记和审阅窗格是同一份 `items` */
+  const cur = curRef.current;
+  const marksByPage = revView && cur ? revisionMarks(items, cur.flat, cur.size) : {};
+  const pageRev = (p: number): PageRev | undefined => {
+    const marks = marksByPage[p];
+    if (!marks?.length || !cur) return undefined;
+    const margin = cur.byPage[p] && cur.size[p] ? rightMargin(cur.byPage[p], cur.size[p].width) : 0;
+    return {
+      marks, items: byId, display, margin,
+      balloon: balloonPlace(balloonPref, margin * (width || 240)),
+      current: currentItem?.id ?? null, openId, setOpenId,
+      actions: readOnly ? null : actions,
+      onBar: (id) => { setDisplay('all'); const i = nav.findIndex((n) => n.id === id); if (i >= 0) window.requestAnimationFrame(() => focusChange(i)); },
+    };
   };
   /* 用户在页列表里动手的时间（点顶部条上的按钮不算） */
   useEffect(() => {
@@ -879,11 +1150,13 @@ export const PdfView: React.FC<{
     return () => { for (const ev of evs) host.removeEventListener(ev, onInput, true); };
   }, [doc]);
   /*
-    **新的一批改动到了：自动滚到第一处**（规则和 Markdown 预览一样）—— 用户正在滚 / 选字 / 写批注时不跳，只在顶部条上说一声。
+    **新的一次写入落地：自动滚到本次第一处**（规则和 Markdown 预览一样）—— 用户正在滚 / 选字 / 写批注时不跳，只在顶部条上说一声。
     隔两帧再滚：标记层刚挂上，位置要等它排完版。
   */
   useEffect(() => {
-    if (!textChanges || !textChanges.list.length) return;
+    if (!jumpGen) return;
+    const first = nav.findIndex((n) => !!n.id && !!byId[n.id]?.recent);
+    if (first < 0) return;
     const host = hostRef.current;
     const panel = host?.closest('.workspace-file-panel');
     const sel = window.getSelection();
@@ -891,38 +1164,53 @@ export const PdfView: React.FC<{
     const active = document.activeElement as HTMLElement | null;
     const editing = !!active && !!panel?.contains(active) && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
     if (!shouldAutoJump({ now: Date.now(), lastUserInputAt: lastInputRef.current, hasSelection, editing })) {
-      setTextChanges((c) => (c && c.gen === textChanges.gen ? { ...c, held: true } : c));
+      setHeld(true);
       return;
     }
+    setHeld(false);
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (!mountedRef.current) return;
-      setChangeIdx(0);
-      jumpToChange(0, true);
+      setChangeIdx(first);
+      jumpToChange(first, true);
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [textChanges?.gen]);
-  const changedSet = new Set(pageChanges?.changed || []);
-  const currentKey = (() => {
-    const it = changeIdx >= 0 ? textChanges?.list[changeIdx] : undefined;
-    return it && it.change !== null ? `${it.page}:${it.change}` : null;
-  })();
+  }, [jumpGen]);
+  /* 显示模式不是默认的时候顶部条也留着（改动清空了也能切回来，见 revisionBarShown） */
+  const hasRev = revOn && !!revView && revisionBarShown({ total: nav.length + gonePageCount(revView.record?.stored || []), removed: revView.removed, compare: !!revView.compare, display });
+  const snap = revView?.record?.snapshot;
   return (
-    <div className="rv-pdf" ref={rootRef}>
-      {/* 「本次改了 N 处（第 x、y 页）↑ ↓」—— 页内逐字的每一处 + 退回页级的整页各算一处；↑ ↓ 逐处跳到可见区域中间 */}
-      {textChanges?.open && (textChanges.list.length > 0 || textChanges.removed > 0) && (
-        <div className="pv-change-bar pv-page-bar" role="status">
-          <span className="pv-change-text">
-            {textChanges.list.length ? t('Changed {n} places this time', { n: textChanges.list.length }) : t('Pages changed this time')}
-          </span>
-          {textChanges.pages.length > 0 && <span className="pv-change-pos">{t('(page {pages})', { pages: textChanges.pages.join('、') })}</span>}
-          {changeIdx >= 0 && textChanges.list.length > 1 && <span className="pv-change-pos">{changeIdx + 1}/{textChanges.list.length}</span>}
-          {textChanges.removed > 0 && <span className="pv-change-held">{t('{n} pages fewer', { n: textChanges.removed })}</span>}
-          {textChanges.held && <span className="pv-change-held">{t('You were reading, so the view did not jump')}</span>}
-          <button type="button" className="pv-change-btn" title={t('Previous change')} onClick={() => go(-1)} disabled={!textChanges.list.length}>↑</button>
-          <button type="button" className="pv-change-btn" title={t('Next change')} onClick={() => go(1)} disabled={!textChanges.list.length}>↓</button>
-          <button type="button" className="pv-change-btn" title={t('Hide')} onClick={() => setTextChanges((c) => (c ? { ...c, open: false } : c))}>✕</button>
-        </div>
+    <div className="rv-pdf" ref={rootRef} tabIndex={-1}>
+      {/* 顶部条：「累计 M 处改动（未定稿）· 本次 N 处 ·（第 x、y 页）↑ ↓ · 接受 / 拒绝 · 定稿 · 全部撤销 · 修订列表 · 显示模式」 */}
+      {hasRev && barOpen && (
+        <RevisionBar
+          className="pv-page-bar"
+          items={items} pos={{ i: changeIdx, n: nav.length }} current={currentItem} go={go} focusId={focusId} actions={actions}
+          name={revision!.name} held={held} fallbackPages={revView!.fallback} removedPages={revView!.removed}
+          recentPages={(revView!.record?.stored || []).filter((x) => (x.id.startsWith('page:') || x.id.startsWith('gone:')) && x.seq > 0 && x.seq === revView!.record?.seq).length}
+          gonePages={gonePageCount(revView!.record?.stored || [])}
+          display={display} setDisplay={setDisplay}
+          balloon={balloonPref} setBalloon={(b) => { setBalloonPref(b); saveBalloon(b); }}
+          panelOpen={panelOpen} togglePanel={() => setPanelOpen((v) => !v)}
+          rejectWhy={revision!.reject ? null : (revision!.rejectWhy || t('Undoing one change needs the chat that opened this file'))}
+          rejectAllWhy={!snap ? t('Reject all is unavailable: the baseline snapshot of this file could not be kept (see the log)')
+            : snap.missing ? t('Reject all is unavailable: the baseline snapshot of this file is no longer in 🕘 History') : null}
+          acceptedBefore={!!revView!.record?.pristine}
+          compare={revView!.compare ? { when: revView!.compare.when, close: () => stopCompare(revision!.sessionId, revision!.path) } : null}
+          busyNote={revNote || revision!.note || null}
+          onHide={() => setBarOpen(false)}
+        />
       )}
+      {/* 收起了顶部条（标记还在）：留一个小按钮，点开 */}
+      {hasRev && !barOpen && (
+        <button type="button" className="pv-change-btn pv-rev-reopen" onClick={() => setBarOpen(true)}>{t('Tracked changes ({n})', { n: nav.length })}</button>
+      )}
+      {hasRev && panelOpen && (
+        <RevisionPanel items={items} currentId={currentItem?.id} ownerSid={revision!.sessionId} actions={actions} readOnly={readOnly}
+          onClose={() => setPanelOpen(false)}
+          onJump={(id) => { if (display !== 'all') setDisplay('all'); const i = nav.findIndex((n) => n.id === id); if (i >= 0) window.requestAnimationFrame(() => focusChange(i)); }} />
+      )}
+      {/* 原始版本：钉住的基准快照，只读渲染（页列表藏起来、不卸载，切回来不用重新解析） */}
+      {showOriginal && <div className="pv-rev-original">{revision!.renderOriginal!(revView?.record?.snapshot?.id)}</div>}
       {why && <p className="rv-review-why">{why}</p>}
       {!why && !doc && <p className="rv-pdf-progress">{t('Parsing PDF…')}</p>}
       {/*
@@ -932,6 +1220,7 @@ export const PdfView: React.FC<{
       <div
         className="rv-pdf-pages"
         ref={hostRef}
+        hidden={showOriginal}
         /* 宽度用 CSS 变量下发 —— 一行一个把手，改的是同一个值（见 `sideW`） */
         style={sideW ? ({ ['--rv-side-w' as any]: `${sideW}px` }) : undefined}
       >
@@ -939,12 +1228,12 @@ export const PdfView: React.FC<{
           <div className="rv-pdf-row" key={i}>
             <div
               /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
-              className={`rv-pdf-cell${changedSet.has(i + 1) ? ` pv-page-flash pv-flash-${(pageChanges?.gen || 0) % 2}` : ''}`}
+              className={`rv-pdf-cell${fallbackSet.has(i + 1) && plan.marks ? ` pv-page-flash pv-flash-${(revView?.record?.seq || 0) % 2}` : ''}`}
             >
-              <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey}
+              <PdfPage doc={doc} index={i + 1} width={width} rev={pageRev(i + 1)}
                 quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
                 quotePins={quoteLayer?.pinsFor?.(i + 1)} />
-              {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
+              {fallbackSet.has(i + 1) && (plan.marks || plan.bars) && <span className="pv-page-badge" title={t('Changed since the baseline (page level: the text of this page could not be compared)')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/* 版面那条通道的入口挂在页底下（`belowFor`） */}
               {belowFor && <div className="rv-pdf-below">{belowFor(i + 1)}</div>}

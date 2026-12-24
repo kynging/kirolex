@@ -133,13 +133,16 @@ describe('渲染端：怎么处理', () => {
     assert.equal(uses, 4, '只出现在 props 类型（含注释）、解构和那一处包装里');
   });
 
-  test('deck / PDF：页指纹先筛出变了的页；退回页级的页照旧角标；顶部条「本次改了 N 处（第 x、y 页）↑ ↓」逐处跳', () => {
+  test('deck / PDF：页指纹先筛出变了的页；退回页级的页照旧角标；顶部条「累计 M 处 · 本次 N 处（第 x、y 页）↑ ↓」逐处跳（修订模式，2026-12-24）', () => {
+    const UI = read('src', 'renderer', 'components', 'RevisionUi.tsx');
     assert.match(PDF, /const diff = baselineRef\.current\.finish\(job, prints\);/);
     assert.match(PDF, /className="pv-page-badge"/);
-    assert.match(PDF, /t\('Changed \{n\} places this time', \{ n: textChanges\.list\.length \}\)/);
-    assert.match(PDF, /t\('\(page \{pages\}\)', \{ pages: textChanges\.pages\.join\('、'\) \}\)/);
-    assert.match(PDF, /onClick=\{\(\) => go\(-1\)\}/);
-    assert.match(PDF, /onClick=\{\(\) => go\(1\)\}/);
+    assert.match(PDF, /<RevisionBar\n/);
+    assert.match(UI, /t\('Tracked changes: \{m\} \(not finalized\)', \{ m: total \}\)/);
+    assert.match(UI, /t\('This time: \{n\}', \{ n: sum\.recent \+ recentPages \}\)/);
+    assert.match(UI, /t\('\(page \{pages\}\)', \{ pages: pages\.join\('、'\) \}\)/);
+    assert.match(UI, /onClick=\{\(\) => go\(-1\)\}/);
+    assert.match(UI, /onClick=\{\(\) => go\(1\)\}/);
   });
 
   test('减少动态效果：不做淡入 / 渐隐动画', () => {
@@ -186,23 +189,24 @@ test('deck 页指纹：不设页数上限，走分批的 printAllPages；顶部�
 });
 
 describe('页内逐字标注（2026-12-24）', () => {
-  test('只对指纹变了的页取文字比（pagePairs），比完才销毁旧文档；基准那份换文档时不销毁', () => {
-    assert.match(PDF, /void compareChangedPages\(oldDoc, d, pagePairs\(job\.before, prints\), \(\) => !mountedRef\.current\)/);
-    assert.match(PDF, /if \(loaded && loaded === baseDocRef\.current\) return;\n\s*try \{ task\.destroy\?\.\(\); \} catch \{\}/);
-    assert.match(PDF, /diffPageText\(was && 'items' in was \? was\.items : null, now\.items, now\)/);
-    assert.match(PDF, /if \(res && !res\.fallback && res\.changes > 0\) \{ byPage\[page\] = res\.marks; textPages\[page\] = res\.changes; \}\n\s*else fallback\.push\(page\);/);
-    assert.match(PDF, /if \(i % 4 === 3\) await new Promise\(\(resolve\) => setTimeout\(resolve, 0\)\);/);
+  test('页指纹一页都没变就不重算；整份文字层分批取（几页歇一下）、和基准比；正在显示的那份换上新的之后才销毁', () => {
+    assert.match(PDF, /if \(diff && !diff\.changed\.length && !diff\.removed && curRef\.current\) \{ noteDocText\([^\n]*\); return; \}/);
+    assert.match(PDF, /const text = await documentText\(d, \(\) => cancelled \|\| !mountedRef\.current\);/);
+    assert.match(PDF, /if \(p % 4 === 0\) await new Promise\(\(resolve\) => setTimeout\(resolve, 0\)\);/);
+    assert.match(PDF, /if \(loaded && loaded === shownDocRef\.current\) return;\n\s*try \{ task\.destroy\?\.\(\); \} catch \{\}/);
+    /* 页级退回：取不到文字的页里基准以来页指纹变了的（整份没有文字层基准时就是所有变了的页） */
+    assert.match(PDF, /pagePairs\(r\.prints, cur\.prints\)\.map\(\(p\) => p\.page\)\.filter\(\(p\) => !r\.base \|\| opaque\.has\(p\)\)/);
   });
 
   test('标记层叠在页 canvas 上，不动 canvas（放大视图去掉了，只有页列表这一处）', () => {
-    assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{width\} marks=\{textChanges\?\.byPage\[i \+ 1\]\}/);
+    assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{width\} rev=\{pageRev\(i \+ 1\)\}/);
     assert.doesNotMatch(PDF, /zoomAt/);
     assert.equal(PDF.split('<PdfMarksLayer ').length - 1, 1);
   });
 
   test('自动跳到第一处：用户正在滚 / 选字 / 写批注时不跳（shouldAutoJump），只在顶部条上说', () => {
     assert.match(PDF, /if \(!shouldAutoJump\(\{ now: Date\.now\(\), lastUserInputAt: lastInputRef\.current, hasSelection, editing \}\)\) \{/);
-    assert.match(PDF, /jumpToChange\(0, true\);/);
+    assert.match(PDF, /jumpToChange\(first, true\);/);
   });
 
   test('减少动态效果：只高亮不动画', () => {
@@ -283,10 +287,12 @@ describe('512KB～2MB 的文件：真正读进来、真正拿去比的那一条�
   test('渲染端：三处改动层都把整份正文交给 diff；改动层只标显示出来的部分，截断之后的数在顶部条上', () => {
     assert.equal(APP.split('diffText={fileViewer.fullText ?? undefined}').length - 1, 3);
     const layer = read('src', 'renderer', 'components', 'PreviewChangeLayer.tsx');
-    assert.match(layer, /const basis = diffText \?\? text;/);
-    assert.match(layer, /diffForPreview\(prev\.text, basis\)/);
-    assert.match(layer, /for \(const h of splitShown\(batch\.diff\.hunks, text\)\.visible\) \{/);
-    assert.match(layer, /\{beyond > 0 && <span className="pv-change-held">\{t\('\{n\} of them are past the truncated preview/);
+    assert.match(layer, /const basis = diffText \?\? fileText;/);
+    assert.match(layer, /curRef\.current = linesOf\(basis\);/);
+    assert.match(layer, /const v = await syncRevision\(\{ sid: sessionId, path, cur \}\);/);
+    /* 只标显示出来的那部分；截断之后的那几处只在列表 / 计数里，顶部条上说有几处 */
+    assert.match(layer, /if \(!markShown\(it, shown, curRef\.current\.lines\.length\)\) continue;/);
+    assert.match(layer, /beyond > 0 \? t\('\{n\} of them are past the truncated preview \(open the file to see them\)', \{ n: beyond \}\)/);
   });
 });
 
@@ -331,12 +337,13 @@ describe('大页的性能保护走在实际取字路径上', () => {
     assert.doesNotMatch(body, /toTextItems\(/);
   });
 
-  test('新版这一页太多 / 取不到：不再取旧版，直接退回页级', () => {
-    assert.match(PDF, /const was = !now \|\| 'tooMany' in now \? null/);
+  test('这一页太多 / 取不到 / 没有文字：退回页级（不拆字、不进文字层比对）', () => {
+    assert.match(PDF, /if \(!r \|\| 'tooMany' in r \|\| !r\.items\.length\) \{ opaque\.push\(p\); \}/);
   });
 
   test('页列表顶上那一条显示「你正在浏览，没有自动跳过去」（放大视图顶栏那一份随放大层去掉）', () => {
-    assert.match(PDF, /\{textChanges\.held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
+    assert.match(read('src', 'renderer', 'components', 'RevisionUi.tsx'), /\{held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
+    assert.match(PDF, /name=\{revision!\.name\} held=\{held\}/);
     assert.doesNotMatch(PDF, /const zoomNav = /);
   });
 });

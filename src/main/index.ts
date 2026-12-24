@@ -97,7 +97,8 @@ import {
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
 } from './catalogStore.ts';
 import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
-import { HISTORY_DIR, sessionFileOf, snapshotFile, recordCurrentVersions, snapshotFileAsync, listVersions, findVersion, currentHashFor, restoreVersion, pruneAllHistory, waitForRecording, ViewerHistory, type HistoryReason } from './fileHistory';
+import { HISTORY_DIR, sessionFileOf, snapshotFile, recordCurrentVersions, snapshotFileAsync, listVersions, findVersion, currentHashFor, restoreVersion, pruneAllHistory, waitForRecording, ViewerHistory, pinVersion, versionByHash, hashFileAsync, type HistoryReason, type SessionFile } from './fileHistory';
+import { REVISIONS_DIR, takeBaseSnapshot, emptyWriteRefused, pinHolder, readRecord as readRevision, writeRecord as writeRevision, normalizeRecord as normalizeRevision, pinPlan as revisionPinPlan, afterRejectAll as revisionAfterRejectAll, pendingCounts as revisionPendingCounts } from './revisionStore';
 import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, dismissOutputs, purgeDismissed, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
@@ -169,7 +170,8 @@ import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayW
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
 import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
 import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
-import { OriginActivity, OriginTextCache, WriteLedger, commandTextOf, contentHash, decideOrigin, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits } from './writeOrigin.ts';
+import { OriginActivity, OriginTextCache, WriteLedger, commandTextOf, contentHash, decideOrigin as decideOriginRaw, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits, type OriginVerdict } from './writeOrigin.ts';
+import { WriteSources, listenLedger } from './writeSource.ts';
 import { writeViaCopy } from './scriptedWrite.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
@@ -282,6 +284,17 @@ let mainWindow: BrowserWindow | null = null;
  * 读出盘上内容一比：对得上 = KiroLex（直接更新 + 标改动），对不上 = 外部修改（出提示条）。
  */
 const writeLedger = new WriteLedger();
+/**
+ * **修订模式要的「实际是哪条会话写的」**（writeSource.ts）：旁听 writeLedger 的登记 / 判定和 decideOrigin 的结论，只记账、不改判定。
+ * 预览栏每处新改动的来源按它记（`revision:writer`），不拿打开预览的那条会话顶替。
+ */
+const writeSources = new WriteSources();
+listenLedger(writeLedger, writeSources);
+function decideOrigin(byHash: 'kirolex' | 'external', activity: OriginActivity, file: string): OriginVerdict {
+  const v = decideOriginRaw(byHash, activity, file);
+  try { writeSources.noteVerdict(file, v, Date.now(), () => activity.attribute(file)); } catch { /* 只是少一条来源 */ }
+  return v;
+}
 /** 不超过这么大的同步读完算哈希；更大的流式异步算（`originHashOf`）—— 来源判断不看文件大小 */
 const ORIGIN_HASH_MAX_BYTES = 8 * 1024 * 1024;
 /**
@@ -21193,6 +21206,133 @@ ${hint}` : ''}` };
     return r;
   });
 
+  /*
+    **预览栏修订模式**（revisionStore.ts；算法在渲染端 revisionModel.ts）：按（会话, 文件）落盘的改动记录（基准文字层 + 每处改动的来源），
+    基准版本整份文件的快照放在 file-history 里，出现改动后钉住（不参与轮换），「定稿」后解除。会话 files/ 以外的文件也存（按绝对路径记），
+    只是不出现在「🕘 历史」里。
+  */
+  const REVISIONS_ROOT = path.join(os.homedir(), '.kirolex', REVISIONS_DIR);
+  const revisionAbs = (sessionId: string | null | undefined, filePath: string): string | null => {
+    try { return resolveUserPath(String(filePath || ''), sessionId); } catch { return null; }
+  };
+  const revisionTarget = (sessionId: string | null | undefined, abs: string): SessionFile => sessionFileOf(HISTORY_SESSIONS_BASE, abs)
+    || { sessionId: /^[A-Za-z0-9_-]{1,120}$/.test(String(sessionId || '')) ? String(sessionId) : '_', rel: `@abs/${abs.replace(/\\/g, '/')}`, abs };
+  /** 把此刻盘上的文件存成基准快照并当场钉住（takeBaseSnapshot：不等第一处改动，免得预览关着时被历史轮换删掉）。存不了记原因 */
+  const revisionSnapshot = async (sessionId: string | null | undefined, abs: string, now: number): Promise<{ id: string; hash: string; pinned: boolean } | undefined> => {
+    const it = await takeBaseSnapshot(FILE_HISTORY_ROOT, revisionTarget(sessionId, abs), now, pinHolder(sessionId));
+    if (it) return it;
+    logger.info('revision', `base snapshot not saved for ${abs}: the file could not be copied into file-history (remote / unreadable); "reject all" will be unavailable`);
+    return undefined;
+  };
+  ipcMain.handle('revision:get', (_event, sessionId: string | null | undefined, filePath: string) => {
+    const abs = revisionAbs(sessionId, filePath);
+    return abs ? readRevision(REVISIONS_ROOT, sessionId, abs) : null;
+  });
+  /* 第一次打开：已经有一份就用盘上那份（不覆盖）；没有就记下渲染端给的基准文字层 + 存基准快照 */
+  ipcMain.handle('revision:init', async (_event, sessionId: string | null | undefined, filePath: string, raw: unknown) => {
+    const abs = revisionAbs(sessionId, filePath);
+    if (!abs) return null;
+    const have = readRevision(REVISIONS_ROOT, sessionId, abs);
+    if (have) return have;
+    const now = Date.now();
+    const rec = normalizeRevision(raw, String(sessionId || '_'), abs, now);
+    const snap = await revisionSnapshot(sessionId, abs, now);
+    /* 存快照的期间另一个预览已经记下了一份：用先到的那份 */
+    const raced = readRevision(REVISIONS_ROOT, sessionId, abs);
+    if (raced) return raced;
+    try {
+      const out = writeRevision(REVISIONS_ROOT, { ...rec, ...(snap ? { snapshot: snap } : {}) });
+      if (out.baseWhy) logger.info('revision', `${abs}: text-layer baseline not kept (${out.baseWhy}); falling back to page-level marks`);
+      return out;
+    } catch (err: any) {
+      logger.warn('revision', `init ${abs} failed: ${err?.message || err}`);
+      return null;
+    }
+  });
+  /* 存一次（新写入后 / 接受一处后）：快照由主进程管，渲染端给的不算；有改动了就钉住基准快照 */
+  ipcMain.handle('revision:put', (_event, sessionId: string | null | undefined, filePath: string, raw: unknown) => {
+    const abs = revisionAbs(sessionId, filePath);
+    if (!abs) return null;
+    const have = readRevision(REVISIONS_ROOT, sessionId, abs);
+    const now = Date.now();
+    const rec = normalizeRevision(raw, String(sessionId || '_'), abs, now);
+    rec.createdAt = have?.createdAt ?? rec.createdAt;
+    if (have?.snapshot) rec.snapshot = { ...have.snapshot }; else delete rec.snapshot;
+    if (revisionPinPlan(rec) === 'pin' && rec.snapshot) {
+      if (pinVersion(FILE_HISTORY_ROOT, revisionTarget(sessionId, abs), rec.snapshot.id, true, now, pinHolder(sessionId))) rec.snapshot.pinned = true;
+      else {
+        rec.snapshot.missing = 'gone';
+        logger.info('revision', `${abs}: baseline snapshot ${rec.snapshot.id} is no longer in file-history, so it cannot be pinned; "reject all" is unavailable until you finalize`);
+      }
+    }
+    try { return writeRevision(REVISIONS_ROOT, rec); } catch (err: any) { logger.warn('revision', `put ${abs} failed: ${err?.message || err}`); return null; }
+  });
+  /* 定稿（接受所有修订）：解除钉住旧的基准快照，当前版本存成新的基准快照，改动清空（渲染端给的 base = 当前文字层） */
+  ipcMain.handle('revision:finalize', async (_event, sessionId: string | null | undefined, filePath: string, raw: unknown) => {
+    const abs = revisionAbs(sessionId, filePath);
+    if (!abs) return null;
+    const have = readRevision(REVISIONS_ROOT, sessionId, abs);
+    const now = Date.now();
+    /* 只去掉这条会话自己那一份：别的会话还拿同一版当基准时它照样钉着 */
+    if (have?.snapshot?.pinned) pinVersion(FILE_HISTORY_ROOT, revisionTarget(sessionId, abs), have.snapshot.id, false, now, pinHolder(sessionId));
+    const rec = normalizeRevision(raw, String(sessionId || '_'), abs, now);
+    rec.stored = [];
+    delete rec.pristine;
+    const snap = await revisionSnapshot(sessionId, abs, now);
+    if (snap) rec.snapshot = snap; else delete rec.snapshot;
+    logger.info('revision', `finalize ${abs} (released ${have?.snapshot?.id || 'no'} snapshot)`);
+    try { return writeRevision(REVISIONS_ROOT, rec); } catch (err: any) { logger.warn('revision', `finalize ${abs} failed: ${err?.message || err}`); return null; }
+  });
+  /* 拒绝所有修订：用钉住的基准快照直接覆盖回去（不经模型；覆盖前当前内容照常进「🕘 历史」），改动清空 */
+  ipcMain.handle('revision:reject-all', (_event, sessionId: string | null | undefined, filePath: string) => {
+    const abs = revisionAbs(sessionId, filePath);
+    if (!abs) return { ok: false, error: 'bad-path' };
+    const have = readRevision(REVISIONS_ROOT, sessionId, abs);
+    if (!have?.snapshot || have.snapshot.missing) return { ok: false, error: 'no-snapshot' };
+    const t = revisionTarget(sessionId, abs);
+    const now = Date.now();
+    const r = restoreVersion(FILE_HISTORY_ROOT, t, have.snapshot.id, now, (hash) => { try { writeLedger.expect(t.abs, hash); } catch { /* 只是少一次动画 */ } });
+    logger.info('revision', `reject-all ${abs} -> ${r.ok ? 'ok' : r.error}`);
+    if (!r.ok) return r;
+    try { return { ok: true, record: writeRevision(REVISIONS_ROOT, revisionAfterRejectAll(have, now)) }; } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
+  });
+  /* 原始版本（只读）：钉住的基准快照 —— 文本给正文，docx / pptx / pdf 给只读 blob 的路径 */
+  ipcMain.handle('revision:read-base', (_event, sessionId: string | null | undefined, filePath: string) => {
+    const abs = revisionAbs(sessionId, filePath);
+    const have = abs ? readRevision(REVISIONS_ROOT, sessionId, abs) : null;
+    const v = abs && have?.snapshot ? findVersion(FILE_HISTORY_ROOT, revisionTarget(sessionId, abs), have.snapshot.id) : null;
+    if (!v) return { ok: false };
+    let text: string | null = null;
+    if (v.item.size <= 2 * 1024 * 1024) {
+      try { const buf = fs.readFileSync(v.blob); if (!buf.subarray(0, 8192).includes(0)) text = buf.toString('utf-8'); } catch { /* 只给路径 */ }
+    }
+    return { ok: true, at: v.item.at, blob: v.blob, ...(text !== null ? { text } : {}) };
+  });
+  /* 这份文件最近一次是谁写的（实际发起写入的会话 / 外部修改；writeSource.ts）—— 新改动的来源按它记 */
+  ipcMain.handle('revision:writer', (_event, sessionId: string | null | undefined, filePath: string) => {
+    const abs = revisionAbs(sessionId, filePath);
+    return abs ? writeSources.lastFor(abs, Date.now()) : null;
+  });
+  /*
+    修订模式「拒绝」一处 / 全部撤销（文本 / Markdown）：KiroLex 直接写回 —— 和批注写回同一条路（写前备份、写入前核对盘上还是 expectBase），
+    只是允许写回空内容（基准就是空文件 / 只有空白时，拒绝新增的文字要能改回去）。必须给 expectBase。
+  */
+  ipcMain.handle('revision:write-text', (_event, sessionId: string | null | undefined, filePath: string, text: unknown, expectBase: unknown) => {
+    if (typeof text !== 'string' || typeof expectBase !== 'string') return { ok: false, error: 'bad-args' };
+    return writeReviewFile(sessionId, filePath, text, expectBase, true);
+  });
+  /* 标签旁的小圆点：这几份文件各有几处未定稿的改动（键是传进来的原样路径） */
+  ipcMain.handle('revision:pending', (_event, sessionId: string | null | undefined, paths: unknown) => {
+    const out: Record<string, number> = {};
+    for (const p of (Array.isArray(paths) ? paths : []).slice(0, 64)) {
+      const abs = revisionAbs(sessionId, String(p));
+      if (!abs) continue;
+      const n = revisionPendingCounts(REVISIONS_ROOT, sessionId, [abs])[abs];
+      if (n) out[String(p)] = n;
+    }
+    return out;
+  });
+
   ipcMain.handle('workspace:download', async (_event, sessionId: string | null | undefined, filePath: string) => {
     filePath = resolveUserPath(filePath, sessionId);
     const stats = fs.statSync(filePath);
@@ -22524,8 +22664,8 @@ ${hint}` : ''}` };
       return key;
     } catch { return null; /* 登记不上只是这次变化按外部修改处理 */ }
   };
-  const writeReviewFile = async (sessionId: string | null | undefined, filePath: string, text: string, expectBase?: string): Promise<any> => {
-    if (typeof text !== 'string' || !text.trim()) return { ok: false, error: tr('The content is empty, so nothing was written') };
+  const writeReviewFile = async (sessionId: string | null | undefined, filePath: string, text: string, expectBase?: string, allowEmpty = false): Promise<any> => {
+    if (emptyWriteRefused(text, allowEmpty)) return { ok: false, error: tr('The content is empty, so nothing was written') };
     { const advRefused = sessionId ? refuseAdvancedOnly(sessionId, 'review:write-file') : null; if (advRefused) return { ok: false, error: advRefused }; }
     const t = reviewTarget(sessionId, filePath);
     if (!t.ok) return t;

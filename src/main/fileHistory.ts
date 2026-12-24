@@ -35,9 +35,13 @@ export const REFRESH_AFTER_MS = 24 * 3600_000;
  * 这一版是怎么存下来的（显示用）：模型的写文件工具写之前 / KiroLex 自己写之前（local_write、批注写回、改讲稿）/
  * 预览发现文件在盘上变了 / 恢复之前 / 一轮开始前、结束后或写文件工具完成后记下的当时那一版
  */
-export type HistoryReason = 'model' | 'kirolex' | 'external' | 'changed' | 'restore' | 'seen';
+export type HistoryReason = 'model' | 'kirolex' | 'external' | 'changed' | 'restore' | 'seen' | 'base';
 
-export interface HistoryItem { id: string; at: number; size: number; hash: string; reason: HistoryReason; ext: string }
+/**
+ * `pinned`：预览栏修订模式的**基准版本**（revisionStore.ts）—— 钉住的这一版不参与每文件 `MAX_VERSIONS` 份 / `MAX_AGE_MS` 的轮换清理，
+ * 「定稿」之后才解除（`pinVersion(..., false)`），之后照常轮换。
+ */
+export interface HistoryItem { id: string; at: number; size: number; hash: string; reason: HistoryReason; ext: string; pinned?: boolean; pinnedBy?: string[] }
 /** `seen`：上一次看到这份文件时的 size / mtime / 内容哈希，和记下的时刻 `at`（判断能不能信它，见 `seenStill`） */
 interface Seen { size: number; mtimeMs: number; hash: string; at: number }
 interface HistoryIndex { v: 2; rel: string; items: HistoryItem[]; seen?: Seen }
@@ -80,7 +84,7 @@ function readIndex(dir: string, rel: string): HistoryIndex {
     const j = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf-8'));
     if (j && Array.isArray(j.items)) {
       const items = j.items.filter((it: any) => it && typeof it.id === 'string' && /^[\w-]+$/.test(it.id) && typeof it.hash === 'string')
-        .map((it: any) => ({ id: it.id, at: Number(it.at) || 0, size: Number(it.size) || 0, hash: it.hash, reason: it.reason || 'kirolex', ext: typeof it.ext === 'string' ? it.ext : '' }));
+        .map((it: any) => ({ id: it.id, at: Number(it.at) || 0, size: Number(it.size) || 0, hash: it.hash, reason: it.reason || 'kirolex', ext: typeof it.ext === 'string' ? it.ext : '', ...(it.pinned === true ? { pinned: true } : {}), ...(Array.isArray(it.pinnedBy) && it.pinnedBy.length ? { pinnedBy: it.pinnedBy.filter((h: unknown) => typeof h === 'string') } : {}) }));
       const seen = j.seen && typeof j.seen.hash === 'string' ? { size: Number(j.seen.size) || 0, mtimeMs: Number(j.seen.mtimeMs) || 0, hash: j.seen.hash, at: Number(j.seen.at) || 0 } : undefined;
       return { v: 2, rel: typeof j.rel === 'string' ? j.rel : rel, items, ...(seen ? { seen } : {}) };
     }
@@ -143,7 +147,10 @@ function copyContentSync(src: string, dest: string): void {
  */
 function prune(dir: string, items: HistoryItem[], now: number, protect?: string): HistoryItem[] {
   const sorted = [...items].sort((a, b) => b.at - a.at);
-  const keep = sorted.filter((it, i) => it.id === protect || (i < MAX_VERSIONS && now - it.at <= MAX_AGE_MS));
+  /* 钉住的（修订模式的基准）不算在 10 份里、也不按 30 天删 */
+  const rotating = sorted.filter((it) => !it.pinned);
+  const keepIds = new Set(rotating.filter((it, i) => it.id === protect || (i < MAX_VERSIONS && now - it.at <= MAX_AGE_MS)).map((it) => it.id));
+  const keep = sorted.filter((it) => it.pinned || keepIds.has(it.id));
   const kept = new Set(keep.map((it) => it.id));
   for (const it of sorted) if (!kept.has(it.id)) removeFile(blobOf(dir, it));
   return keep;
@@ -277,9 +284,40 @@ export async function recordCurrentVersions(root: string, sessionId: string, fil
 export function listVersions(root: string, t: SessionFile, now: number, currentHash?: string | null): Array<HistoryItem & { blob: string }> {
   const dir = dirOf(root, t);
   return readIndex(dir, t.rel).items
-    .filter((it) => now - it.at <= MAX_AGE_MS && it.hash !== currentHash && fs.existsSync(blobOf(dir, it)))
+    .filter((it) => (it.pinned || now - it.at <= MAX_AGE_MS) && it.hash !== currentHash && fs.existsSync(blobOf(dir, it)))
     .sort((a, b) => b.at - a.at)
     .map((it) => ({ ...it, blob: blobOf(dir, it) }));
+}
+
+/**
+ * **钉住 / 解除钉住某一版**（修订模式的基准，见 `HistoryItem.pinned`）。找不到这一版（已经被轮换掉 / blob 没了）给 false。
+ * **按持有者记**（`holder` = 哪条会话的修订记录；`pinnedBy`）：同一份会话文件被两条会话当基准、内容又一样时它们引用同一版，
+ * 一方定稿只去掉自己那一份，**还有别人持有就一直钉着**；没人持有了才解除，之后照常参与轮换（下一次整理时超龄 / 超份数就删）。
+ * 不给 holder = 老的写法，按 `*` 这一个持有者算。
+ */
+export function pinVersion(root: string, t: SessionFile, id: string, on: boolean, now: number, holder = '*'): boolean {
+  try {
+    const dir = dirOf(root, t);
+    const idx = readIndex(dir, t.rel);
+    const it = idx.items.find((x) => x.id === id);
+    if (!it || !fs.existsSync(blobOf(dir, it))) return false;
+    const holders = new Set(it.pinnedBy || (it.pinned ? ['*'] : []));
+    if (on) holders.add(holder); else holders.delete(holder);
+    if (holders.size) { it.pinned = true; it.pinnedBy = [...holders]; } else { delete it.pinned; delete it.pinnedBy; }
+    /* 解除时刷新一下时间：刚定稿的基准不该因为早就过了 30 天而当场被删 */
+    if (!on && it.at < now) it.at = now;
+    idx.items = prune(dir, idx.items, now);
+    writeIndex(dir, idx);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 内容是这个哈希的那一版（blob 还在的；找不到 = null）—— 存快照时「已经有这一版」要知道是哪一版 */
+export function versionByHash(root: string, t: SessionFile, hash: string): HistoryItem | null {
+  const dir = dirOf(root, t);
+  return readIndex(dir, t.rel).items.find((it) => it.hash === hash && fs.existsSync(blobOf(dir, it))) || null;
 }
 
 /** 当前内容的哈希（文件不在 = null） */

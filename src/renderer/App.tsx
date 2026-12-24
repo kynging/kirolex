@@ -88,6 +88,7 @@ import { requestReveal } from './contentSearch';
 import { budgetAlertText } from './usageView';
 import { OutputsPopover } from './components/OutputsPopover';
 import { FileHistoryDialog } from './components/FileHistoryDialog';
+import { refreshPending, usePendingRevisions, pendingKey, startCompare, type RevisionRecord } from './revisionClient';
 import { EMPTY_OUTPUTS, outputsCount, showOutputsButton, type OutputsList } from './outputsView';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
@@ -268,6 +269,15 @@ declare global {
       historyList?: (sessionId: string | null | undefined, filePath: string) => Promise<Array<{ id: string; at: number; size: number; reason: string; blob: string }>>;
       historyRead?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; at?: number; blob?: string; text?: string }>;
       historyRestore?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; savedCurrent?: boolean; error?: string }>;
+      revisionGet?: (sessionId: string | null | undefined, filePath: string) => Promise<RevisionRecord | null>;
+      revisionInit?: (sessionId: string | null | undefined, filePath: string, rec: Partial<RevisionRecord>) => Promise<RevisionRecord | null>;
+      revisionPut?: (sessionId: string | null | undefined, filePath: string, rec: Partial<RevisionRecord>) => Promise<RevisionRecord | null>;
+      revisionFinalize?: (sessionId: string | null | undefined, filePath: string, rec: Partial<RevisionRecord>) => Promise<RevisionRecord | null>;
+      revisionRejectAll?: (sessionId: string | null | undefined, filePath: string) => Promise<{ ok: boolean; error?: string; record?: RevisionRecord }>;
+      revisionReadBase?: (sessionId: string | null | undefined, filePath: string) => Promise<{ ok: boolean; at?: number; blob?: string; text?: string }>;
+      revisionPending?: (sessionId: string | null | undefined, paths: string[]) => Promise<Record<string, number>>;
+      revisionWriteText?: (sessionId: string | null | undefined, filePath: string, text: string, expectBase: string) => Promise<{ ok: boolean; error?: string; mismatch?: boolean }>;
+      revisionWriter?: (sessionId: string | null | undefined, filePath: string) => Promise<{ origin: 'kirolex' | 'external'; session?: string; by?: string; at: number } | null>;
       outputsMark?: (sessionId: string, key: string, mark: boolean | null) => Promise<boolean>;
       outputsClearDeleted?: (sessionId: string) => Promise<number>;
       onOutputsChanged?: (cb: (d: { sessionId: string }) => void) => () => void;
@@ -5209,6 +5219,21 @@ const App: React.FC = () => {
   const closeOutputsPop = useCallback(() => setOutputsPop(null), []);
   /** 「🕘 历史」弹窗开着的是哪个标签的哪份文件 */
   const [historyFor, setHistoryFor] = useState<{ tabId: string; path: string; sessionId: string | null | undefined } | null>(null);
+  /**
+   * **修订模式的小圆点**：有未定稿改动的标签，标题旁一个小圆点（revisionClient.ts，从盘上的改动记录读 —— 切会话、重启后照样在）。
+   * 标签一变就按各自的主人会话问一次；预览里接受 / 定稿之后缓存当场更新。
+   */
+  const revPending = usePendingRevisions();
+  const revTabsSig = allFileTabs.map((x) => `${x.ownerSessionId || ''}|${x.path}`).join('\n');
+  useEffect(() => {
+    const bySid = new Map<string, string[]>();
+    for (const x of allFileTabs) {
+      if (x.image || x.binary && !isDeckPath(x.path)) continue;
+      bySid.set(x.ownerSessionId || '', [...(bySid.get(x.ownerSessionId || '') || []), x.path]);
+    }
+    for (const [sid, paths] of bySid) void refreshPending(sid || undefined, paths);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revTabsSig]);
   /** 当前预览的这份文件有几个历史版本（不算和当前内容一样的那一版）—— 0 = 不显示「🕘 历史」 */
   const [historyCount, setHistoryCount] = useState<{ path: string; n: number } | null>(null);
   const [historyTick, setHistoryTick] = useState(0);
@@ -6012,6 +6037,9 @@ const App: React.FC = () => {
                     <span className="file-tab-name">
                       {tab.gone ? '⚠ ' : tab.stale ? '• ' : ''}{baseName(tab.path) || tab.path}
                     </span>
+                    {revPending[pendingKey(tab.ownerSessionId, tab.path)] ? (
+                      <span className="file-tab-rev-dot" title={t('{n} tracked changes not finalized yet', { n: revPending[pendingKey(tab.ownerSessionId, tab.path)] })} />
+                    ) : null}
                     <button
                       type="button"
                       className="file-tab-close"
@@ -6167,6 +6195,8 @@ const App: React.FC = () => {
                       key={fileViewer.id}
                       path={fileViewer.path}
                       sessionId={fileViewer.ownerSessionId}
+                      /* 修订模式：累计标出基准以来的全部改动，逐处接受 / 拒绝、定稿（PdfView 的 revision） */
+                      revisions
                       /* 文件在盘上变了（会话改完 pptx、或者你点了 ⟳ 刷新）就重取预览 */
                       changedAt={fileViewer.changedAt}
                       onSubmit={fileViewer.ownerSessionId
@@ -6214,7 +6244,7 @@ const App: React.FC = () => {
                           /* 批注模式也标出这次改了哪里（按每块的行号定位）；写批注时不自动跳，只在顶部提示 */
                           changeLayer={(list) => (
                             <PreviewChangeLayer tabId={fileViewer.id} text={fileViewer.content} mode="md" variant="review"
-                              changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                              changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} ownerSessionId={fileViewer.ownerSessionId} path={fileViewer.path} fileText={fileViewer.content} ready={!fileViewer.unread} barSlot={changeSlot} beforeJump={stopScrollRestore}>
                               {list}
                             </PreviewChangeLayer>
                           )}
@@ -6223,7 +6253,7 @@ const App: React.FC = () => {
                         <div className="workspace-viewer-md">
                           {/* 模型改了这份文件：标出改了哪里（按块上的源文件行号定位，见 PreviewChangeLayer） */}
                           <PreviewChangeLayer tabId={fileViewer.id} text={fileViewer.content} mode="md" variant="md"
-                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} ownerSessionId={fileViewer.ownerSessionId} path={fileViewer.path} fileText={fileViewer.content} ready={!fileViewer.unread} barSlot={changeSlot} beforeJump={stopScrollRestore}>
                             <MarkdownView content={fileViewer.content} sourceLines />
                           </PreviewChangeLayer>
                         </div>
@@ -6232,7 +6262,7 @@ const App: React.FC = () => {
                         /* 代码 / 纯文本同样标改动；按显示出来的那份正文比（美化过的 JSON 比美化后的） */
                         const layered = (variant: string, text: string, node: React.ReactNode) => (
                           <PreviewChangeLayer tabId={fileViewer.id} text={text} mode="text" variant={variant}
-                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} barSlot={changeSlot} beforeJump={stopScrollRestore}>
+                            changedAt={fileViewer.changedAt} large={previewTooLarge(fileViewer)} stamp={`${fileViewer.size ?? ''}|${fileViewer.mtimeMs ?? ''}`} diffText={fileViewer.fullText ?? undefined} ownerSessionId={fileViewer.ownerSessionId} path={fileViewer.path} fileText={fileViewer.content} ready={!fileViewer.unread} barSlot={changeSlot} beforeJump={stopScrollRestore}>
                             {node}
                           </PreviewChangeLayer>
                         );
@@ -6267,6 +6297,13 @@ const App: React.FC = () => {
             path={historyFor.path}
             onClose={() => { setHistoryFor(null); setHistoryTick((n) => n + 1); }}
             onRestored={() => { const h = historyFor; setHistoryTick((n) => n + 1); if (fileTabsRef.current.some((x) => x.id === h.tabId)) void refreshFileTab(h.tabId, h.path); }}
+            /* 「与当前比较」：把那一版临时当基准显示所有修订（不改钉住的基准，关掉比较回到原状） */
+            onCompare={(id, at) => {
+              const h = historyFor;
+              const tab = fileTabsRef.current.find((x) => x.id === h.tabId);
+              startCompare(tab ? tab.ownerSessionId : h.sessionId || undefined, tab ? tab.path : h.path, { id, at });
+              setHistoryFor(null);
+            }}
           />
         )}
         {/* 「📦 N」胶囊弹出的产出浮层：点一行 = 在预览栏打开这个文件（占一个普通文件标签，归这条会话） */}
