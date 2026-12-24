@@ -87,6 +87,7 @@ import type { ContentSearchRequest, ContentSearchReply, IndexProgressView, Searc
 import { requestReveal } from './contentSearch';
 import { budgetAlertText } from './usageView';
 import { OutputsPopover } from './components/OutputsPopover';
+import { FileHistoryDialog } from './components/FileHistoryDialog';
 import { EMPTY_OUTPUTS, outputsCount, showOutputsButton, type OutputsList } from './outputsView';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
@@ -264,6 +265,9 @@ declare global {
       envFilesScan: (sessionId: string, opts?: { fresh?: boolean }) => Promise<{ entries: Array<{ rel: string; kind: 'dir' | 'file'; bytes: number; files: number }>; bytes: number; files: number }>;
       envFilesMove: (sessionId: string, rels: string[]) => Promise<{ moved: Array<{ from: string; to: string }>; failed: Array<{ rel: string; error: string }>; envDir: string }>;
       outputsList?: (sessionId: string) => Promise<OutputsList>;
+      historyList?: (sessionId: string | null | undefined, filePath: string) => Promise<Array<{ id: string; at: number; size: number; reason: string; blob: string }>>;
+      historyRead?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; at?: number; blob?: string; text?: string }>;
+      historyRestore?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; savedCurrent?: boolean; error?: string }>;
       outputsMark?: (sessionId: string, key: string, mark: boolean | null) => Promise<boolean>;
       onOutputsChanged?: (cb: (d: { sessionId: string }) => void) => () => void;
       truncateTranscriptBefore: (sessionId: string, messageId: string) => Promise<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }[]>;
@@ -5202,6 +5206,11 @@ const App: React.FC = () => {
   /** 弹着浮层的那条会话和它的胶囊位置（同一时刻最多一个） */
   const [outputsPop, setOutputsPop] = useState<{ sid: string; anchor: { left: number; right: number; top: number; bottom: number } } | null>(null);
   const closeOutputsPop = useCallback(() => setOutputsPop(null), []);
+  /** 「🕘 历史」弹窗开着的是哪个标签的哪份文件 */
+  const [historyFor, setHistoryFor] = useState<{ tabId: string; path: string; sessionId: string | null | undefined } | null>(null);
+  /** 当前预览的这份文件有几个历史版本（不算和当前内容一样的那一版）—— 0 = 不显示「🕘 历史」 */
+  const [historyCount, setHistoryCount] = useState<{ path: string; n: number } | null>(null);
+  const [historyTick, setHistoryTick] = useState(0);
   const outputsSessions = useMemo(
     () => [...new Set([currentSessionId, ...panes].filter((x): x is string => !!x && !x.startsWith('pending_')))],
     [currentSessionId, panes],
@@ -5247,6 +5256,17 @@ const App: React.FC = () => {
   const sidebarHidden = sidebarCollapsed || autoFold.sidebar;
   const previewHidden = fileViewerHidden || autoFold.preview;
   /** 「在 KiroLex 外被修改了」提示条：重新加载 / 忽略；这份文件上有没提交的批注 / 草稿时写明重新加载会怎样（不静默动草稿） */
+  const historyPath = fileViewer && !fileViewer.gone ? fileViewer.path : '';
+  const historyOwner = fileViewer?.ownerSessionId || currentSessionId;
+  useEffect(() => {
+    if (!historyPath) { setHistoryCount(null); return; }
+    let live = true;
+    void window.kiroApi.historyList?.(historyOwner, historyPath)
+      .then((list) => { if (live) setHistoryCount({ path: historyPath, n: Array.isArray(list) ? list.length : 0 }); })
+      .catch(() => { if (live) setHistoryCount({ path: historyPath, n: 0 }); });
+    return () => { live = false; };
+  }, [historyPath, historyOwner, fileViewer?.changedAt, fileViewer?.mtimeMs, historyTick]);
+  const hasHistory = !!historyPath && historyCount?.path === historyPath && historyCount.n > 0;
   const externalBanner = fileViewer?.external ? (() => {
     const tab = fileViewer;
     const drafts = pendingMarksIn(restoreGetJson<Record<string, unknown>>(REVIEW_MARKS_KEY), tab.ownerSessionId, tab.path);
@@ -6019,6 +6039,16 @@ const App: React.FC = () => {
                     📂 {t('Open location')}
                   </button>
                 )}
+                {/* 文件的历史版本（覆盖前自动存的，main/fileHistory.ts）：只读看每一版、恢复这一版；一版都没有就不显示 */}
+                {fileViewer && hasHistory && (
+                  <button
+                    className="text-btn"
+                    title={t('Earlier versions of this file (kept automatically before each overwrite): view them read-only or restore one')}
+                    onClick={() => setHistoryFor({ tabId: fileViewer.id, path: fileViewer.path, sessionId: fileViewer.ownerSessionId || currentSessionId })}
+                  >
+                    {t('🕘 History')}
+                  </button>
+                )}
                 {/* 只关**当前会话**的标签 —— 别的会话开着的各自留着 */}
                 <button className="settings-close" onClick={() => dropTabsOf([currentSessionId])} title={t('Close panel')}>
                   <IconClose size={16} />
@@ -6228,6 +6258,15 @@ const App: React.FC = () => {
               )}
             </div>
           </div>
+        )}
+        {/* 「🕘 历史」弹窗：恢复之后重新读这个标签（主进程按 KiroLex 写入登记过，预览照样标出改动） */}
+        {historyFor && (
+          <FileHistoryDialog
+            sessionId={historyFor.sessionId}
+            path={historyFor.path}
+            onClose={() => { setHistoryFor(null); setHistoryTick((n) => n + 1); }}
+            onRestored={() => { const h = historyFor; setHistoryTick((n) => n + 1); if (fileTabsRef.current.some((x) => x.id === h.tabId)) void refreshFileTab(h.tabId, h.path); }}
+          />
         )}
         {/* 「📦 N」胶囊弹出的产出浮层：点一行 = 在预览栏打开这个文件（占一个普通文件标签，归这条会话） */}
         {outputsPop && outputsEnabled && (

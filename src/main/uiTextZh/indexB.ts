@@ -316,4 +316,7 @@ export const ZH_INDEX_B: Record<string, string> = {
   'The cloud copy of this session failed verification ({why}). Nothing was changed on this computer.': '云端这份会话校验不一致（{why}），本机没有做任何改动。',
   'S3 backup is not configured or the credentials could not be resolved.': 'S3 备份没配置好，或者取不到凭证。',
   'The migration took too long and was abandoned; run it again to continue.': '迁移太久没有进展，已放弃；再点一次会接着迁移。',
+  // ── 会话交付物的历史版本（fileHistory.ts / index.ts historyBeforeTurn）──
+  '🕘 Saving the current version of the files in this chat before the model starts (so any change it makes can be undone)…':
+    '🕘 正在保留这条会话里各份文件的当前版本，保留完再让模型开始（这样它改了什么都能恢复回来）…',
 };

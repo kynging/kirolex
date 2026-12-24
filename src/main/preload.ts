@@ -269,6 +269,10 @@ contextBridge.exposeInMainWorld('kiroApi', {
   envFilesScan: (sessionId: string, opts?: { fresh?: boolean }) => ipcRenderer.invoke('acp:env-files-scan', sessionId, opts),
   envFilesMove: (sessionId: string, rels: string[]) => ipcRenderer.invoke('acp:env-files-move', sessionId, rels),
   /* 右侧预览栏「📦 产出」（sessionOutputs.ts）：列表、右键标记（true / false / null = 去掉用户标记）、outputs.json 变了 */
+  /* 文件的历史版本（fileHistory.ts）：预览栏「🕘 历史」列出 / 只读看某一版 / 恢复这一版 */
+  historyList: (sessionId: string | null | undefined, filePath: string) => ipcRenderer.invoke('history:list', sessionId, filePath),
+  historyRead: (sessionId: string | null | undefined, filePath: string, id: string) => ipcRenderer.invoke('history:read', sessionId, filePath, id),
+  historyRestore: (sessionId: string | null | undefined, filePath: string, id: string) => ipcRenderer.invoke('history:restore', sessionId, filePath, id),
   outputsList: (sessionId: string) => ipcRenderer.invoke('outputs:list', sessionId),
   outputsMark: (sessionId: string, key: string, mark: boolean | null) => ipcRenderer.invoke('outputs:mark', sessionId, key, mark),
   onOutputsChanged: (callback: (d: { sessionId: string }) => void) => {

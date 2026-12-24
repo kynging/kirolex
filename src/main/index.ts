@@ -97,7 +97,8 @@ import {
   missingEntries, markMissing, sessionIdsFromPrefixes, sessionKeyPrefix, entryUploadedAt, syncMark, deletedSessionPlan, dropSessionState, type CatalogBucket,
 } from './catalogStore.ts';
 import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
-import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
+import { HISTORY_DIR, sessionFileOf, snapshotFile, recordCurrentVersions, snapshotFileAsync, listVersions, findVersion, currentHashFor, restoreVersion, pruneAllHistory, waitForRecording, ViewerHistory, type HistoryReason } from './fileHistory';
+import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
@@ -300,9 +301,109 @@ function hashFileForOrigin(file: string): string | null {
     return contentHash(buf);
   } catch { return null; }
 }
+/**
+ * **会话交付物的历史版本**（fileHistory.ts）：只管会话 `files/` 里的文件，存进 `~/.kirolex/file-history/<会话 id>/`（不进产出、不进同步），
+ * 预览栏「🕘 历史」里看 / 恢复。覆盖之前的那一版靠两层保证在：
+ *   ① 写之前当场存：KiroLex 自己写（`noteKirolexWrite`：local_write、批注写回）、改讲稿的脚本（`kirolexWriting`）、
+ *      模型的写文件工具（还没完成的那几条更新，`snapshotToolTargets`）、预览盯着的文件在盘上变了（`historyOnViewerChange`）；
+ *   ② 不靠通知时机的那一层：每一轮开始前、结束后、每次写文件工具完成后，把 files/ 里内容变了的文件当前那一版记下来
+ *      （`historyRecordSession` / `historyRecordPaths`）—— 模型只发「已完成」、用脚本生成、文件没在预览里开着，旧的那一版也已经在了。
+ * 同一版内容只存一次，所以几条路撞到同一次写也只有一份。
+ */
+const FILE_HISTORY_ROOT = path.join(os.homedir(), '.kirolex', HISTORY_DIR);
+const HISTORY_SESSIONS_BASE = path.join(os.homedir(), '.kirolex', 'sessions');
+/** 这份文件在某条会话的 files/ 里就当场存一版（不在 = 不管） */
+function historySnapshot(file: string, reason: HistoryReason): void {
+  try {
+    const t = sessionFileOf(HISTORY_SESSIONS_BASE, file);
+    if (t) snapshotFile(FILE_HISTORY_ROOT, t, reason, Date.now());
+  } catch { /* 存不了历史不挡写盘 */ }
+}
 /** KiroLex 要把这份内容写进这份文件（写之前调） */
 function noteKirolexWrite(file: string, content: string | Buffer): void {
+  historySnapshot(file, 'kirolex');
   try { writeLedger.expect(file, contentHash(content)); } catch { /* 记不上只是少一次动画，不挡写盘 */ }
+}
+/** 模型的写文件工具：这次调用要写的那几份文件，第一次看到（还没完成）时存一版。每个调用 × 文件只存一次 */
+const toolSnapshotted = new Set<string>();
+function snapshotToolTargets(callKey: string, call: { diffs?: Array<{ path?: string; oldText?: string | null; newText?: string }>; kind?: string; locations?: string[] }, rawInput: unknown, cwd: string): void {
+  try {
+    const paths = new Set<string>(toolEdits({ diffs: call.diffs, rawInput, cwd }).map((e) => e.path));
+    if (call.kind === 'edit') for (const l of call.locations || []) if (path.isAbsolute(l)) paths.add(path.resolve(l));
+    for (const p of paths) {
+      const k = `${callKey}|${p}`;
+      if (toolSnapshotted.has(k)) continue;
+      toolSnapshotted.add(k);
+      while (toolSnapshotted.size > 2000) toolSnapshotted.delete(toolSnapshotted.values().next().value as string);
+      historySnapshot(p, 'model');
+    }
+  } catch { /* 存不了历史不影响工具调用 */ }
+}
+/** 写文件工具完成后：把这几份文件**写完之后**的这一版记下来 —— 下一次覆盖之前，它已经在历史里了 */
+function historyRecordPaths(paths: readonly string[]): void {
+  const bySession = new Map<string, string[]>();
+  for (const p of paths) {
+    const t = sessionFileOf(HISTORY_SESSIONS_BASE, p);
+    if (t) bySession.set(t.sessionId, [...(bySession.get(t.sessionId) || []), t.rel]);
+  }
+  for (const [sid, rels] of bySession) {
+    void recordCurrentVersions(FILE_HISTORY_ROOT, sid, path.join(HISTORY_SESSIONS_BASE, sid, SESSION_FILES_DIR), rels, Date.now()).catch(() => 0);
+  }
+}
+/**
+ * 一轮开始前 / 结束后：这条会话 files/ 里内容变了的文件，当前那一版记下来（编程环境目录跳过，和备份同一张名单 —— walkSessionFiles）。
+ * 没变的只 stat 一下。
+ */
+const historyRecording = new Map<string, Promise<number>>();
+function historyRecordSession(sessionId: string): Promise<number> {
+  if (!/^[A-Za-z0-9_-]{1,120}$/.test(String(sessionId || ''))) return Promise.resolve(0);
+  const running = historyRecording.get(sessionId);
+  if (running) return running;
+  const filesRel = path.join('sessions', sessionId, SESSION_FILES_DIR);
+  const prefix = filesRel + path.sep;
+  const rels = walkSessionFiles(path.join(os.homedir(), '.kirolex'), filesRel).map((r) => (r.startsWith(prefix) ? r.slice(prefix.length) : r));
+  const p = recordCurrentVersions(FILE_HISTORY_ROOT, sessionId, path.join(HISTORY_SESSIONS_BASE, sessionId, SESSION_FILES_DIR), rels, Date.now())
+    .catch(() => 0)
+    .finally(() => { historyRecording.delete(sessionId); });
+  historyRecording.set(sessionId, p);
+  return p;
+}
+/**
+ * 一轮开始前：**等记完再发**（没变的文件只 stat，通常一瞬间）。不设上限 —— 记一半就放模型出去，没记到的那几份被脚本覆盖了
+ * 就补不回来；超过 3 秒还没完，会话里说一声在做什么，照样等完。
+ */
+async function historyBeforeTurn(sessionId: string): Promise<void> {
+  await waitForRecording(() => historyRecordSession(sessionId), {
+    slowMs: 3000,
+    onSlow: () => sessionNotice(sessionId, tr('🕘 Saving the current version of the files in this chat before the model starts (so any change it makes can be undone)…'), { group: 'file-history-wait' }),
+  });
+}
+/**
+ * 预览盯着的、会话 files/ 里的文件（ViewerHistory）：进入监听时（打开 / 关掉又打开）把当前那一版记进盘上的历史，
+ * 在盘上变了再把新的这一版记下 —— 「改之前那一版」不放内存，一次只记一份（按流算哈希、异步复制，大文件不进内存、不卡主进程）。
+ * `workspace:watch-files` 每次都 `setWatched`。
+ */
+const viewerHistory = new ViewerHistory({
+  stat: (file) => { try { const st = fs.statSync(file); return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : null; } catch { return null; } },
+  /* 小文件（16MB 以下）：打开时当场读、当场存原稿（同步，不进队列） */
+  recordNow: (file) => {
+    const t = sessionFileOf(HISTORY_SESSIONS_BASE, file);
+    return !!t && !!snapshotFile(FILE_HISTORY_ROOT, t, 'seen', Date.now());
+  },
+  /* 大文件：排队，按流算哈希、异步复制；`expect` = 打开时的 size / mtime，复制完再核对一次，对不上就不算存好 */
+  recordQueued: async (file, expect) => {
+    const t = sessionFileOf(HISTORY_SESSIONS_BASE, file);
+    if (!t) return false;
+    const r = await snapshotFileAsync(FILE_HISTORY_ROOT, t, 'seen', Date.now());
+    if (!r) return false;
+    if (!expect) return true;
+    try { const st = fs.statSync(file); return st.size === expect.size && st.mtimeMs === expect.mtimeMs; } catch { return false; }
+  },
+  log: (message) => logger.warn('history', message),
+});
+async function historyOnViewerChange(file: string): Promise<void> {
+  if (!sessionFileOf(HISTORY_SESSIONS_BASE, file)) return;
+  await viewerHistory.changed(file);
 }
 /** watcher 用的哈希：多大的文件都算（大的流式读，不卡主进程）；读不到给 null */
 function originHashOf(file: string): Promise<string | null> {
@@ -322,6 +423,7 @@ function originHashOf(file: string): Promise<string | null> {
  * 再把副本内容原地写回目标（链接照旧，`scriptedWrite.ts`）—— 脚本跑着的时候别人存的那一版不会被当成 KiroLex 写的。
  */
 function kirolexWriting<T>(file: string, run: (workPath: string) => Promise<T>): Promise<T> {
+  historySnapshot(file, 'kirolex');   // 改之前存一版（会话交付物的历史版本）
   return writeViaCopy(file, run, (target, hash) => writeLedger.expect(target, hash));
 }
 /**
@@ -7915,7 +8017,8 @@ const outputsMcpTools = {
       ? `已标为关键产出：${abs}${a.note ? `（${a.note}）` : ''}。用户在右侧「📦 产出」里能直接打开，不用在回复里再打印路径。`
       : `已设为不在「📦 产出」里显示：${abs}` };
   },
-  wrote: (sid: string, file: string) => noteOutputWrites(sid, [file]),
+  /* local_write 写成功之后：记进产出；写完的这一版也记进历史（下次覆盖之前它就在了） */
+  wrote: (sid: string, file: string) => { noteOutputWrites(sid, [file]); historyRecordPaths([file]); },
 };
 
 /*
@@ -12152,8 +12255,12 @@ function wireSession(sessionId: string, entry: SessionEntry) {
         Object.assign(next, subagentCallFields(entry, data, previous, status));
         /* 右侧预览：记下这次调用写完之后文件应有内容的哈希（对得上才算 KiroLex 写的）；远程会话的工作目录不在本机，只认绝对路径 */
         noteToolWriteOrigin(`${sessionId}:${toolCallId}`, { diffs }, u?.rawInput, remoteHost ? '' : String(entry.cwd || ''));
+        /* 文件的历史版本：模型真正写之前（这次调用还没完成）把盘上那一版存下来（远程会话自己的写工具写在那台机器上，不管） */
+        if (!remoteHost && status !== 'completed' && status !== 'failed') snapshotToolTargets(`${sessionId}:${toolCallId}`, { diffs, kind: next.kind, locations: next.locations }, u?.rawInput, String(entry.cwd || ''));
         /* 「📦 产出」：本机会话写成的文件记进 outputs.json（远程会话自己的写文件工具写在那台机器上；写回本机的走 local_write） */
         if (!remoteHost && status === 'completed') noteOutputWrites(sessionId, writtenPaths(next, { cwd: String(entry.cwd || '') }), toolCallId);
+        /* 历史版本：写完的这一版记下来，下一次覆盖之前它就已经在了（不靠通知时机） */
+        if (!remoteHost && status === 'completed') historyRecordPaths(writtenPaths(next, { cwd: String(entry.cwd || '') }));
         // Outstanding-tool bookkeeping for wedge detection (see openToolCalls).
         // `lastUpdate` is rewritten on every update, so it measures STALENESS, not
         // age: a tool that keeps reporting keeps its session protected. `startedAt`
@@ -13412,6 +13519,9 @@ app.whenReady().then(async () => {
   // Age out trashed chats (30 days). Deliberately after the migration and before
   // anything else touches the sessions tree.
   try { pruneSessionTrash(); } catch {}
+  /* 文件的历史版本：超过 30 天的删掉（启动一次，之后每天一次） */
+  try { pruneAllHistory(FILE_HISTORY_ROOT, Date.now()); } catch {}
+  setInterval(() => { try { pruneAllHistory(FILE_HISTORY_ROOT, Date.now()); } catch {} }, 24 * 3600_000).unref?.();
   /*
     **上一版建的「其他电脑上的会话」占位清掉**（s3Pull.ts 的 clearRemotePlaceholders）—— 那个功能取消了（「很多我不需要的会话都被下载下来了」）。
     只删 origin=remote 的（本机从来没有过内容，只是指向云端的指针），本机移到云端的占位一条不碰。
@@ -15263,6 +15373,8 @@ ${hint}` : ''}` };
       while (!handoff && entry.busy && Date.now() < waitUntil) await new Promise((r) => setTimeout(r, 200));
       logger.info('prompt', `waited for wedged turn to release sessionId=${sessionId} busy=${entry.busy}`);
     }
+    /* 历史版本：这一轮开始之前，files/ 里每份文件此刻的内容先记下（这一轮模型怎么覆盖都找得回来）—— 和读记忆一样放在忙闸之前 */
+    await historyBeforeTurn(sessionId);
     /* 记忆块在忙闸**之前**异步读好（闸到 busy=true 之间不能有 await），读完复核项目 / 机器、变了重读 —— 见 memoryTargetFor */
     let memoryPrefetch: { projectId: string | undefined; remote: boolean; parts: MemoryParts | null } | undefined;
     if (isFeatureEnabled('memoryInjection') && (!entry.busy || handoff)) {
@@ -15463,6 +15575,8 @@ ${hint}` : ''}` };
       if (xs) prompt = [{ type: 'text', text: xs }, ...prompt];
       /* 「📦 产出」：交付物用 outputs_mark 标为关键（本机 / 远程会话都说；设置里关了「显示 📦 产出」就不说） */
       if (injectSettings.showOutputs !== false) prompt = [{ type: 'text', text: outputsNote() }, ...prompt];
+      /* 文件名不带版本号、改就在原文件上改（KiroLex 自动留历史版本）：单独一段，关了「显示 📦 产出」也照样说，本机 / 远程会话都说 */
+      prompt = [{ type: 'text', text: editInPlaceNote() }, ...prompt];
     } catch {}
     try {
       if (rc) {
@@ -16170,6 +16284,7 @@ ${hint}` : ''}` };
         emitSessionBusy(sessionId);
         /* 一轮结束（不论 stopReason / 出错）再推一次体积：模型这一轮里用 shell / fs_write 等改了记忆文件，横幅这时就更新，不用等下一轮开始 */
         pushMemoryBytes(sessionId, effectiveProjectId);
+        void historyRecordSession(sessionId);   // 历史版本：这一轮写出来的各份文件记下（脚本生成的、只发了「已完成」的都算）
         /**
          * 一轮对话结束 —— 如果这条会话正在替某个 flow 节点干活，**在这里**把账记上。
          *
@@ -20918,6 +21033,7 @@ ${hint}` : ''}` };
       ...(origin === 'kirolex' && hash ? { hash } : {}),
     });
     if (stamp === 'gone') { report('external'); return; }
+    void historyOnViewerChange(full);   // 文件的历史版本：把上一次看到的那一版存下来（同一版只存一次）
     /* 大文件流式算哈希（异步）：算的期间文件又变了就不报这一次（新的那次自己会报） */
     void originHashOf(full).then((hash) => {
       if (viewerSeen.get(full) !== stamp) return;
@@ -20972,12 +21088,49 @@ ${hint}` : ''}` };
         logger.info('workspace', `watch skipped ${dir}: ${err?.message || err}`);
       }
     }
+    /* 历史版本：新进来的（含关掉又打开的）把当前那一版记进盘上的历史；离开的不再管 */
+    void viewerHistory.setWatched([...viewerSeen.keys()].filter((f) => !!sessionFileOf(HISTORY_SESSIONS_BASE, f)));
     if (viewerSeen.size) {
       viewerPoll = setInterval(() => {
         for (const full of [...viewerSeen.keys()]) viewerChanged(full);
       }, VIEWER_POLL_MS);
     }
     return { ok: true, watching: wanted.length, dirs: viewerWatchers.size };
+  });
+
+  /*
+    **文件的历史版本**（fileHistory.ts）：预览栏「🕘 历史」—— 列出这份文件存下来的各版；看某一版（文本给正文，docx / pptx / pdf 给只读的
+    blob 路径，渲染层照样走 deck 预览）；「恢复这一版」= 先把当前内容存一版，再写回（登记成 KiroLex 写的：预览直接更新并标出改动）。
+  */
+  /* 只认会话 files/ 里的文件（别的本机文件没有历史版本） */
+  const historyTarget = (sessionId: string | null | undefined, filePath: string) => {
+    try { return sessionFileOf(HISTORY_SESSIONS_BASE, resolveUserPath(String(filePath || ''), sessionId)); } catch { return null; }
+  };
+  /* 列表里不含和当前内容一样的那一版（那不是「历史」）—— 没有一版 = 预览栏不显示「🕘 历史」 */
+  ipcMain.handle('history:list', (_event, sessionId: string | null | undefined, filePath: string) => {
+    const t = historyTarget(sessionId, filePath);
+    if (!t) return [];
+    return listVersions(FILE_HISTORY_ROOT, t, Date.now(), currentHashFor(FILE_HISTORY_ROOT, t))
+      .map((v) => ({ id: v.id, at: v.at, size: v.size, reason: v.reason, blob: v.blob }));
+  });
+  ipcMain.handle('history:read', (_event, sessionId: string | null | undefined, filePath: string, id: string) => {
+    const t = historyTarget(sessionId, filePath);
+    const v = t ? findVersion(FILE_HISTORY_ROOT, t, String(id || '')) : null;
+    if (!v) return { ok: false };
+    /* 1MB 以内、不像二进制的给正文；别的给只读 blob 的路径（docx / pptx / pdf 照样走 deck 预览） */
+    let text: string | null = null;
+    if (v.item.size <= 1024 * 1024) {
+      try { const buf = fs.readFileSync(v.blob); if (!buf.subarray(0, 8192).includes(0)) text = buf.toString('utf-8'); } catch { /* 读不到就只给路径 */ }
+    }
+    return { ok: true, at: v.item.at, blob: v.blob, ...(text !== null ? { text } : {}) };
+  });
+  ipcMain.handle('history:restore', (_event, sessionId: string | null | undefined, filePath: string, id: string) => {
+    const t = historyTarget(sessionId, filePath);
+    if (!t) return { ok: false, error: 'not-a-session-file' };
+    /* 当前内容存不下来（也不在历史里）就不恢复 —— 不让「还能再恢复回来」落空 */
+    const r = restoreVersion(FILE_HISTORY_ROOT, t, String(id || ''), Date.now(), (hash) => { try { writeLedger.expect(t.abs, hash); } catch { /* 只是少一次动画 */ } });
+    logger.info('history', `restore ${t.abs} id=${id} -> ${r.ok ? 'ok' : r.error}`);
+    return r;
   });
 
   ipcMain.handle('workspace:download', async (_event, sessionId: string | null | undefined, filePath: string) => {

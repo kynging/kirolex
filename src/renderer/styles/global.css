@@ -11810,3 +11810,36 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   padding: 4px 10px;
 }
 .outputs-more:hover { color: var(--text-primary); }
+
+/* ── 预览栏「🕘 历史」弹窗（FileHistoryDialog.tsx）：左边版本列表，右边只读预览 ── */
+.file-history-dialog {
+  -webkit-app-region: no-drag;
+  position: relative;
+  z-index: 2000;
+  width: min(1100px, 92vw);
+  height: min(760px, 86vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.file-history-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+.file-history-title { font-size: 14px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-history-body { flex: 1 1 auto; min-height: 0; display: flex; }
+.file-history-list { flex: 0 0 220px; overflow: auto; border-right: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.file-history-item {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
+  padding: 7px 10px; border: none; border-radius: 6px; background: transparent; color: var(--text-primary); cursor: pointer;
+}
+.file-history-item:hover { background: var(--bg-hover); }
+.file-history-item.active { background: var(--bg-tertiary); box-shadow: inset 2px 0 0 var(--accent); }
+.file-history-when { font-size: 13px; }
+.file-history-meta { font-size: 11px; color: var(--text-tertiary); }
+.file-history-preview { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.file-history-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-secondary); }
+.file-history-content { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px 14px; }
+.file-history-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-primary); }
+.file-history-overlay { display: flex; align-items: center; justify-content: center; }
