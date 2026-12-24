@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
 import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex, centerScroll, isInView, zoomJumpPlan } from '../previewChanges';
 import { diffPageText, extractPageItems, type PdfMark, type PdfTextItem } from '../pdfTextDiff';
+import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -57,6 +58,151 @@ const PdfMarksLayer: React.FC<{ marks: PdfMark[]; page: number; gen: number; cur
   );
 };
 
+/** 页上的一条批注高亮：哪一条（键）、哪一种、这一页文字里的 [start, end)。 */
+export interface QuoteHl { key: string; kind: QuoteKind; start: number; end: number; title?: string; active?: boolean }
+/** 选中的那一段：第几页、这一页文字里的 [start, end)、这一页的文字（同 `pageTextOfItems` 的口径）、选区在屏幕上的位置。 */
+export interface QuoteSelection {
+  page: number; start: number; end: number; text: string;
+  rect: { left: number; top: number; right: number; bottom: number };
+}
+export interface QuoteLayerApi {
+  marksFor: (page: number) => QuoteHl[];
+  onSelect: (sel: QuoteSelection | null) => void;
+  /** `src` = 这些文字取自哪一份 PDF 字节（上层只认当前那一份 —— 重新转换期间旧那份取完的文字不算） */
+  onTexts: (texts: string[], src: Uint8Array) => void;
+}
+
+/**
+ * 文字层里的"叶子"：文字节点（它的字）和 `<br>`（一个换行）—— 按文档顺序。拼起来就是这一页的文字，
+ * 和 `pageTextOfItems`（文字项照抄、`hasEOL` 处换行）同一个口径：pdf.js 的文字层正是一项一个 span、`hasEOL` 一个 br。
+ */
+function layerLeaves(root: HTMLElement): Array<{ node: Node; len: number }> {
+  const out: Array<{ node: Node; len: number }> = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.nodeType === Node.TEXT_NODE) out.push({ node: n, len: (n as Text).data.length });
+    else if ((n as Element).tagName === 'BR') out.push({ node: n, len: 1 });
+  }
+  return out;
+}
+/** DOM 里的一个点（选区的一头）→ 这一页文字里的偏移。 */
+function offsetIn(leaves: Array<{ node: Node; len: number }>, node: Node, offset: number): number {
+  let acc = 0;
+  for (const leaf of leaves) {
+    if (leaf.node === node) return acc + Math.min(offset, leaf.len);
+    const r = document.createRange();
+    r.selectNode(leaf.node);
+    if (r.comparePoint(node, offset) < 0) return acc;   // 这个点在这片叶子之前
+    acc += leaf.len;
+  }
+  return acc;
+}
+/** 选区两头都在 `root` 里同一页的文字层上就给出那一段，否则 null。 */
+function selectionInLayer(root: HTMLElement | null): QuoteSelection | null {
+  const sel = window.getSelection();
+  if (!root || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const layerOf = (n: Node) => ((n.nodeType === Node.TEXT_NODE ? n.parentElement : n) as Element | null)?.closest('.textLayer[data-quote-page]') as HTMLElement | null;
+  const a = layerOf(range.startContainer);
+  const b = layerOf(range.endContainer);
+  if (!a || a !== b || !root.contains(a)) return null;
+  const leaves = layerLeaves(a);
+  const start = offsetIn(leaves, range.startContainer, range.startOffset);
+  const end = offsetIn(leaves, range.endContainer, range.endOffset);
+  if (end <= start) return null;
+  const text = leaves.map((l) => (l.node.nodeType === Node.TEXT_NODE ? (l.node as Text).data : '\n')).join('');
+  if (!text.slice(start, end).trim()) return null;
+  const r = range.getBoundingClientRect();
+  return { page: Number(a.dataset.quotePage), start, end, text, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
+}
+/** 这一格里正选着一段字（拖着选完松手时，那一下 click 不该当成「点开这一页」）。 */
+function selectedWithin(el: HTMLElement): boolean {
+  const sel = window.getSelection();
+  return !!sel && !sel.isCollapsed && !!sel.anchorNode && el.contains(sel.anchorNode);
+}
+/** 一段 [start, end) 在文字层上占的那几块（占文字层宽高的比例）。 */
+function quoteRects(root: HTMLElement, start: number, end: number): Array<{ x: number; y: number; w: number; h: number }> {
+  const box = root.getBoundingClientRect();
+  if (!box.width || !box.height) return [];
+  const out: Array<{ x: number; y: number; w: number; h: number }> = [];
+  let acc = 0;
+  for (const leaf of layerLeaves(root)) {
+    const from = acc;
+    acc += leaf.len;
+    if (leaf.node.nodeType !== Node.TEXT_NODE || acc <= start || from >= end) continue;
+    const r = document.createRange();
+    r.setStart(leaf.node, Math.max(0, start - from));
+    r.setEnd(leaf.node, Math.min(leaf.len, end - from));
+    for (const c of Array.from(r.getClientRects())) {
+      if (c.width < 0.5 || c.height < 0.5) continue;
+      out.push({ x: (c.left - box.left) / box.width, y: (c.top - box.top) / box.height, w: c.width / box.width, h: c.height / box.height });
+    }
+  }
+  return out;
+}
+
+/**
+ * **文字层**（pdf.js `TextLayer`）—— 透明的字叠在 canvas 上，和它对齐，能用鼠标选。位置是占页宽高的百分比、字号跟着
+ * `--scale-factor`，所以缩略图和放大视图各叠一层、画多大都对得上。下面一层画批注高亮（💬 黄底、✕ 红色删除线、＋ 绿色插入符）：
+ * 按这一页文字里的偏移在文字层的 DOM 上量出那几块。文字层出不来（扫描件、出错）只是不能选字，页照样看。
+ */
+const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: QuoteHl[] }> = ({ doc, index, scale, marks }) => {
+  const ref = useRef<HTMLDivElement | null>(null);
+  /** 文字层第几次排好（排好之后才量得出高亮的位置） */
+  const [gen, setGen] = useState(0);
+  const [rects, setRects] = useState<Array<{ key: string; kind: QuoteKind; active?: boolean; title?: string; boxes: Array<{ x: number; y: number; w: number; h: number }> }>>([]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !(scale > 0)) return;
+    let cancelled = false;
+    let layer: any = null;
+    void (async () => {
+      try {
+        const page = await doc.getPage(index);
+        if (cancelled) return;
+        const tc = await page.getTextContent();
+        if (cancelled) return;
+        el.replaceChildren();
+        el.style.setProperty('--scale-factor', String(scale));
+        layer = new (pdfjs as any).TextLayer({ textContentSource: tc, container: el, viewport: page.getViewport({ scale }) });
+        await layer.render();
+        if (!cancelled) setGen((g) => g + 1);
+      } catch { /* 出不来就是不能选字 */ }
+    })();
+    return () => { cancelled = true; try { layer?.cancel?.(); } catch {} };
+  }, [doc, index, scale]);
+  /* 标记变了 / 文字层重排了才重新量（标记数组每次渲染都是新的，按内容比） */
+  const sig = marks.map((m) => `${m.key}:${m.kind}:${m.start}:${m.end}:${m.active ? 1 : 0}`).join('|');
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !gen) { setRects([]); return; }
+    setRects(marks.map((m) => ({ key: m.key, kind: m.kind, active: m.active, title: m.title, boxes: quoteRects(el, m.start, m.end) })));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gen, sig]);
+  const pct = (v: number) => `${(v * 100).toFixed(3)}%`;
+  return (
+    <>
+      <div className="pv-quote-marks" aria-hidden="true">
+        {rects.flatMap((r) => r.boxes.map((b, i) => (
+          <div
+            key={`${r.key}:${i}`}
+            className={`pv-quote pv-quote-${r.kind}${r.active ? ' active' : ''}`}
+            data-quote-key={i === 0 ? r.key : undefined}
+            style={{ left: pct(b.x), top: pct(b.y), width: pct(b.w), height: pct(b.h) }}
+          />
+        )))}
+        {/* ＋：插入符画在这段最后一个字后面 */}
+        {rects.filter((r) => r.kind === 'insert' && r.boxes.length).map((r) => {
+          const b = r.boxes[r.boxes.length - 1];
+          return <div key={`${r.key}:caret`} className={`pv-quote-caret${r.active ? ' active' : ''}`} style={{ left: pct(b.x + b.w), top: pct(b.y), height: pct(b.h) }} />;
+        })}
+      </div>
+      <div className="textLayer" ref={ref} data-quote-page={index} />
+    </>
+  );
+};
+
+
 /** 一页 —— 自己画自己，进视口才画。 */
 const PdfPage: React.FC<{
   doc: any;
@@ -67,9 +213,13 @@ const PdfPage: React.FC<{
   marks?: PdfMark[];
   markGen?: number;
   current?: string | null;
-}> = ({ doc, index, width, marks, markGen = 0, current }) => {
+  /** 叠文字层（能选字）+ 这一页的批注高亮 —— 不给就没有文字层（PPT 那侧照旧） */
+  quoteMarks?: QuoteHl[];
+}> = ({ doc, index, width, marks, markGen = 0, current, quoteMarks }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
+  /** 这一页 scale = 1 时多宽（文字层按 CSS 宽度 / 它 换算） */
+  const [baseW, setBaseW] = useState(0);
   /** 这一页按哪个 doc、多宽画过（换了 doc 或宽度变了要重画；null = 还没画）。判据见 `pdfPageNeedsDraw` */
   const drawnAt = useRef<PdfPageDrawn | null>(null);
   const [near, setNear] = useState(false);
@@ -97,6 +247,7 @@ const PdfPage: React.FC<{
         if (cancelled) return;
         const base = page.getViewport({ scale: 1 });
         setRatio(base.height / base.width);
+        setBaseW(base.width);
       } catch { /* 量不到就用默认比例，不影响别的页 */ }
     })();
     return () => { cancelled = true; };
@@ -167,6 +318,7 @@ const PdfPage: React.FC<{
           /* CSS 尺寸按比例给：画之前用来占位，画完之后保证不被拉伸变形 */
           style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
         />
+        {quoteMarks && near && baseW > 0 && width > 0 && <PdfTextLayer doc={doc} index={index} scale={width / baseW} marks={quoteMarks} />}
         {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={index} gen={markGen} current={current} />}
       </div>
       {pageWhy && (
@@ -228,7 +380,9 @@ const PdfZoom: React.FC<{
   onUserInput?: () => void;
   /** 放大视图顶栏里也放「本次改了 N 处 ↑ ↓」（页列表上那一条被放大层盖住了） */
   changeNav?: React.ReactNode;
-}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose, marks, markGen = 0, current, focus, onUserInput, changeNav }) => {
+  /** 文字层 + 这一页的批注高亮（同页列表；不给就没有） */
+  quoteMarks?: QuoteHl[];
+}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose, marks, markGen = 0, current, focus, onUserInput, changeNav, quoteMarks }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -268,6 +422,8 @@ const PdfZoom: React.FC<{
   /** 1 = 适应容器宽度。 */
   const [zoom, setZoom] = useState(1);
   const [why, setWhy] = useState<string | null>(null);
+  /** 这一页这次画成多大（CSS 宽 / scale = 1 的宽）—— 文字层按它排；没画好之前 0（不叠） */
+  const [zoomScale, setZoomScale] = useState(0);
 
   /* 键盘：Esc 关、←/→ 翻页、+/-/0 缩放 —— 看大图时手在键盘上，不该被迫回去点按钮 */
   useEffect(() => {
@@ -321,6 +477,7 @@ const PdfZoom: React.FC<{
         canvas.height = Math.floor(viewport.height);
         canvas.style.width = `${Math.round(cssWidth)}px`;
         canvas.style.height = `${Math.round(viewport.height / dpr)}px`;
+        setZoomScale(Math.round(cssWidth) / base.width);
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         task = p.render({ canvasContext: ctx, viewport });
@@ -363,6 +520,7 @@ const PdfZoom: React.FC<{
         {why && <p className="rv-review-why">{t('Couldn\'t render: {why}', { why })}</p>}
         <div className="pv-pdf-box">
           <canvas ref={ref} className="rv-zoom-page" />
+          {quoteMarks && zoomScale > 0 && <PdfTextLayer doc={doc} index={page} scale={zoomScale} marks={quoteMarks} />}
           {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={page} gen={markGen} current={current} />}
         </div>
         {/*
@@ -575,8 +733,21 @@ export const PdfView: React.FC<{
   zoomToolsFor?: (page: number) => React.ReactNode;
   /** 放大时的整块讲稿区（入口在讲稿区顶上；版面那个走 `zoomToolsFor`，在页和备注之间）。没给就只读显示 `noteFor`。 */
   zoomNoteFor?: (page: number) => React.ReactNode;
-}> = ({ bytes, onPages, zoomKey, sideFor, overlayFor, noteFor, belowFor, zoomToolsFor, zoomNoteFor }) => {
+  /**
+   * **能选字、能对一句话提意见**（Word / PDF，2026-12-24）—— 每页（和放大视图）叠一层 pdf.js 文字层；选中一段报给上层
+   * （上层出浮动工具条），上层给的批注画在页上；整份文档每页的文字取一遍交上去（按原文找回每条意见在哪）。
+   * 不给就没有文字层 —— PPT 那侧的行为一点不变。
+   */
+  quoteLayer?: QuoteLayerApi;
+}> = ({ bytes, onPages, zoomKey, sideFor, overlayFor, noteFor, belowFor, zoomToolsFor, zoomNoteFor, quoteLayer }) => {
   const t = useT();
+  /** 文字层的回调放 ref 里 —— 上层每次渲染给一个新对象，不能拿它当 effect 的依赖 */
+  const quoteRef = useRef(quoteLayer);
+  quoteRef.current = quoteLayer;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const quoteOn = !!quoteLayer;
+  /** 此刻显示的那份文档是从哪一份字节解析出来的（换文档时旧那份还留着显示，见下面） */
+  const docSrcRef = useRef<Uint8Array | null>(null);
   /**
    * 备注那一栏多宽 —— **中间那条可以左右拖** ——「中间加一个可以左右调整大小的拉拽功能」。
    *
@@ -712,6 +883,7 @@ export const PdfView: React.FC<{
         const d = await task.promise;
         loaded = d;
         if (cancelled) return;
+        docSrcRef.current = bytes;
         setDoc(d);
         setPages(d.numPages);
         onPages?.(d.numPages);
@@ -770,6 +942,55 @@ export const PdfView: React.FC<{
       try { task.destroy?.(); } catch {}
     };
   }, [bytes, onPages]);
+
+  /*
+    **整份文档每一页的文字**（`pageTextOfItems`，和文字层同一个口径）—— 上层按原文 + 上下文找回每条意见此刻在哪一页、
+    哪几个字（文档改过、重新转换之后也一样），找不到的标「原文已变」。换一份文档重取；几页歇一下，不卡界面。
+  */
+  useEffect(() => {
+    if (!doc || !quoteOn) return;
+    let cancelled = false;
+    const src = docSrcRef.current;
+    void (async () => {
+      const texts: string[] = [];
+      for (let n = 1; n <= doc.numPages; n += 1) {
+        if (cancelled) return;
+        try {
+          const page = await doc.getPage(n);
+          const tc = await page.getTextContent();
+          texts.push(pageTextOfItems(tc?.items || []));
+        } catch { texts.push(''); }
+        if (n % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      if (!cancelled && src) quoteRef.current?.onTexts(texts, src);
+    })();
+    return () => { cancelled = true; };
+  }, [doc, quoteOn]);
+  /*
+    **选中了一段字** —— 松开鼠标 / 键盘选完时看一眼：两头都在**同一页的文字层**里才算（跨页、拖出页外不算），
+    报给上层出工具条。选区一收起（点了别处）就报 null。
+  */
+  useEffect(() => {
+    if (!quoteOn) return;
+    const report = () => {
+      const api = quoteRef.current;
+      if (!api) return;
+      api.onSelect(selectionInLayer(rootRef.current));
+    };
+    const onUp = () => { window.setTimeout(report, 0); };
+    const onChange = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) quoteRef.current?.onSelect(null);
+    };
+    document.addEventListener('mouseup', onUp);
+    document.addEventListener('keyup', onUp);
+    document.addEventListener('selectionchange', onChange);
+    return () => {
+      document.removeEventListener('mouseup', onUp);
+      document.removeEventListener('keyup', onUp);
+      document.removeEventListener('selectionchange', onChange);
+    };
+  }, [quoteOn]);
 
   /*
     量宽度用 `ResizeObserver`，不是 window resize：分栏是拖动**容器**，窗口大小没变，
@@ -896,7 +1117,7 @@ export const PdfView: React.FC<{
   ) : null;
 
   return (
-    <div className="rv-pdf">
+    <div className="rv-pdf" ref={rootRef}>
       {/* 「本次改了 N 处（第 x、y 页）↑ ↓」—— 页内逐字的每一处 + 退回页级的整页各算一处；↑ ↓ 逐处跳到可见区域中间 */}
       {textChanges?.open && (textChanges.list.length > 0 || textChanges.removed > 0) && (
         <div className="pv-change-bar pv-page-bar" role="status">
@@ -937,10 +1158,15 @@ export const PdfView: React.FC<{
               role="button"
               tabIndex={0}
               title={t('Open page {n} full size', { n: i + 1 })}
-              onClick={() => setZoomAt(i + 1)}
+              onClick={(e) => {
+                /* 有文字层时：刚拖着选了一段字，松手那一下不是「点开这一页」 */
+                if (quoteOn && selectedWithin(e.currentTarget)) return;
+                setZoomAt(i + 1);
+              }}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setZoomAt(i + 1); } }}
             >
-              <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey} />
+              <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey}
+                quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined} />
               {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/*
@@ -998,6 +1224,7 @@ export const PdfView: React.FC<{
           focus={zoomFocus}
           onUserInput={noteUserInput}
           changeNav={zoomNav}
+          quoteMarks={quoteLayer ? quoteLayer.marksFor(zoomAt) : undefined}
         />
       )}
     </div>

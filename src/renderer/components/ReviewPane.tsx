@@ -1,6 +1,10 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CommentBox, CommentOpener } from './CommentBox';
-import { PdfView } from './PdfView';
+import { PdfView, type QuoteSelection } from './PdfView';
+import {
+  anchorFromRange, locateQuote, parseQuoteKey, quoteAlive, quoteHandOffRules, quoteKey, quotePromptLine, quotesToSave, restoreQuotes,
+  liveQuotes, newQuoteId, shortQuote, quoteListPage, type QuoteHit, type QuoteKind, type QuoteMark, type QuoteStatus,
+} from '../pdfQuote';
 import { pageBlocks, lineBlocks, dropSpan, displayGroups, groupAnchorOf, mdLine, spanRange, shouldBumpMark, sliceLines, spliceLines, insertAfterLines, deleteLines, patchReplyOutcome, locateBlock, backupThenSend, clearSent, createSubmitGate, submitFromBox, type ReviewBlock } from '../reviewBlocks';
 import { rewritePatch, singleRange, exactKeep, type EditRange } from '../rewritePatch';
 import { diffChanges, trustedChanges, remapChanges, planUndo, markLayout, UNDO_REFUSED, type AiMark, type AiMarkState } from '../aiChanges';
@@ -35,6 +39,12 @@ export function isDeckPath(p: string): boolean {
  * 重新找它现在在第几行（几处一样就取离原来最近的）；找不到的那条丢掉，不把意见挂到别的段上。
  */
 const MARKS_KEY = 'kirolex-review-marks';
+/**
+ * **能选字、对一句话提意见**的那几种（2026-12-24「Word 预览审阅缺少互动」）：Word 类转出来的 PDF 和 .pdf 本身。
+ * PPT 不叠文字层 —— 它按页当场改（`deckReviseSlideText`），那条路的行为不动。
+ */
+export const QUOTABLE_RE = /\.(docx|doc|odt|rtf|pdf)$/i;
+const QUOTE_GLYPH: Record<QuoteKind, string> = { revise: '💬', drop: '✕', insert: '＋' };
 
 /*
   **按文件、不按 pane 的那几样** ——「为什么我点删除的时候 queue 里增加了两条消息？」
@@ -60,6 +70,7 @@ type PaneApi = {
   setWholeDraft: React.Dispatch<React.SetStateAction<string>>;
   setMarkOrder: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setNotes: React.Dispatch<React.SetStateAction<string[] | null>>;
+  setQuotes: React.Dispatch<React.SetStateAction<Record<string, QuoteMark>>>;
   typeDraft: (key: string, next: string) => void;
   clearDraft: (key: string) => void;
   setWriteWarn: React.Dispatch<React.SetStateAction<string>>;
@@ -151,6 +162,8 @@ type SavedMarks = {
   interruptedTickets?: Record<string, string>;
   /** 没做成、可以按同一次提交再来的那些（标记 → ticket + 意见，见 `retryTicketsByPath`）—— reload 回来再点 ✓ 也还是同一次。 */
   retryTickets?: Resumable;
+  /** 对着原文的那几条（键 → 种类 + 锚点，见 `pdfQuote.ts`）—— 意见的字在 `drafts` 里。 */
+  quotes?: Record<string, QuoteMark>;
 };
 const EMPTY_MARKS = { drafts: {} as Record<string, string>, dropped: {} as Record<number, true>, whole: '', order: {} as Record<string, number>, interrupted: [] as string[], interruptedTickets: {} as Record<string, string>, retryTickets: {} as Resumable };
 
@@ -201,6 +214,15 @@ export function loadMarks(path: string, text: string | null, sessionId?: string)
     if (nk && v && typeof v.ticket === 'string' && typeof v.text === 'string') retryTickets[nk] = { ticket: v.ticket, text: v.text };
   }
   return { drafts, dropped, whole: String(saved.whole || ''), order, interrupted, interruptedTickets, retryTickets };
+}
+
+/**
+ * 对着原文的那几条（Word / PDF）—— 和 `loadMarks` 读同一格（`loadMarks` 先跑，旧存档那一格已经认领过来了）。
+ * 锚点按原文存，读回来原样用；此刻在文档里找不找得到由界面按页文字判（找不到标「原文已变」）。
+ */
+export function loadQuotes(path: string, sessionId?: string): Record<string, QuoteMark> {
+  const { saved } = takeSavedMarks(restoreGetJson<Record<string, SavedMarks>>(MARKS_KEY), sessionId, path);
+  return restoreQuotes(saved?.quotes);
 }
 
 function saveMarks(path: string, marks: SavedMarks | null, sessionId?: string): void {
@@ -360,6 +382,20 @@ export const ReviewPane: React.FC<{
     if (Object.keys(all).length) retryTicketsByPath.set(sessionId, path, all);
   }
   const [draftLive, setDraftLive] = useState<Record<string, string>>(initialMarks.drafts);
+  /**
+   * **对着原文的标记**（Word / PDF：选中一段字 → 💬 改这里 / ✕ 删掉这段 / ＋ 在这后面加）—— 键 → 种类 + 锚点（`pdfQuote.ts`）。
+   * 意见的字和别的标记一样在 `draftLive[键]` 里；✕ 不用写字。和别的草稿同一份落盘（`quotesToSave`），切走切回还在。
+   */
+  const [quotes, setQuotes] = useState<Record<string, QuoteMark>>(() => loadQuotes(path, sessionId));
+  /* 落盘那段读它（那段的依赖不带 quotes：每次 quotes 有该存的变化都伴着草稿 / 先后顺序的变化 —— 写字、✕ 一条会排先后、去掉一条会清草稿） */
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  /** 哪一条对着原文的框开着（💬 / ＋）。 */
+  const [quoteOpen, setQuoteOpen] = useState<string | null>(null);
+  /** 此刻选中的那一段字（出浮动工具条）。 */
+  const [quoteSel, setQuoteSel] = useState<QuoteSelection | null>(null);
+  /** 整份文档每一页此刻的文字（PdfView 取完交上来）—— 按原文 + 上下文找回每一条在哪；null = 还没取到。 */
+  const [pageTexts, setPageTexts] = useState<string[] | null>(null);
   /*
     "上次没做完"的那些里，有的其实**做完了**：回复到的时候窗口不在，主进程自己拼、自己写了（`apply`）。
     问主进程一句，做完的那几条从标记里摘掉 —— 否则你再提交一次，同一处就改了两遍。
@@ -474,13 +510,16 @@ export const ReviewPane: React.FC<{
     setInsertAt(kind === 'insert' ? at : null);
     setEditAt(kind === 'edit' ? at : null);
     setNoteOpenAt(null);
+    setQuoteOpen(null);
   };
-  const closeBoxes = () => { setOpenAt(null); setInsertAt(null); setEditAt(null); setNoteOpenAt(null); };
+  const closeBoxes = () => { setOpenAt(null); setInsertAt(null); setEditAt(null); setNoteOpenAt(null); setQuoteOpen(null); };
 
   /* 换文件时把镜像清掉 —— 不清的话新文件会被"同一份"那个判断当成旧的，于是不重画 */
   useEffect(() => { lastPdfRef.current = null; lastHashRef.current = null; bytesRef.current = null; }, [path]);
   /* ✎ 直接改讲稿的框只属于开它的那份文件 —— 换了文件还开着，「保存」就会把那几行字写进另一份 deck 的同一页 */
   useEffect(() => { setNoteEdit(null); }, [path]);
+  /* 页文字、选区、开着的框都属于上一份文件 */
+  useEffect(() => { setPageTexts(null); setQuoteSel(null); setQuoteOpen(null); }, [path]);
 
   useEffect(() => {
     if (!isDeck) return;
@@ -521,6 +560,7 @@ export const ReviewPane: React.FC<{
       const buf = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i += 1) buf[i] = bin.charCodeAt(i);
       bytesRef.current = buf;
+      setPageTexts(null);
       setBytes(buf);
     })();
     return () => { cancelled = true; };
@@ -705,6 +745,30 @@ export const ReviewPane: React.FC<{
    * 给一个按下去什么都不发生的入口，比明说"只能看"更糟。deck 永远算开着（PDF 本身就是阅读视图）。
    */
   const on = (isDeck || !!commenting) && !!sessionId;
+  /** 能不能对着原文提意见：Word 类和 .pdf（`QUOTABLE_RE`），有主人会话时。 */
+  const quotable = on && isDeck && QUOTABLE_RE.test(path);
+  /**
+   * 每一条对着原文的标记**此刻**在哪（页号 + 那一页文字里的偏移）—— 按原文 + 上下文找（`locateQuote`）：文档改过、
+   * 这句挪了页也找得到；原文出现几次时上下文认出是哪一处；找不到是 null（「原文已变」，不发）。文字还没取到时没有这一项。
+   */
+  const located = useMemo(() => {
+    const out: Record<string, QuoteHit | null> = {};
+    if (!pageTexts) return out;
+    for (const [k, m] of Object.entries(quotes)) out[k] = locateQuote(pageTexts, m.anchor);
+    return out;
+  }, [quotes, pageTexts]);
+  /** 这一条此刻在第几页（找到了按找到的那一页，否则按选的时候那一页）。 */
+  const quotePage = (k: string) => located[k]?.page ?? quotes[k]?.anchor.page ?? 0;
+  /**
+   * 这一条在**当前这一版**文档里的状态。页文字跟着 PDF 字节走（换了一版就清掉、只收这一版取出来的，见 `onTexts`）：
+   * 还没取到 = 待核对（不发、不清，标「核对中」）；取到了找得到 = 能发；找不到 = 原文已变。
+   */
+  const quoteStatus = (k: string): QuoteStatus => (!pageTexts ? 'pending' : located[k] ? 'found' : 'gone');
+  /* 框打开又没写字就关掉的那条（💬 / ＋）不算标记 —— 摘掉，不留一条空的 */
+  useEffect(() => {
+    const dead = Object.keys(quotes).filter((k) => k !== quoteOpen && !quoteAlive(quotes[k], draftLive[k]));
+    if (dead.length) setQuotes((cur) => { const n = { ...cur }; for (const k of dead) delete n[k]; return n; });
+  }, [quotes, draftLive, quoteOpen]);
   /** 这份 deck **到底有没有讲稿** —— 没有就不出右边那一栏（一列"没写备注"的空框白占地方还把页挤窄） */
   const hasNotes = !!notes?.some((t) => t.trim());
   /** 能不能当场改：有主人会话 + `.pptx`（主进程判的）。否则 deck 那侧的标记拼成一条消息发给会话。 */
@@ -741,6 +805,8 @@ export const ReviewPane: React.FC<{
     const note: Array<[number, string]> = [];
     const edit: Array<[number, string]> = [];
     for (const [k, v] of Object.entries(draftLive)) {
+      /* 对着原文的那几条单算（`quoted`）—— 它们的键不是页号 */
+      if (parseQuoteKey(k)) continue;
       const t = String(v || '').trim();
       if (k.startsWith('=')) {
         /* 直接改：和这一块现在的原文一样就不算改（打开框不动它不该变成一处标记）；改成空 = 不要了，那是 ✕ 的事 */
@@ -765,10 +831,13 @@ export const ReviewPane: React.FC<{
       note: note.sort(byLine),
       drops,
       whole: wholeDraft.trim(),
+      /* 对着原文的：原文此刻还找得到的发（`send`），找不到的不发（`stale`，界面标「原文已变」） */
+      quoted: liveQuotes(quotes, draftLive, quoteStatus),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftLive, dropped, wholeDraft, covers, text]);
-  const markCount = marks.edit.length + marks.revise.length + marks.insert.length + marks.note.length + marks.drops.length + (marks.whole ? 1 : 0);
+  }, [draftLive, dropped, wholeDraft, covers, text, quotes, located, pageTexts]);
+  const markCount = marks.edit.length + marks.revise.length + marks.insert.length + marks.note.length + marks.drops.length + (marks.whole ? 1 : 0)
+    + marks.quoted.send.length;
   const confirmLabel = markCount > 1 ? t('✓ Confirm ({n})', { n: markCount }) : t('✓ Confirm');
   const confirmTitle = t('Submit all marks: each one is queued, generated by the session that opened this file, and written back by KiroLex (⌘/Ctrl + Enter)');
 
@@ -807,7 +876,7 @@ export const ReviewPane: React.FC<{
     此刻挂着的那个 pane 的 setter（见 `paneApis`）—— 后台那条跑完时，这个 pane 可能已经卸掉、换成了新的一个；
     放回标记、挂原因要落到你看得见的那一个上。一个都没挂着时落回自己（那时也没人看）。
   */
-  const own: PaneApi = { setDraftLive, setApplyNote, setDropped, setWholeDraft, setMarkOrder, setNotes, typeDraft, clearDraft, setWriteWarn };
+  const own: PaneApi = { setDraftLive, setApplyNote, setDropped, setWholeDraft, setMarkOrder, setNotes, setQuotes, typeDraft, clearDraft, setWriteWarn };
   /* 按（会话, 文件）登记：A 提交的那条跑完放回草稿，落到 A 的 pane 上，不落到 B 开着的同一文件上 */
   const markKey = marksKeyOf(sessionId, path);
   useLayoutEffect(() => {
@@ -935,7 +1004,8 @@ export const ReviewPane: React.FC<{
       else if (k === 'whole') whole = whole.trim() ? whole : j.persist!.text;
       else if (!String(drafts[k] || '').trim()) drafts[k] = j.persist!.text;
     }
-    if (!Object.keys(drafts).length && !drops.length && !whole.trim()) { saveMarks(path, null, sessionId); return; }
+    const quotesSaved = quotesToSave(quotesRef.current, draftLive);
+    if (!Object.keys(drafts).length && !drops.length && !whole.trim() && !Object.keys(quotesSaved).length) { saveMarks(path, null, sessionId); return; }
     const anchors: Record<string, string> = {};
     if (!isDeck) {
       const lines = [...drops, ...Object.keys(drafts).map((k) => /^[+=]?(\d+)$/.exec(k)?.[1]).filter(Boolean).map(Number)];
@@ -946,6 +1016,7 @@ export const ReviewPane: React.FC<{
       ...(interrupted.length ? { interrupted, interruptedTickets } : {}),
       ...(Object.keys(retryTicketsByPath.get(sessionId, path) || {}).length ? { retryTickets: retryTicketsByPath.get(sessionId, path) } : {}),
       ...(isDeck ? {} : { anchors }),
+      ...(Object.keys(quotesSaved).length ? { quotes: quotesSaved } : {}),
     }, sessionId);
     };
     pendingSave.current = run;
@@ -1358,7 +1429,19 @@ export const ReviewPane: React.FC<{
     }
     for (const [page, t] of marks.insert) { handOff.push(`· 在第 ${page} 页后面新加一页：${t}`); handedKeys.push(`+${page}`); }
     for (const page of marks.drops) handOff.push(`· 删掉第 ${page} 页（版面和演讲者备注一起）`);
+    /*
+      **对着原文的那几条**（Word / PDF）：第几页、原文（引号）、上下文、要怎么改（`quotePromptLine`）。页号按此刻找到它的那一页说；
+      原文已经找不到的（「原文已变」）不在 `send` 里、不发。
+    */
+    /* 按在文档里的先后排（页，再按页里的位置）—— 和从上往下读的顺序一样 */
+    const quoteSent = [...marks.quoted.send].sort((x, y) => (quotePage(x.key) - quotePage(y.key)) || ((located[x.key]?.start ?? 0) - (located[y.key]?.start ?? 0)));
+    for (const q of quoteSent) {
+      handOff.push(quotePromptLine(q.mark.kind, q.mark.anchor, q.text, quotePage(q.key) || q.mark.anchor.page));
+      handedKeys.push(q.key);
+    }
     if (marks.whole) handOff.push(`· 整份：${marks.whole}`);
+    /* 只改这一处、原文件上改、不另存、文件名不带版本号 */
+    if (quoteSent.length) handOff.push(quoteHandOffRules());
     /*
       **提交这一刻的快照** —— 发出去之后只清这一批里此刻还和快照一样的那些（`clearSent`）：
       等备份的那几秒里你新写的、改过的不在发出去的那条消息里，不能跟着清掉。
@@ -1377,6 +1460,12 @@ export const ReviewPane: React.FC<{
       livePane().setDropped((cur) => clearSent(cur as Record<string, true>, sentDrops) as Record<number, true>);
       livePane().setWholeDraft((cur) => (cur === sentWhole ? '' : cur));
       livePane().setMarkOrder((cur) => { const n = { ...cur }; for (const k of cleared) delete n[k]; return n; });
+      /* 发出去的那几条原文标记摘掉（✕ 那种没有字；💬 / ＋ 等备份期间又改过的留着） */
+      livePane().setQuotes((cur) => {
+        const n = { ...cur };
+        for (const q of quoteSent) if (q.mark.kind === 'drop' || nowDrafts[q.key] === sentDrafts[q.key]) delete n[q.key];
+        return n;
+      });
     };
     if (handOff.length) {
       setHandingOff(true);
@@ -1596,6 +1685,127 @@ export const ReviewPane: React.FC<{
   };
 
   /** 版面那条通道：💬 + ＋ + 标记 + 正在写的那个框。页底下和大图里共用同一段。 */
+  /** 去掉一条对着原文的标记（连同它的意见和没做成的原因）。 */
+  const removeQuote = (k: string) => {
+    setQuotes((cur) => { const n = { ...cur }; delete n[k]; return n; });
+    /* 一定换一份草稿（✕ 那种本来没有草稿）—— 落盘那段看的是草稿 / 先后顺序 */
+    setDraftLive((cur) => { const n = { ...cur }; delete n[k]; return n; });
+    setMarkOrder((cur) => { if (!(k in cur)) return cur; const n = { ...cur }; delete n[k]; return n; });
+    setApplyNote((cur) => { if (!(k in cur)) return cur; const n = { ...cur }; delete n[k]; return n; });
+    if (quoteOpen === k) setQuoteOpen(null);
+  };
+
+  /**
+   * 浮动工具条上点了一种 —— 把此刻选中的那段记成一条锚点（页号 + 原文 + 前后各约 40 字，`anchorFromRange`）。
+   * ✕ 不用写字，当场就是一条标记；💬 / ＋ 在那一页底下开一个和页级 💬 / ＋ 一样的框。
+   */
+  const startQuote = (kind: QuoteKind) => {
+    const sel = quoteSel;
+    if (!sel) return;
+    const anchor = anchorFromRange(sel.text, sel.start, sel.end, sel.page);
+    window.getSelection()?.removeAllRanges();
+    setQuoteSel(null);
+    if (!anchor) return;
+    const key = quoteKey(kind, newQuoteId());
+    setQuotes((cur) => ({ ...cur, [key]: { kind, anchor } }));
+    if (kind === 'drop') { bumpMark(key); return; }
+    closeBoxes();
+    setQuoteOpen(key);
+  };
+
+  /**
+   * 这一页上对着原文的那几条（按在页上的先后）：开着的那条是框（和页级的 💬 / ＋ 同一个 `markBox`），其余收成一行 ——
+   * 种类 +「原文」+ 意见；点它接着改，✕ 去掉。原文此刻在文档里找不到的标「原文已变」（提交时不发）。
+   */
+  const quoteRows = (page: number) => {
+    if (!quotable) return null;
+    /* 落在已经不存在的页上的（文档变短了）列到最后一页底下 —— 看得见、能撤销 */
+    const keys = Object.keys(quotes)
+      .filter((k) => quoteListPage(quotePage(k), pageCount || 0) === page)
+      .sort((a, b) => (located[a]?.start ?? 0) - (located[b]?.start ?? 0));
+    if (!keys.length) return null;
+    return (
+      <div className="rv-quote-list">
+        {keys.map((k) => {
+          const m = quotes[k];
+          const glyph = QUOTE_GLYPH[m.kind];
+          const short = shortQuote(m.anchor.quote);
+          if (quoteOpen === k) {
+            return (
+              <React.Fragment key={k}>
+                {markBox(
+                  k,
+                  m.kind === 'insert' ? t('+ Add after "{quote}" on page {page}', { quote: short, page }) : t('💬 Change "{quote}" on page {page}', { quote: short, page }),
+                  m.kind === 'insert' ? t('What should be added after it?') : t('How should this text change?'),
+                  glyph,
+                  () => setQuoteOpen(null),
+                )}
+              </React.Fragment>
+            );
+          }
+          if (!quoteAlive(m, draftLive[k])) return null;
+          const status = quoteStatus(k);
+          const stale = status === 'gone';
+          const elsewhere = quotePage(k) !== page;
+          const said = m.kind === 'drop' ? t('Delete this passage') : String(draftLive[k] || '').trim().replace(/\s+/g, ' ');
+          const reopen = m.kind === 'drop' ? undefined : () => { closeBoxes(); setQuoteOpen(k); };
+          return (
+            <div key={k} className={`rt-brief-row rv-quote-row rv-quote-row-${m.kind}${stale ? ' stale' : ''}`}>
+              <span className="rt-hist-one">
+                <button
+                  type="button"
+                  className="rt-note-brief nopan nodrag"
+                  title={reopen ? t('Keep editing this mark') : t('Original text: {quote}', { quote: m.anchor.quote })}
+                  onClick={reopen}
+                >
+                  <span className="rt-note-brief-mark">{glyph}</span>
+                  {elsewhere && <span className="rv-quote-was">{t('(was page {n})', { n: quotePage(k) })}</span>}
+                  <span className="rv-quote-orig">「{short}」</span>
+                  <span className="rt-note-brief-text">{said}</span>
+                </button>
+                {stale && (
+                  <span className="rv-quote-stale" title={t('This text is no longer in the document (it was changed), so this mark will not be sent. Remove it, or select the text again.')}>
+                    {t('Original text changed')}
+                  </span>
+                )}
+                {status === 'pending' && (
+                  <span className="rv-quote-pending" title={t('Checking this text against the current version of the document; it is sent only once found')}>
+                    {t('Checking text…')}
+                  </span>
+                )}
+                {reopen && <button type="button" className="rt-hist-btn nopan nodrag" title={t('Edit this mark')} onClick={reopen}>✎</button>}
+                <button type="button" className="rt-hist-btn rt-hist-del nopan nodrag" title={t('Remove this mark')} onClick={() => removeQuote(k)}>✕</button>
+              </span>
+              {applyNote[k] && <div className="rt-note-applied">{applyNote[k]}</div>}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  /**
+   * 选中一段字时，选区旁边的**浮动小工具条**：💬 改这里、✕ 删掉这段、＋ 在这后面加。`position: fixed` 贴着选区
+   * （下面放不下就放上面）；按下时 `preventDefault` —— 不然一按下选区就没了，点到的时候已经不知道选的是哪段。
+   */
+  const quoteBar = quotable && quoteSel ? (() => {
+    const r = quoteSel.rect;
+    const h = 34;
+    const below = r.bottom + 6 + h < window.innerHeight;
+    const style: React.CSSProperties = {
+      top: Math.max(4, below ? r.bottom + 6 : r.top - 6 - h),
+      left: Math.max(8, Math.min(r.left, window.innerWidth - 300)),
+    };
+    return (
+      <div className="rv-quote-bar" role="toolbar" style={style} onMouseDown={(e) => e.preventDefault()}>
+        <button type="button" className="nopan nodrag" title={t('Comment on the selected text (marked now, submitted together)')} onClick={() => startQuote('revise')}>{t('💬 Change this')}</button>
+        <button type="button" className="nopan nodrag rv-quote-bar-drop" title={t('Mark the selected text for deletion (submitted together)')} onClick={() => startQuote('drop')}>{t('✕ Delete this')}</button>
+        <button type="button" className="nopan nodrag rv-quote-bar-insert" title={t('Add something after the selected text (marked now, submitted together)')} onClick={() => startQuote('insert')}>{t('+ Add after this')}</button>
+      </div>
+    );
+  })() : null;
+
+
   const pageToolRow = (page: number) => {
     if (!on) return null;
     const busy = jobs.filter((j) => j.line === page && j.kind !== 'note');
@@ -1623,6 +1833,7 @@ export const ReviewPane: React.FC<{
         )}
         {!open && markChip(String(page), '💬', () => openBox('comment', page))}
         {!adding && markChip(`+${page}`, '＋', () => openBox('insert', page))}
+        {quoteRows(page)}
         {submitHerePage(page, false) && submitRow}
         {open && markBox(String(page), t('💬 Revise the layout of page {page}', { page }), live ? t('How should the text / boxes on this page change?') : t('How should this page change? (sent to the session to do)'), '💬', () => setOpenAt(null))}
         {adding && markBox(`+${page}`, t('+ Add a page after page {page}', { page }), t('What should this page cover?'), '＋', () => setInsertAt(null))}
@@ -1782,6 +1993,7 @@ export const ReviewPane: React.FC<{
     marks.note.length ? t('{n} notes edits', { n: marks.note.length }) : '',
     marks.insert.length ? t('{n} additions', { n: marks.insert.length }) : '',
     marks.drops.length ? t('{n} deletions', { n: marks.drops.length }) : '',
+    marks.quoted.send.length ? t('{n} marks on the text', { n: marks.quoted.send.length }) : '',
     marks.whole ? t('whole-document comment') : '',
   ].filter(Boolean).join(t(', '));
   const wholeBox = (
@@ -1819,14 +2031,17 @@ export const ReviewPane: React.FC<{
   const latestMark = (() => {
     let best: { key: string; seq: number } | null = null;
     for (const [k, seq] of Object.entries(markOrder)) {
-      const alive = k.startsWith('drop:') ? !!dropped[Number(k.slice(5))] : !!String(draftLive[k] || '').trim();
+      const alive = parseQuoteKey(k) ? quoteAlive(quotes[k], draftLive[k])
+        : k.startsWith('drop:') ? !!dropped[Number(k.slice(5))] : !!String(draftLive[k] || '').trim();
       if (alive && (!best || seq > best.seq)) best = { key: k, seq };
     }
     if (!best) return null;
+    /* 对着原文的那条：提交那一行摆在它那一页底下 */
+    if (parseQuoteKey(best.key)) return { line: quotePage(best.key), note: false };
     const m = /^(\+|=|drop:|note:)?(\d+)$/.exec(best.key);
     return m ? { line: Number(m[2]), note: m[1] === 'note:' } : null;
   })();
-  const anyBoxOpen = openAt !== null || insertAt !== null || editAt !== null || noteOpenAt !== null;
+  const anyBoxOpen = openAt !== null || insertAt !== null || editAt !== null || noteOpenAt !== null || quoteOpen !== null;
   const submitRow = (
     <div className="rv-mark-submit">
       <span className="rv-review-count">{t('Marked: {summary}', { summary })}</span>
@@ -1899,6 +2114,16 @@ export const ReviewPane: React.FC<{
             /* 放大图里的讲稿区和右边那一格是同一个（入口在讲稿区顶上，不在底下） */
             zoomNoteFor={(page) => (showNotes ? noteCell(page, true) : null)}
             sideFor={showNotes ? (page) => noteCell(page) : undefined}
+            /* Word / PDF：能选字，选中一段出工具条；对着原文的标记画在页上（💬 黄、✕ 红删除线、＋ 绿插入符） */
+            quoteLayer={quotable ? {
+              marksFor: (page) => Object.keys(quotes).flatMap((k) => {
+                const hit = located[k];
+                if (!hit || hit.page !== page || !(quoteAlive(quotes[k], draftLive[k]) || quoteOpen === k)) return [];
+                return [{ key: k, kind: quotes[k].kind, start: hit.start, end: hit.end, active: quoteOpen === k }];
+              }),
+              onSelect: setQuoteSel,
+              onTexts: (texts, src) => { if (src === bytesRef.current) setPageTexts(texts); },
+            } : undefined}
             /* **在图上**留个痕迹 —— 有标记的页在图上角挂一个标记，点它直接展开那条 */
             overlayFor={(page) => {
               const said = draftOf(String(page)).trim();
@@ -1929,6 +2154,7 @@ export const ReviewPane: React.FC<{
             }}
           />
         </div>
+        {quoteBar}
         {on && wholeBox}
         {statusLine}
       </div>
