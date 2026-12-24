@@ -234,3 +234,31 @@ describe('512KB～2MB 的文件：预览只显示前 512KB，但按整份正文�
     assert.equal(beyond, 1);
   });
 });
+
+describe('逐处跳转：放大视图开着时在放大视图里定位', async () => {
+  const { zoomJumpPlan, centerScroll, isInView } = await import('../src/renderer/previewChanges.ts');
+
+  test('没开放大视图 → 在页列表里滚；开着 → 放大视图切到那一页、滚到那一处（不在当前页就翻过去）', () => {
+    assert.deepEqual(zoomJumpPlan(null, { page: 3, change: 1 }), { mode: 'list' });
+    assert.deepEqual(zoomJumpPlan(3, { page: 3, change: 1 }), { mode: 'zoom', page: 3, key: '3:1', switchPage: false });
+    assert.deepEqual(zoomJumpPlan(2, { page: 3, change: 0 }), { mode: 'zoom', page: 3, key: '3:0', switchPage: true });
+    assert.deepEqual(zoomJumpPlan(2, { page: 5, change: null }), { mode: 'zoom', page: 5, key: null, switchPage: true }, '退回页级的整页：翻过去、滚到页顶');
+  });
+
+  test('滚到可见区域中间：纵向居中；页比容器宽（放大之后）横向也居中', () => {
+    const host = { top: 100, left: 0, height: 600, width: 700 };
+    /* 标记在内容里 y = 1500（相对容器顶 1400 + 已滚 0）、x = 900 */
+    const el = { top: 1500, left: 900, height: 20, width: 40 };
+    const to = centerScroll(host, el, { top: 0, left: 0, clientHeight: 600, clientWidth: 700 });
+    assert.equal(to.top, 1400 - 300 + 10);
+    assert.equal(to.left, 900 - 350 + 20);
+    assert.deepEqual(centerScroll(host, { top: 120, left: 10, height: 10, width: 10 }, { top: 0, left: 0, clientHeight: 600, clientWidth: 700 }), { top: 0, left: 0 }, '不滚成负的');
+  });
+
+  test('已经整块看得见 → 自动跳不动', () => {
+    const host = { top: 0, left: 0, height: 600, width: 700 };
+    assert.equal(isInView(host, { top: 100, left: 100, height: 20, width: 40 }), true);
+    assert.equal(isInView(host, { top: 590, left: 100, height: 20, width: 40 }), false);
+    assert.equal(isInView(host, { top: 100, left: 690, height: 20, width: 40 }), false, '横向滚出去了也算看不见');
+  });
+});

@@ -11843,3 +11843,48 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .file-history-content { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px 14px; }
 .file-history-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--text-primary); }
 .file-history-overlay { display: flex; align-items: center; justify-content: center; }
+/*
+  PPT / PDF / Word：页内具体改了哪几个字（PdfMarksLayer）—— 叠在页 canvas 上，比例定位，缩略图和放大视图一样。
+  颜色和 Markdown 预览同一套主题变量：新增 --success（淡入）、修改 --warning（约 1.5 秒后渐隐成淡色底，一直留到下一次改动）、
+  删除 --error 细线（悬停看原文、点开展开）。页面本身是白底，淡色底在深浅主题下都看得清。
+*/
+/*
+  定位盒**和 canvas 一样大**（只是把它包住，不限宽）：标记按这个盒子的百分比定位，盒子比 canvas 窄 / 宽一点标记就偏。
+  放大视图点 ＋ 之后 canvas 比滚动容器宽，盒子跟着变宽、整体横向滚动 —— 不能加 max-width。
+*/
+.pv-pdf-box { position: relative; width: fit-content; }
+.pv-pdf-box > canvas { max-width: none; }
+.rv-zoom-body .pv-pdf-box { margin: 0 auto; }
+.pv-pdf-marks { position: absolute; inset: 0; pointer-events: none; }
+.pv-pdf-mark { position: absolute; border-radius: 2px; }
+.pv-pdf-mark.pv-add {
+  background-color: color-mix(in srgb, var(--success) 26%, transparent);
+  box-shadow: inset 2px 0 0 var(--success);
+  animation: pv-pdf-add .6s ease-out;
+}
+.pv-pdf-mark.pv-mod {
+  background-color: color-mix(in srgb, var(--warning) 22%, transparent);
+  animation: pv-pdf-mod 2.1s ease-out;
+}
+.pv-pdf-mark.pv-del {
+  height: 2px; margin-top: -1px; background: var(--error); pointer-events: auto; cursor: pointer;
+}
+/* 细线太细不好点：上下各放大一截命中区 */
+.pv-pdf-mark.pv-del::before { content: ''; position: absolute; left: 0; right: 0; top: -5px; bottom: -5px; }
+.pv-pdf-mark.current { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pv-pdf-del-pop {
+  position: absolute; top: 8px; left: 0; z-index: 3; min-width: 180px; max-width: 320px; max-height: 200px; overflow: auto;
+  border-radius: 6px; border: 1px solid var(--error); background: var(--bg-primary); color: var(--text-primary);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .25); text-align: left; cursor: auto;
+}
+.pv-pdf-del-pop pre { margin: 0; padding: 6px 8px; font-size: 11px; white-space: pre-wrap; word-break: break-word; color: var(--text-secondary); }
+@keyframes pv-pdf-add { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pv-pdf-mod {
+  0%, 70% { background-color: color-mix(in srgb, var(--warning) 55%, transparent); }
+  100% { background-color: color-mix(in srgb, var(--warning) 22%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pv-pdf-mark.pv-add, .pv-pdf-mark.pv-mod { animation: none; }
+}
+/* 放大视图顶栏里的「本次改了 N 处 ↑ ↓」（页列表上那一条被放大层盖住了） */
+.pv-zoom-nav { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; font-size: 11px; }

@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
-import { PrintBaseline, printAllPages } from '../previewChanges';
+import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex, centerScroll, isInView, zoomJumpPlan } from '../previewChanges';
+import { diffPageText, extractPageItems, type PdfMark, type PdfTextItem } from '../pdfTextDiff';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -14,13 +15,59 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 */
 (pdfjs as any).GlobalWorkerOptions.workerSrc = workerUrl;
 
+/**
+ * **一页里改了哪几个字** —— 叠在页 canvas 上的一层（不动 canvas 本身）。标记是占页宽 / 页高的比例，
+ * 缩略图和放大视图画多大都对得上（`pdfTextDiff.ts`）。新增绿底淡入、修改底色约 1.5 秒后渐隐成淡色底，
+ * 删除的地方一道红色细线，悬停看原文、点一下展开。下一次改动之前一直留着淡色底，方便事后看。
+ */
+const PdfMarksLayer: React.FC<{ marks: PdfMark[]; page: number; gen: number; current?: string | null }> = ({ marks, page, gen, current }) => {
+  const t = useT();
+  const [open, setOpen] = useState<number | null>(null);
+  return (
+    <div className="pv-pdf-marks" key={gen}>
+      {marks.map((m, i) => {
+        const key = `${page}:${m.change}`;
+        /* 逐处跳转找每一处的第一块（`data-pv-change`） */
+        const anchor = marks.findIndex((x) => x.change === m.change) === i ? key : undefined;
+        const style: React.CSSProperties = { left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, ...(m.kind === 'del' ? {} : { height: `${m.h * 100}%` }) };
+        const cls = `pv-pdf-mark pv-${m.kind}${current === key ? ' current' : ''}`;
+        if (m.kind === 'del') {
+          return (
+            <div
+              key={i}
+              className={cls}
+              style={style}
+              data-pv-change={anchor}
+              title={t('Deleted here: {text}', { text: m.original || '' })}
+              /* 点删除线 = 看原文，不是「点开这一页」 */
+              onClick={(e) => { e.stopPropagation(); setOpen((cur) => (cur === i ? null : i)); }}
+            >
+              {open === i && (
+                <div className="pv-pdf-del-pop" onClick={(e) => e.stopPropagation()}>
+                  <div className="pv-del-head">{t('Deleted text')}</div>
+                  <pre>{m.original}</pre>
+                </div>
+              )}
+            </div>
+          );
+        }
+        return <div key={i} className={cls} style={style} data-pv-change={anchor} title={m.original ? t('Was: {text}', { text: m.original }) : undefined} />;
+      })}
+    </div>
+  );
+};
+
 /** 一页 —— 自己画自己，进视口才画。 */
 const PdfPage: React.FC<{
   doc: any;
   index: number;
   /** CSS 宽度（不含 dpr）。变了就重画 —— canvas 是位图，拉伸会糊。 */
   width: number;
-}> = ({ doc, index, width }) => {
+  /** 这一页里改了哪几个字（没有 = 不叠标记层） */
+  marks?: PdfMark[];
+  markGen?: number;
+  current?: string | null;
+}> = ({ doc, index, width, marks, markGen = 0, current }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   /** 这一页按哪个 doc、多宽画过（换了 doc 或宽度变了要重画；null = 还没画）。判据见 `pdfPageNeedsDraw` */
@@ -112,12 +159,16 @@ const PdfPage: React.FC<{
 
   return (
     <>
-      <canvas
-        ref={ref}
-        className="rv-pdf-page"
-        /* CSS 尺寸按比例给：画之前用来占位，画完之后保证不被拉伸变形 */
-        style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
-      />
+      {/* canvas 外面包一层定位用的盒子：页内改动的标记叠在它上面（`PdfMarksLayer`） */}
+      <div className="pv-pdf-box">
+        <canvas
+          ref={ref}
+          className="rv-pdf-page"
+          /* CSS 尺寸按比例给：画之前用来占位，画完之后保证不被拉伸变形 */
+          style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
+        />
+        {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={index} gen={markGen} current={current} />}
+      </div>
       {pageWhy && (
         <p className="rv-pdf-page-why">{t('Couldn\'t render page {index}: {why}', { index, why: pageWhy })}</p>
       )}
@@ -162,10 +213,58 @@ const PdfZoom: React.FC<{
   noteArea?: React.ReactNode;
   onPage: (page: number) => void;
   onClose: () => void;
-}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose }) => {
+  /** 这一页里改了哪几个字 —— 放大看的时候也叠上同样的标记 */
+  marks?: PdfMark[];
+  markGen?: number;
+  /** 当前那一处（逐处跳转时描边） */
+  current?: string | null;
+  /**
+   * **把某一处滚到放大视图中间**（逐处跳转 / 自动跳到第一处，放大视图开着时走这里 —— 页列表被盖着，滚它看不见）。
+   * `page` 不是当前页时上层先翻页；这一页画好之后再滚（画之前 canvas 还没有尺寸，标记的位置不对）。`seq` 每次请求都变。
+   * `onlyIfHidden` = 自动跳：已经看得见就不动。
+   */
+  focus?: { page: number; key: string | null; seq: number; onlyIfHidden?: boolean } | null;
+  /** 用户在放大视图里动手（滚轮 / 按下 / 按键 / 触摸）—— 上层据此判断「正在看」，不自动跳 */
+  onUserInput?: () => void;
+  /** 放大视图顶栏里也放「本次改了 N 处 ↑ ↓」（页列表上那一条被放大层盖住了） */
+  changeNav?: React.ReactNode;
+}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose, marks, markGen = 0, current, focus, onUserInput, changeNav }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
+  /** 这一页（这个缩放）画好了没有 —— 没画好之前不滚（标记跟着 canvas 的尺寸走） */
+  const renderedRef = useRef(false);
+  const focusRef = useRef(focus);
+  focusRef.current = focus;
+  /** 已经处理过的定位请求（同一个请求只滚一次） */
+  const focusDoneRef = useRef(0);
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const applyFocus = () => {
+    const f = focusRef.current;
+    const box = boxRef.current;
+    if (!f || !box || f.seq === focusDoneRef.current || f.page !== pageRef.current || !renderedRef.current) return;
+    focusDoneRef.current = f.seq;
+    const reduce = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (f.key === null) { box.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' }); return; }
+    const el = box.querySelector(`[data-pv-change="${f.key}"]`) as HTMLElement | null;
+    if (!el) return;
+    const hostRect = box.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    if (f.onlyIfHidden && isInView(hostRect, r)) return;
+    const to = centerScroll(hostRect, r, { top: box.scrollTop, left: box.scrollLeft, clientHeight: box.clientHeight, clientWidth: box.clientWidth });
+    box.scrollTo({ ...to, behavior: reduce ? 'auto' : 'smooth' });
+  };
+  /* 新的定位请求：这一页已经画好就当场滚（下一帧，等标记层排完版）；没画好的等画完（见下面的 render） */
+  useEffect(() => { requestAnimationFrame(applyFocus); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [focus?.seq]);
+  /* 用户在放大视图里动手的时间（滚、拖滚动条、按键、触摸）—— 交给上层判断「正在看」 */
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box || !onUserInput) return;
+    const evs = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
+    for (const ev of evs) box.addEventListener(ev, onUserInput, { capture: true, passive: true });
+    return () => { for (const ev of evs) box.removeEventListener(ev, onUserInput, true); };
+  }, [onUserInput]);
   /** 1 = 适应容器宽度。 */
   const [zoom, setZoom] = useState(1);
   const [why, setWhy] = useState<string | null>(null);
@@ -207,6 +306,7 @@ const PdfZoom: React.FC<{
     if (!canvas || !box) return;
     let cancelled = false;
     let task: any = null;
+    renderedRef.current = false;
     void (async () => {
       try {
         setWhy(null);
@@ -225,12 +325,17 @@ const PdfZoom: React.FC<{
         if (!ctx) return;
         task = p.render({ canvasContext: ctx, viewport });
         await task.promise;
+        if (cancelled) return;
+        /* 画好了：有等着的定位请求（翻页过来找那一处）就现在滚 */
+        renderedRef.current = true;
+        requestAnimationFrame(applyFocus);
       } catch (err: any) {
         const msg = String(err?.message || err);
         if (!cancelled && !/cancel/i.test(msg)) setWhy(msg.slice(0, 160));
       }
     })();
     return () => { cancelled = true; try { task?.cancel?.(); } catch {} };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc, page, zoom]);
 
   return (
@@ -240,6 +345,7 @@ const PdfZoom: React.FC<{
         <button type="button" className="btn" disabled={page <= 1} onClick={() => onPage(page - 1)} title={t('Previous page (←)')}>‹</button>
         <span className="rv-zoom-at">{t('Page {page} / {pages}', { page, pages })}</span>
         <button type="button" className="btn" disabled={page >= pages} onClick={() => onPage(page + 1)} title={t('Next page (→)')}>›</button>
+        {changeNav}
         <span className="rv-zoom-gap" />
         <button type="button" className="btn" onClick={() => setZoom((z) => Math.max(0.5, z / 1.25))} title={t('Zoom out (-)')}>－</button>
         <span className="rv-zoom-at">{Math.round(zoom * 100)}%</span>
@@ -255,7 +361,10 @@ const PdfZoom: React.FC<{
       {/* 放大之后要能滚着看 —— 不给滚动容器的话超出的部分根本到不了 */}
       <div className="rv-zoom-body" ref={boxRef} onClick={(e) => e.stopPropagation()}>
         {why && <p className="rv-review-why">{t('Couldn\'t render: {why}', { why })}</p>}
-        <canvas ref={ref} className="rv-zoom-page" />
+        <div className="pv-pdf-box">
+          <canvas ref={ref} className="rv-zoom-page" />
+          {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={page} gen={markGen} current={current} />}
+        </div>
         {/*
           备注跟着一起显示 —— 放大一页通常正是为了对着它读讲稿。只显示不编辑：
           编辑的入口在后面那一行里，两处都能改会让"我刚写的那条在哪"变成一个问题。
@@ -318,6 +427,78 @@ const lastZoom = new Map<string, number>();
 const PRINT_WIDTH = 96;
 /** 每画这么多页歇一下，把主线程让给滚动和看得见的页 —— 长文档的每一页都比，只是分批在后台算 */
 const PRINT_BATCH = 20;
+
+/**
+ * 一页的文字项（pdf.js `getTextContent`，换到 scale = 1 的页面坐标，y 向下）+ 这一页多大。取不到（扫描件出错、页没了）给 null。
+ */
+let measureCanvas: CanvasRenderingContext2D | null | undefined;
+function measureCtx(): CanvasRenderingContext2D | null {
+  if (measureCanvas === undefined) {
+    try { measureCanvas = document.createElement('canvas').getContext('2d'); } catch { measureCanvas = null; }
+  }
+  return measureCanvas;
+}
+/**
+ * 一页的文字项 + 这一页多大。取不到（扫描件出错、页没了）给 null；**文字项太多**给 `tooMany` —— 在 getTextContent 之后、
+ * 任何坐标换算 / 拆字 / 量字形宽度之前就退回（`extractPageItems`），允许处理的页分批转换、批间让出主线程。
+ */
+async function pageTextOf(doc: any, n: number): Promise<{ items: PdfTextItem[]; width: number; height: number } | { tooMany: true } | null> {
+  try {
+    const page = await doc.getPage(n);
+    const vp = page.getViewport({ scale: 1 });
+    const tc = await page.getTextContent();
+    const Util = (pdfjs as any).Util;
+    const styles = tc?.styles || {};
+    /* 每个字的字形宽度（用这一项字体的 family 在 canvas 上量）—— 标「改了哪几个字」时框落在那几个字上，不按平分偏开 */
+    const ctx = measureCtx();
+    const widths = new Map<string, number>();   // 「字体|字」→ 宽度：同一页同一字体的字只量一次
+    const res = await extractPageItems(tc?.items || [], {
+      transform: (m) => Util.transform(vp.transform, m),
+      measure: (font, str) => {
+        if (!ctx) return null;
+        const family = (font && styles[font]?.fontFamily) || 'sans-serif';
+        ctx.font = `100px ${family}`;
+        return Array.from(str).map((ch) => {
+          const k = `${family}|${ch}`;
+          let w = widths.get(k);
+          if (w === undefined) { w = ctx.measureText(ch).width; widths.set(k, w); }
+          return w;
+        });
+      },
+      pause: () => new Promise((resolve) => setTimeout(resolve, 0)),
+    });
+    if (res.tooMany) return { tooMany: true };
+    return { items: res.items, width: vp.width, height: vp.height };
+  } catch { return null; }
+}
+
+/**
+ * **变了的那几页逐字比**（只比指纹变了的页）：新旧两版同一页各取文字项比（`diffPageText`）；整页新加的页拿空的旧版比
+ * （整页都标新增）。取不到文字 / 没有文字 / 文字项太多 / 文字没变（只是图变了）→ 这一页退回页级。
+ * 每比几页歇一下，长文档不卡界面。`stop()` 为真（组件卸了）就放弃。
+ */
+async function compareChangedPages(
+  oldDoc: any, newDoc: any, pairs: Array<{ page: number; old: number | null }>, stop: () => boolean,
+): Promise<{ byPage: Record<number, PdfMark[]>; textPages: Record<number, number>; fallback: number[] } | null> {
+  const byPage: Record<number, PdfMark[]> = {};
+  const textPages: Record<number, number> = {};
+  const fallback: number[] = [];
+  for (let i = 0; i < pairs.length; i += 1) {
+    if (stop()) return null;
+    const { page, old } = pairs[i];
+    const now = await pageTextOf(newDoc, page);
+    /* 新版这一页文字项太多 / 取不到：不再去取旧版，直接退回页级 */
+    const was = !now || 'tooMany' in now ? null
+      : old === null ? { items: [] as PdfTextItem[] } : oldDoc ? await pageTextOf(oldDoc, old) : null;
+    const res = now && !('tooMany' in now) && !(was && 'tooMany' in was)
+      ? diffPageText(was && 'items' in was ? was.items : null, now.items, now)
+      : null;
+    if (res && !res.fallback && res.changes > 0) { byPage[page] = res.marks; textPages[page] = res.changes; }
+    else fallback.push(page);
+    if (i % 4 === 3) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return { byPage, textPages, fallback };
+}
 
 /**
  * **每一页的指纹** —— 文件被改过之后标出「变了的页」用（PPT / PDF 做不到逐字定位）。
@@ -454,8 +635,32 @@ export const PdfView: React.FC<{
   const [why, setWhy] = useState<string | null>(null);
   /** 当前这份文档每一页的指纹（`pagePrints`）—— 下一份进来时和它比，标出变了的页；还没算完是 null（不比） */
   const baselineRef = useRef(new PrintBaseline());
-  /** 这次变了的页（页号从 1 起）+ 少了几页；`open` = 顶部条开着。下一次改动时整个换掉 */
+  /** 退回页级的那几页（取不到文字 / 只是图变了 …）：闪一下 + 角标。下一次改动时整个换掉 */
   const [pageChanges, setPageChanges] = useState<{ changed: number[]; removed: number; gen: number; open: boolean } | null>(null);
+  /**
+   * **这一次改了哪几处**（页内逐字 + 退回页级的整页）：顶部条「本次改了 N 处（第 x、y 页）↑ ↓」、页上的标记层都看它。
+   * 下一次改动之前一直留着（✕ 只收起顶部条）。`held` = 用户正在看 / 选字 / 写字，没自动跳过去。
+   */
+  const [textChanges, setTextChanges] = useState<{
+    gen: number; byPage: Record<number, PdfMark[]>; list: Array<{ page: number; change: number | null }>;
+    pages: number[]; removed: number; open: boolean; held: boolean;
+  } | null>(null);
+  const [changeIdx, setChangeIdx] = useState(-1);
+  /**
+   * **指纹基准对应的那份文档** —— 逐字比要拿旧版同一页的文字，所以它在下一份比完之前不销毁（换文档时只销毁不是基准的那份）。
+   * 和 `PrintBaseline` 的基准同步换：哪份文档的指纹成了基准，它就是这一份。
+   */
+  const baseDocRef = useRef<any>(null);
+  /** 第几次换文档（比较结果回来时只认最新的那次） */
+  const loadSeqRef = useRef(0);
+  /** 用户最近一次在页列表里动手（滚轮 / 按下 / 按键 / 触摸）的时间 —— 刚动过就不自动跳 */
+  const lastInputRef = useRef(0);
+  const mountedRef = useRef(true);
+  /* 卸载时把留着当基准的那份也销毁 */
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; try { baseDocRef.current?.destroy?.(); } catch {} baseDocRef.current = null; };
+  }, []);
   /**
    * 每页按多宽画 —— **canvas 是位图，容器变宽它不会自己变**。
    *
@@ -501,9 +706,11 @@ export const PdfView: React.FC<{
       不拷的话切走再切回来（同一份 state）第二次就是 0 字节，而症状又是"什么都没画"。
     */
     const task = (pdfjs as any).getDocument({ data: bytes.slice() });
+    let loaded: any = null;
     void (async () => {
       try {
         const d = await task.promise;
+        loaded = d;
         if (cancelled) return;
         setDoc(d);
         setPages(d.numPages);
@@ -514,11 +721,33 @@ export const PdfView: React.FC<{
           这一份作废、基准不动，下一份照样和它比；第一次打开没得比。
         */
         const job = baselineRef.current.start();
+        const seq = ++loadSeqRef.current;
         void pagePrints(d, () => cancelled).then((prints) => {
           if (cancelled || !prints) return;
           const diff = baselineRef.current.finish(job, prints);
-          if (!diff) return;
-          setPageChanges(diff.changed.length || diff.removed ? { ...diff, gen: Date.now(), open: true } : null);
+          if (seq !== loadSeqRef.current) return;
+          /* 这份的指纹成了基准：文档也换成这份（旧的那份比完页内文字再销毁） */
+          const oldDoc = baseDocRef.current;
+          baseDocRef.current = d;
+          if (!diff) { if (oldDoc && oldDoc !== d) { try { oldDoc.destroy?.(); } catch {} } return; }
+          if (!diff.changed.length && !diff.removed) {
+            setPageChanges(null); setTextChanges(null);
+            if (oldDoc && oldDoc !== d) { try { oldDoc.destroy?.(); } catch {} }
+            return;
+          }
+          /*
+            **页内具体改了哪几个字**（2026-12-24：「不能只标页」）：只对指纹变了的页取文字逐字比。
+            不跟着换文档取消 —— 比的是两份已经到手的文档；结果回来时不是最新那次就丢掉。
+          */
+          void compareChangedPages(oldDoc, d, pagePairs(job.before, prints), () => !mountedRef.current).then((res) => {
+            if (oldDoc && oldDoc !== d && oldDoc !== baseDocRef.current) { try { oldDoc.destroy?.(); } catch {} }
+            if (!res || seq !== loadSeqRef.current) return;
+            const gen = Date.now();
+            const { list, pages } = pdfChangeList(res.textPages, res.fallback);
+            setPageChanges(res.fallback.length || diff.removed ? { changed: res.fallback, removed: diff.removed, gen, open: false } : null);
+            setTextChanges({ gen, byPage: res.byPage, list, pages, removed: diff.removed, open: true, held: false });
+            setChangeIdx(-1);
+          });
         });
         /*
           放大的那一页跟着留下来，但要**夹住** —— 结构改动可以让页数变少（提交那条路允许加页删页），
@@ -533,7 +762,11 @@ export const PdfView: React.FC<{
     })();
     return () => {
       cancelled = true;
-      /* 取消解析，否则切走之后 worker 还在啃一份没人要的文档 */
+      /*
+        取消解析，否则切走之后 worker 还在啃一份没人要的文档。**指纹基准对应的那份不销毁** —— 下一份进来时要拿它的文字逐字比
+        （它在下一份比完之后销毁，见上面）。
+      */
+      if (loaded && loaded === baseDocRef.current) return;
       try { task.destroy?.(); } catch {}
     };
   }, [bytes, onPages]);
@@ -574,29 +807,109 @@ export const PdfView: React.FC<{
     return () => ro.disconnect();
   }, [pages]);
 
-  /** 顶部条上点页号：把那一页滚到这一列的顶上 */
-  const jumpToPage = (page: number) => {
+  /**
+   * 放大视图开着时的定位请求（`PdfZoom` 的 `focus`）—— 逐处跳转 / 自动跳到第一处都走它：放大层盖着页列表，滚页列表用户看不见。
+   */
+  const [zoomFocus, setZoomFocus] = useState<{ page: number; key: string | null; seq: number; onlyIfHidden?: boolean } | null>(null);
+  const focusSeqRef = useRef(0);
+  const noteUserInput = useCallback(() => { lastInputRef.current = Date.now(); }, []);
+  /** 把第 i 处滚到可见区域的中间：放大视图开着 → 在放大视图里（不在当前页就翻过去）；否则在页列表里（退回页级的整页就是那一页） */
+  const jumpToChange = (i: number, onlyIfHidden = false) => {
     const host = hostRef.current;
-    const row = host?.children[page - 1] as HTMLElement | undefined;
-    if (!host || !row) return;
+    const item = textChanges?.list[i];
+    if (!item) return;
+    const plan = zoomJumpPlan(zoomAt, item);
+    if (plan.mode === 'zoom') {
+      if (plan.switchPage) setZoomAt(plan.page);
+      setZoomFocus({ page: plan.page, key: plan.key, seq: ++focusSeqRef.current, onlyIfHidden: onlyIfHidden && !plan.switchPage });
+      return;
+    }
+    if (!host) return;
+    const el = (item.change === null
+      ? host.children[item.page - 1]
+      : host.querySelector(`[data-pv-change="${item.page}:${item.change}"]`)) as HTMLElement | null;
+    if (!el) return;
+    const hostRect = host.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    /* 自动跳：已经在看得见的地方就不动 */
+    if (onlyIfHidden && r.top >= hostRect.top && r.bottom <= hostRect.bottom) return;
+    const top = item.change === null
+      ? r.top - hostRect.top + host.scrollTop - 6
+      : r.top - hostRect.top + host.scrollTop - host.clientHeight / 2 + r.height / 2;
     const reduce = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    host.scrollTo({ top: Math.max(0, row.offsetTop - host.offsetTop - 6), behavior: reduce ? 'auto' : 'smooth' });
+    host.scrollTo({ top: Math.max(0, top), behavior: reduce ? 'auto' : 'smooth' });
   };
+  const go = (dir: 1 | -1) => {
+    const next = stepIndex(changeIdx, textChanges?.list.length || 0, dir);
+    if (next < 0) return;
+    setChangeIdx(next);
+    setTextChanges((c) => (c ? { ...c, held: false } : c));
+    jumpToChange(next);
+  };
+  /* 用户在页列表里动手的时间（点顶部条上的按钮不算） */
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const onInput = () => { lastInputRef.current = Date.now(); };
+    const evs = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
+    for (const ev of evs) host.addEventListener(ev, onInput, { capture: true, passive: true });
+    return () => { for (const ev of evs) host.removeEventListener(ev, onInput, true); };
+  }, [doc]);
+  /*
+    **新的一批改动到了：自动滚到第一处**（规则和 Markdown 预览一样）—— 用户正在滚 / 选字 / 写批注时不跳，只在顶部条上说一声。
+    隔两帧再滚：标记层刚挂上，位置要等它排完版。
+  */
+  useEffect(() => {
+    if (!textChanges || !textChanges.list.length) return;
+    const host = hostRef.current;
+    const panel = host?.closest('.workspace-file-panel');
+    const sel = window.getSelection();
+    const hasSelection = !!sel && !sel.isCollapsed && !!sel.anchorNode && !!panel?.contains(sel.anchorNode);
+    const active = document.activeElement as HTMLElement | null;
+    const editing = !!active && !!panel?.contains(active) && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable);
+    if (!shouldAutoJump({ now: Date.now(), lastUserInputAt: lastInputRef.current, hasSelection, editing })) {
+      setTextChanges((c) => (c && c.gen === textChanges.gen ? { ...c, held: true } : c));
+      return;
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!mountedRef.current) return;
+      setChangeIdx(0);
+      jumpToChange(0, true);
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [textChanges?.gen]);
   const changedSet = new Set(pageChanges?.changed || []);
+  const currentKey = (() => {
+    const it = changeIdx >= 0 ? textChanges?.list[changeIdx] : undefined;
+    return it && it.change !== null ? `${it.page}:${it.change}` : null;
+  })();
+  /* 放大视图顶栏里的「本次改了 N 处 ↑ ↓」—— 和页列表上那一条同一套逐处跳转 */
+  const zoomNav = textChanges && textChanges.list.length > 0 ? (
+    <span className="pv-zoom-nav">
+      <span className="pv-change-text">{t('Changed {n} places this time', { n: textChanges.list.length })}</span>
+      {changeIdx >= 0 && textChanges.list.length > 1 && <span className="pv-change-pos">{changeIdx + 1}/{textChanges.list.length}</span>}
+      {/* 在放大视图里浏览时没自动跳过去：这句要在看得见的地方说（页列表上那一条被盖住了） */}
+      {textChanges.held && <span className="pv-change-held">{t('You were reading, so the view did not jump')}</span>}
+      <button type="button" className="btn" title={t('Previous change')} onClick={() => go(-1)}>↑</button>
+      <button type="button" className="btn" title={t('Next change')} onClick={() => go(1)}>↓</button>
+    </span>
+  ) : null;
 
   return (
     <div className="rv-pdf">
-      {pageChanges?.open && (
+      {/* 「本次改了 N 处（第 x、y 页）↑ ↓」—— 页内逐字的每一处 + 退回页级的整页各算一处；↑ ↓ 逐处跳到可见区域中间 */}
+      {textChanges?.open && (textChanges.list.length > 0 || textChanges.removed > 0) && (
         <div className="pv-change-bar pv-page-bar" role="status">
           <span className="pv-change-text">
-            {pageChanges.changed.length ? t('Changed pages this time:') : t('Pages changed this time')}
+            {textChanges.list.length ? t('Changed {n} places this time', { n: textChanges.list.length }) : t('Pages changed this time')}
           </span>
-          {/* 变了的页全列出来（多了这一条自己滚，见 .pv-page-bar），一页不省略 */}
-          {pageChanges.changed.map((p) => (
-            <button key={p} type="button" className="pv-change-btn" title={t('Go to page {n}', { n: p })} onClick={() => jumpToPage(p)}>{p}</button>
-          ))}
-          {pageChanges.removed > 0 && <span className="pv-change-held">{t('{n} pages fewer', { n: pageChanges.removed })}</span>}
-          <button type="button" className="pv-change-btn" title={t('Hide')} onClick={() => setPageChanges((c) => (c ? { ...c, open: false } : c))}>✕</button>
+          {textChanges.pages.length > 0 && <span className="pv-change-pos">{t('(page {pages})', { pages: textChanges.pages.join('、') })}</span>}
+          {changeIdx >= 0 && textChanges.list.length > 1 && <span className="pv-change-pos">{changeIdx + 1}/{textChanges.list.length}</span>}
+          {textChanges.removed > 0 && <span className="pv-change-held">{t('{n} pages fewer', { n: textChanges.removed })}</span>}
+          {textChanges.held && <span className="pv-change-held">{t('You were reading, so the view did not jump')}</span>}
+          <button type="button" className="pv-change-btn" title={t('Previous change')} onClick={() => go(-1)} disabled={!textChanges.list.length}>↑</button>
+          <button type="button" className="pv-change-btn" title={t('Next change')} onClick={() => go(1)} disabled={!textChanges.list.length}>↓</button>
+          <button type="button" className="pv-change-btn" title={t('Hide')} onClick={() => setTextChanges((c) => (c ? { ...c, open: false } : c))}>✕</button>
         </div>
       )}
       {why && <p className="rv-review-why">{why}</p>}
@@ -627,7 +940,7 @@ export const PdfView: React.FC<{
               onClick={() => setZoomAt(i + 1)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setZoomAt(i + 1); } }}
             >
-              <PdfPage doc={doc} index={i + 1} width={width} />
+              <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey} />
               {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/*
@@ -679,6 +992,12 @@ export const PdfView: React.FC<{
           noteArea={zoomNoteFor?.(zoomAt)}
           onPage={setZoomAt}
           onClose={() => setZoomAt(null)}
+          marks={textChanges?.byPage[zoomAt]}
+          markGen={textChanges?.gen}
+          current={currentKey}
+          focus={zoomFocus}
+          onUserInput={noteUserInput}
+          changeNav={zoomNav}
         />
       )}
     </div>

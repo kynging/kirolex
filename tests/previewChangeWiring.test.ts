@@ -131,10 +131,13 @@ describe('渲染端：怎么处理', () => {
     assert.equal(uses, 4, '只出现在 props 类型（含注释）、解构和那一处包装里');
   });
 
-  test('deck / PDF：标出变了的页 + 顶部条列页号', () => {
+  test('deck / PDF：页指纹先筛出变了的页；退回页级的页照旧角标；顶部条「本次改了 N 处（第 x、y 页）↑ ↓」逐处跳', () => {
     assert.match(PDF, /const diff = baselineRef\.current\.finish\(job, prints\);/);
     assert.match(PDF, /className="pv-page-badge"/);
-    assert.match(PDF, /onClick=\{\(\) => jumpToPage\(p\)\}/);
+    assert.match(PDF, /t\('Changed \{n\} places this time', \{ n: textChanges\.list\.length \}\)/);
+    assert.match(PDF, /t\('\(page \{pages\}\)', \{ pages: textChanges\.pages\.join\('、'\) \}\)/);
+    assert.match(PDF, /onClick=\{\(\) => go\(-1\)\}/);
+    assert.match(PDF, /onClick=\{\(\) => go\(1\)\}/);
   });
 
   test('减少动态效果：不做淡入 / 渐隐动画', () => {
@@ -174,11 +177,35 @@ describe('预览栏顶上没有「⟳ 刷新」按钮（文件变了就实时更
   });
 });
 
-test('deck 页指纹：不设页数上限，走分批的 printAllPages；顶部条列出全部变了的页', () => {
+test('deck 页指纹：不设页数上限，走分批的 printAllPages；顶部条列出全部变了的页（一页不省略）', () => {
   assert.doesNotMatch(PDF, /PRINT_MAX_PAGES|Math\.min\(Number\(doc\?\.numPages\)/);
   assert.match(PDF, /return printAllPages\(Number\(doc\?\.numPages\) \|\| 0,/);
-  assert.match(PDF, /\{pageChanges\.changed\.map\(\(p\) => \(/);
-  assert.doesNotMatch(PDF, /changed\.slice\(0, 40\)/);
+  assert.doesNotMatch(PDF, /\.slice\(0, 40\)/);
+});
+
+describe('页内逐字标注（2026-12-24）', () => {
+  test('只对指纹变了的页取文字比（pagePairs），比完才销毁旧文档；基准那份换文档时不销毁', () => {
+    assert.match(PDF, /void compareChangedPages\(oldDoc, d, pagePairs\(job\.before, prints\), \(\) => !mountedRef\.current\)/);
+    assert.match(PDF, /if \(loaded && loaded === baseDocRef\.current\) return;\n\s*try \{ task\.destroy\?\.\(\); \} catch \{\}/);
+    assert.match(PDF, /diffPageText\(was && 'items' in was \? was\.items : null, now\.items, now\)/);
+    assert.match(PDF, /if \(res && !res\.fallback && res\.changes > 0\) \{ byPage\[page\] = res\.marks; textPages\[page\] = res\.changes; \}\n\s*else fallback\.push\(page\);/);
+    assert.match(PDF, /if \(i % 4 === 3\) await new Promise\(\(resolve\) => setTimeout\(resolve, 0\)\);/);
+  });
+
+  test('标记层叠在页 canvas 上（缩略图和放大视图都有），不动 canvas', () => {
+    assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{width\} marks=\{textChanges\?\.byPage\[i \+ 1\]\}/);
+    assert.match(PDF, /marks=\{textChanges\?\.byPage\[zoomAt\]\}/);
+    assert.equal(PDF.split('<PdfMarksLayer ').length - 1, 2);
+  });
+
+  test('自动跳到第一处：用户正在滚 / 选字 / 写批注时不跳（shouldAutoJump），只在顶部条上说', () => {
+    assert.match(PDF, /if \(!shouldAutoJump\(\{ now: Date\.now\(\), lastUserInputAt: lastInputRef\.current, hasSelection, editing \}\)\) \{/);
+    assert.match(PDF, /jumpToChange\(0, true\);/);
+  });
+
+  test('减少动态效果：只高亮不动画', () => {
+    assert.match(CSS, /@media \(prefers-reduced-motion: reduce\) \{\n\s*\.pv-pdf-mark\.pv-add, \.pv-pdf-mark\.pv-mod \{ animation: none; \}/);
+  });
 });
 
 test('deck 指纹：用 PrintBaseline 保留最近一份完整指纹作基准，不在开始算新版时清空', () => {
@@ -258,5 +285,60 @@ describe('512KB～2MB 的文件：真正读进来、真正拿去比的那一条�
     assert.match(layer, /diffForPreview\(prev\.text, basis\)/);
     assert.match(layer, /for \(const h of splitShown\(batch\.diff\.hunks, text\)\.visible\) \{/);
     assert.match(layer, /\{beyond > 0 && <span className="pv-change-held">\{t\('\{n\} of them are past the truncated preview/);
+  });
+});
+
+test('页内标记的定位盒和 canvas 一样大：不限宽（放大视图 ＋ 之后 canvas 比容器宽，盒子跟着变宽，标记才对得上字）', () => {
+  const rule = /\.pv-pdf-box \{[^}]*\}/.exec(CSS)?.[0] || '';
+  assert.match(rule, /position: relative;/);
+  assert.match(rule, /width: fit-content;/);
+  assert.doesNotMatch(rule, /max-width/, rule);
+  assert.match(CSS, /\.pv-pdf-box > canvas \{ max-width: none; \}/);
+});
+
+describe('放大视图开着时：逐处跳转 / 自动跳到第一处都在放大视图里', () => {
+  test('跳转先问 zoomJumpPlan：放大视图开着就翻到那一页、交给 PdfZoom 滚（不滚被盖住的页列表）', () => {
+    const fn = PDF.slice(PDF.indexOf('const jumpToChange = (i: number, onlyIfHidden = false) => {'));
+    const body = fn.slice(0, fn.indexOf('\n  };\n'));
+    assert.match(body, /const plan = zoomJumpPlan\(zoomAt, item\);\n\s*if \(plan\.mode === 'zoom'\) \{\n\s*if \(plan\.switchPage\) setZoomAt\(plan\.page\);\n\s*setZoomFocus\(\{ page: plan\.page, key: plan\.key, seq: \+\+focusSeqRef\.current, onlyIfHidden: onlyIfHidden && !plan\.switchPage \}\);\n\s*return;/);
+    assert.match(PDF, /focus=\{zoomFocus\}/);
+  });
+
+  test('PdfZoom：这一页画好之后才滚（翻页过来找那一处），滚到放大视图中间；已经看得见的自动跳不动', () => {
+    assert.match(PDF, /renderedRef\.current = true;\n\s*requestAnimationFrame\(applyFocus\);/);
+    assert.match(PDF, /if \(f\.onlyIfHidden && isInView\(hostRect, r\)\) return;/);
+    assert.match(PDF, /const to = centerScroll\(hostRect, r, \{ top: box\.scrollTop, left: box\.scrollLeft, clientHeight: box\.clientHeight, clientWidth: box\.clientWidth \}\);/);
+  });
+
+  test('放大视图里的滚动 / 点击也算「正在看」：不自动跳；放大视图顶栏里也有 ↑ ↓', () => {
+    assert.match(PDF, /for \(const ev of evs\) box\.addEventListener\(ev, onUserInput, \{ capture: true, passive: true \}\);/);
+    assert.match(PDF, /onUserInput=\{noteUserInput\}/);
+    assert.match(PDF, /const noteUserInput = useCallback\(\(\) => \{ lastInputRef\.current = Date\.now\(\); \}, \[\]\);/);
+    assert.match(PDF, /changeNav=\{zoomNav\}/);
+    assert.match(PDF, /current=\{currentKey\}\n\s*focus=\{zoomFocus\}/);
+  });
+});
+
+
+describe('大页的性能保护走在实际取字路径上', () => {
+  test('pageTextOf 把 getTextContent 的原始项交给 extractPageItems（先数、超限直接退回，再分批转换 / 量宽度）', () => {
+    const fn = PDF.slice(PDF.indexOf('async function pageTextOf('));
+    const body = fn.slice(0, fn.indexOf('\n}\n'));
+    assert.match(body, /const res = await extractPageItems\(tc\?\.items \|\| \[\], \{/);
+    assert.match(body, /pause: \(\) => new Promise\(\(resolve\) => setTimeout\(resolve, 0\)\),/);
+    assert.match(body, /if \(res\.tooMany\) return \{ tooMany: true \};/);
+    /* 换算、量宽度都只在 extractPageItems 的回调里，没有绕过它先把全部项转换一遍 */
+    assert.doesNotMatch(body, /\(tc\?\.items \|\| \[\]\)\.map\(/);
+    assert.doesNotMatch(body, /toTextItems\(/);
+  });
+
+  test('新版这一页太多 / 取不到：不再取旧版，直接退回页级', () => {
+    assert.match(PDF, /const was = !now \|\| 'tooMany' in now \? null/);
+  });
+
+  test('放大视图顶栏里也显示「你正在浏览，没有自动跳过去」', () => {
+    const at = PDF.indexOf('const zoomNav = ');
+    const nav = PDF.slice(at, PDF.indexOf(') : null;', at));
+    assert.match(nav, /\{textChanges\.held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
   });
 });
