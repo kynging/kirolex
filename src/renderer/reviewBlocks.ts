@@ -1,3 +1,4 @@
+import { locateQuote, quotePromptLine, type QuoteMark } from './pdfQuote.ts';
 /**
  * 逐块反馈的块模型和**提交契约** —— PURE。
  *
@@ -641,4 +642,172 @@ export function createSubmitGate(): { readonly busy: boolean; run: <T>(job: () =
 export function submitFromBox(submit: () => boolean | Promise<boolean>): false {
   void Promise.resolve(submit()).catch(() => {});
   return false;
+}
+
+/*
+  ── Word 预览「实时改」（2026-12-24：「word 做成实时更改，不再弄什么提交按钮」）──
+  每一条意见确认就单独交给打开这份文件的会话、排进这份文件的串行队列；KiroLex 改不了 .docx，是会话自己改原文件。
+  一条改没改成：这一轮结束后看**文件在这一轮里变没变**，加上回复末尾那行带编号的记号（见 `wordLivePrompt`）。PURE。
+*/
+
+/** 实时改的那几种（Word 类）。PPT / PDF / 文本 / Markdown 照旧先标记、一起提交。 */
+export const WORD_LIVE_RE = /\.(docx|doc|odt|rtf)$/i;
+
+/** 这一条的编号 —— 回复末尾那行记号带着它，认得出是不是这一条的结果。 */
+export function newWordLiveTag(): string {
+  return `kx${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/** 交给会话的那句话：哪个文件、这一处（`line` = 「· 第 N 页，原文「…」：…」那一行）、怎么改、改完回什么。 */
+export function wordLivePrompt(o: { path: string; line: string; tag: string }): string {
+  return [
+    `请改「${o.path}」里的这一处（只改这一处、别处不动；直接在原文件上改并保存，不要另存一份，文件名不加版本号）：`,
+    o.line,
+    `改完在回复最后单独写一行「已改好 #${o.tag}」；改不了就别动文件，写一行「没改成 #${o.tag}：原因」。`,
+  ].join('\n');
+}
+
+/**
+ * 这一轮结束后判这一条：回复里有「没改成 #编号」→ 没改成（带原因）；否则文件在这一轮里变了 → 改好了；
+ * 说改好了文件却没变（多半改到了别的文件 / 另存了一份）→ `claimed`；什么都没有 → `unchanged`。
+ */
+export function wordLiveOutcome(o: { changed: boolean; reply: string; tag: string }):
+  { ok: true } | { ok: false; code: 'cannot'; reason: string } | { ok: false; code: 'claimed' | 'unchanged' } {
+  const esc = o.tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = new RegExp(`没改成\\s*#${esc}(?![0-9a-z])\\s*[:：]?\\s*([^\\n]*)`).exec(o.reply || '');
+  if (m) return { ok: false, code: 'cannot', reason: m[1].trim() };
+  if (o.changed) return { ok: true };
+  return new RegExp(`已改好\\s*#${esc}(?![0-9a-z])`).test(o.reply || '') ? { ok: false, code: 'claimed' } : { ok: false, code: 'unchanged' };
+}
+
+/** 一条实时改的结局（`runWordLiveJob`）。 */
+export type WordLiveResult =
+  | ReturnType<typeof wordLiveOutcome>
+  | { ok: false; code: 'timeout' }
+  | { ok: false; code: 'backup'; reason: string }
+  | { ok: false; code: 'gone' | 'pending' }
+  | { cancelled: true };
+
+/** `runWordLiveJob` 碰外面的那几样（ReviewPane 接到 kiroApi 上；测试里换成假的会话）。 */
+export interface WordLiveIo {
+  /** 这条会话此刻在忙什么（`getBusyMap()[sid]`；不忙给 null / undefined） */
+  busyNow: () => Promise<string | null | undefined>;
+  onBusy: (cb: (reason: string | null) => void) => () => void;
+  /** 这条会话一轮的最终回复 */
+  onFinal: (cb: (text: string) => void) => () => void;
+  /** 这个文件在盘上变了 */
+  onFileChanged: (cb: () => void) => () => void;
+  /**
+   * **发之前最后准备一次**：按此刻最新那一版文档重新找原文（对着原文的那种），找得到给提示和页号；找不到（`gone`，原文已变）
+   * 或者还没核对完（`pending`）就不发。按页的、整份的那几种直接给。
+   */
+  prepare: () => Promise<{ ok: true; prompt: string; page: number } | { ok: false; code: 'gone' | 'pending' }>;
+  /** 写前备份（同 `backupThenSend`：成了才发） */
+  backup: () => Promise<{ ok?: boolean; error?: string } | null | undefined> | null | undefined;
+  send: (prompt: string) => void;
+  cancelled: () => boolean;
+  /** 真的交出去了（撤不回来了）；`page` 是这次按最新文档找到的那一页 */
+  onSent?: (page: number) => void;
+  /** 一轮结束后等多久再判（写盘到文件事件到达有一拍）；最多等多久；轮询取消的间隔 —— 测试里调小 */
+  settleMs?: number;
+  timeoutMs?: number;
+  pollMs?: number;
+}
+
+/**
+ * **Word 实时改的一条**（排进这份文件的串行队列之后，轮到它时调）：
+ *   1. 准备（`prepare`：按最新文档重新找原文）→ 等会话不在跑一轮（正在跑一轮时发进去会变成插话）；
+ *      等的期间文件又被改了就重新准备一次 —— 前一条（或者你自己）刚改掉这句话，这一条就不该再发；
+ *   2. 写前备份，成了才交给会话（`backupThenSend`）；备份没成就不发、把原因交回去；备份回来后取消了 / 会话又在跑别的一轮 / 文件被改了都不发；
+ *   3. 等这一轮结束，按「这一轮里文件变没变」+ 回复末尾那行带编号的记号判（`wordLiveOutcome`）。
+ */
+export async function runWordLiveJob(io: WordLiveIo, tag: string): Promise<WordLiveResult> {
+  const settleMs = io.settleMs ?? 2500;
+  const timeoutMs = io.timeoutMs ?? 20 * 60 * 1000;
+  const pollMs = io.pollMs ?? 500;
+  /* 会话正在跑一轮就等它跑完；等的期间文件变了 → 告诉调用方（要重新准备） */
+  const waitNotTurn = async (): Promise<{ cancelled: true } | { changed: boolean }> => {
+    let changed = false;
+    const offFile = io.onFileChanged(() => { changed = true; });
+    try {
+      if ((await io.busyNow()) === 'turn') {
+        const ok = await new Promise<boolean>((resolve) => {
+          const off = io.onBusy((reason) => { if (reason !== 'turn') { off(); clearInterval(poll); resolve(true); } });
+          const poll = setInterval(() => { if (io.cancelled()) { off(); clearInterval(poll); resolve(false); } }, pollMs);
+        });
+        if (!ok) return { cancelled: true };
+      }
+      return io.cancelled() ? { cancelled: true } : { changed };
+    } finally { offFile(); }
+  };
+  /*
+    **先把能等的都等完、备份做完，最后一刻才发**：准备（按最新文档找原文）→ 等会话不在跑一轮 → 写前备份 →
+    备份回来后再看一眼：取消了 → 不发；会话这时又在跑一轮（别的对话）或文件在这期间被改了 → 不发，从准备重来。
+    这几步里会话跑了别的一轮、那一轮结束了，都**不算这一条的结果** —— 判这一条的监听要到发的那一刻才挂上。
+  */
+  let ready: { prompt: string; page: number } | null = null;
+  for (let attempt = 0; attempt < 3 && !ready; attempt += 1) {
+    if (io.cancelled()) return { cancelled: true };
+    const p = await io.prepare();
+    if (!p.ok) return p;
+    const w = await waitNotTurn();
+    if ('cancelled' in w) return w;
+    if (w.changed) continue;
+    /* 写前备份 —— 备份期间文件被改了（别的对话、你自己）就不知道备到的是哪一版、原文还在不在：重来 */
+    let changedInBackup = false;
+    const offFile = io.onFileChanged(() => { changedInBackup = true; });
+    let backedUp: { ok: true } | { ok: false; why: string };
+    try {
+      backedUp = await backupThenSend(io.backup, () => {});
+    } finally { offFile(); }
+    /* 等备份那几秒里点了取消：不发（发出去就撤不回来），队列据此把意见放回去 */
+    if (io.cancelled()) return { cancelled: true };
+    if (!backedUp.ok) return { ok: false, code: 'backup', reason: backedUp.why };
+    if (changedInBackup) continue;
+    /* 备份回来时会话正在跑别的一轮：这时发就是插话 —— 回到前面，等它跑完、重新准备、重新备份 */
+    if ((await io.busyNow()) === 'turn') continue;
+    if (io.cancelled()) return { cancelled: true };
+    ready = p;
+  }
+  /* 三次都被打断（文件一直在被改 / 会话一直有别的在跑）：不知道它现在是什么样，先不发 */
+  if (!ready) return { ok: false, code: 'pending' };
+  const { prompt, page } = ready;
+  return new Promise<WordLiveResult>((resolve) => {
+    let changed = false;
+    let reply = '';
+    let started = false;
+    let settled = false;
+    const offs: Array<() => void> = [];
+    const finish = (r: WordLiveResult) => {
+      if (settled) return;
+      settled = true;
+      for (const off of offs) off();
+      clearTimeout(timer);
+      resolve(r);
+    };
+    /* 这几个监听从发的这一刻才挂：只认发出去之后开始的那一轮 */
+    offs.push(io.onFileChanged(() => { changed = true; }));
+    offs.push(io.onFinal((text) => { if (started) reply = String(text || ''); }));
+    offs.push(io.onBusy((reason) => {
+      if (reason === 'turn') { started = true; return; }
+      if (started) setTimeout(() => finish(wordLiveOutcome({ changed, reply, tag })), settleMs);
+    }));
+    const timer = setTimeout(() => finish({ ok: false, code: 'timeout' }), timeoutMs);
+    io.send(prompt);
+    io.onSent?.(page);
+  });
+}
+
+/**
+ * 对着原文的那一条**发之前**的那一步（`WordLiveIo.prepare` 用）：按此刻的页文字重新找原文 + 上下文（`locateQuote`）——
+ * 找不到 → `gone`（原文已变，不发）；找到了 → 按**找到的那一页**拼提示（文档改过、这句挪了页就按新的说）。
+ * 页文字还没有（还在取 / 刚重新转换）→ `pending`。
+ */
+export function quoteSendPlan(
+  texts: string[] | null, mark: QuoteMark, text: string, path: string, tag: string,
+): { ok: true; prompt: string; page: number } | { ok: false; code: 'gone' | 'pending' } {
+  if (!texts) return { ok: false, code: 'pending' };
+  const hit = locateQuote(texts, mark.anchor);
+  if (!hit) return { ok: false, code: 'gone' };
+  return { ok: true, page: hit.page, prompt: wordLivePrompt({ path, line: quotePromptLine(mark.kind, mark.anchor, text, hit.page), tag }) };
 }

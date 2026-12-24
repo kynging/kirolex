@@ -134,7 +134,8 @@ describe('接线', () => {
     assert.match(dialog, /t\('Chat font size'\)/);
   });
 
-  test('PDF 预览按 Ctrl 的组合键仍然让开（不按 Ctrl 的 +/-/0 归它）', () => {
-    assert.match(pdf, /if \(e\.metaKey \|\| e\.ctrlKey \|\| e\.altKey\) return;/);
+  test('PDF 预览没有放大层了，也就没有抢 +/-/0 的全局键盘监听（界面缩放的快捷键不会被它吞掉）', () => {
+    assert.doesNotMatch(pdf, /window\.addEventListener\('keydown'/);
+    assert.doesNotMatch(pdf, /setZoom\(/);
   });
 });

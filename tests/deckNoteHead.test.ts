@@ -51,13 +51,14 @@ describe('讲稿的 💬 和 ✎ 在格子顶上那一行', () => {
     assert.ok(box > 0 && body > box, '💬 的框 / 标记要在讲稿正文上面，不被长讲稿挤到最底下');
   });
 
-  test('讲稿入口不再挂在格子外面（sideFor 只出 noteCell），放大图也用同一个格子', () => {
+  test('讲稿入口不再挂在格子外面（sideFor 只出 noteCell）；放大图去掉了，没有第二个讲稿格子', () => {
     const side = between(PANE, 'sideFor={showNotes ? (page) =>', ': undefined}');
     assert.ok(side.includes('noteCell(page'));
     assert.ok(!/\{noteToolRow\(page\)\}\s*<\/>/.test(side));
-    assert.match(PANE, /zoomNoteFor=\{\(page\) => \(showNotes \? noteCell\(page, true\) : null\)\}/);
+    assert.ok(!PANE.includes('zoomNoteFor'));
+    assert.ok(!PANE.includes('rv-zoom-notecell'));
+    assert.ok(!PDF.includes('zoomNoteFor'));
     assert.ok(!PDF.includes('zoomNoteToolsFor'));
-    assert.ok(PDF.includes('zoomNoteFor?: (page: number) => React.ReactNode'));
   });
 });
 
@@ -143,11 +144,10 @@ describe('讲稿限高、自己滚', () => {
     assert.match(r, /overflow-y: auto/);
     assert.match(r, /overscroll-behavior: contain/);
   });
-  test('编辑框和放大图里的讲稿也限高可滚', () => {
-    for (const sel of ['.rv-review .rv-note-edit-input', '.rv-zoom-note']) {
-      const r = rule(sel);
-      assert.match(r, /max-height:/, sel);
-      assert.match(r, /overflow-y: auto/, sel);
-    }
+  test('编辑框也限高可滚（放大图去掉了，它的讲稿区样式也没了）', () => {
+    const r = rule('.rv-review .rv-note-edit-input');
+    assert.match(r, /max-height:/);
+    assert.match(r, /overflow-y: auto/);
+    assert.ok(!CSS.includes('.rv-zoom-note'));
   });
 });

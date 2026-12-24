@@ -228,7 +228,7 @@ describe('草稿落盘后恢复', () => {
     const RV = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/ReviewPane.tsx'), 'utf8');
     assert.ok(RV.includes('return restoreQuotes(saved?.quotes);'));
     assert.ok(RV.includes('useState<Record<string, QuoteMark>>(() => loadQuotes(path, sessionId))'));
-    assert.ok(RV.includes('const quotesSaved = quotesToSave(quotesRef.current, draftLive);'));
+    assert.ok(RV.includes('const quotesSaved = quotesToSave(quotesRef.current, drafts);'));
     assert.ok(RV.includes('...(Object.keys(quotesSaved).length ? { quotes: quotesSaved } : {})'));
   });
 });
@@ -254,12 +254,12 @@ describe('接线（ReviewPane / PdfView）', () => {
     // 发出去之前先备份（沿用 sendToSession）
     assert.ok(sub.includes('sendToSession('));
   });
-  test('选中一段：PdfView 只在两头都在同一页文字层里时报；拖着选完松手不会点开大图', () => {
+  test('选中一段：PdfView 只在两头都在同一页文字层里时报；页不再能点开放大（文字层只在页列表里）', () => {
     assert.ok(PV.includes("closest('.textLayer[data-quote-page]')"));
-    assert.ok(PV.includes('if (quoteOn && selectedWithin(e.currentTarget)) return;'));
     assert.ok(PV.includes('new (pdfjs as any).TextLayer({ textContentSource: tc, container: el, viewport: page.getViewport({ scale }) })'));
-    // 放大视图里也有文字层
-    assert.ok(PV.includes('{quoteMarks && zoomScale > 0 && <PdfTextLayer doc={doc} index={page} scale={zoomScale} marks={quoteMarks} />}'));
+    assert.equal(PV.split('<PdfTextLayer ').length - 1, 1);
+    assert.ok(!PV.includes('setZoomAt'));
+    assert.ok(!PV.includes('PdfZoom'));
   });
   test('工具条按下不丢选区；三种各一个按钮', () => {
     assert.ok(RV.includes('<div className="rv-quote-bar" role="toolbar" style={style} onMouseDown={(e) => e.preventDefault()}>'));

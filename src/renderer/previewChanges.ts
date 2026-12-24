@@ -165,43 +165,6 @@ export function pdfChangeList(textPages: Record<number, number>, fallbackPages: 
   return { list, pages: [...new Set(list.map((x) => x.page))] };
 }
 
-/** 屏幕上的一个框（getBoundingClientRect 的那几项） */
-export interface ViewRect { top: number; left: number; height: number; width: number }
-
-/** 这个框整块在滚动容器看得见的范围里 */
-export function isInView(host: ViewRect, el: ViewRect): boolean {
-  return el.top >= host.top && el.top + el.height <= host.top + host.height
-    && el.left >= host.left && el.left + el.width <= host.left + host.width;
-}
-
-/**
- * 把一个框滚到滚动容器可见区域的**中间**（纵向一定居中；页比容器宽时横向也居中 —— 放大视图里 ＋ 之后要横着滚才看得见）。
- * `scroll` = 容器此刻的 scrollTop / scrollLeft、可见宽高；返回该滚到的 top / left（不小于 0）。
- */
-export function centerScroll(
-  host: ViewRect, el: ViewRect,
-  scroll: { top: number; left: number; clientHeight: number; clientWidth: number },
-): { top: number; left: number } {
-  const top = el.top - host.top + scroll.top - scroll.clientHeight / 2 + el.height / 2;
-  const left = el.left - host.left + scroll.left - scroll.clientWidth / 2 + el.width / 2;
-  return { top: Math.max(0, top), left: Math.max(0, left) };
-}
-
-/**
- * 跳到某一处改动该操作哪里：没开放大视图 → 在页列表里滚；**开着放大视图** → 放大视图切到那一页（不是当前页就翻过去），
- * 在放大视图里把那一处滚到中间（\`key\` = 页内那一处；null = 退回页级的整页，滚到页顶）。页列表被放大层盖着，滚它用户看不见。
- */
-export function zoomJumpPlan(
-  zoomAt: number | null, item: { page: number; change: number | null },
-): { mode: 'list' } | { mode: 'zoom'; page: number; key: string | null; switchPage: boolean } {
-  if (zoomAt === null) return { mode: 'list' };
-  return {
-    mode: 'zoom', page: item.page,
-    key: item.change === null ? null : `${item.page}:${item.change}`,
-    switchPage: item.page !== zoomAt,
-  };
-}
-
 /**
  * 给 1…count 每一页算一个值（deck 的页指纹），**一页不落**；每 `batch` 页歇一下（`pause`），长文档不会把界面卡住。
  * `stop()` 为真（换了文档）就放弃、给 null。

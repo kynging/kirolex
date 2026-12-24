@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as pdfjs from 'pdfjs-dist';
 import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
-import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex, centerScroll, isInView, zoomJumpPlan } from '../previewChanges';
+import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex } from '../previewChanges';
 import { diffPageText, extractPageItems, type PdfMark, type PdfTextItem } from '../pdfTextDiff';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 // eslint-disable-next-line import/no-unresolved
@@ -114,11 +114,6 @@ function selectionInLayer(root: HTMLElement | null): QuoteSelection | null {
   if (!text.slice(start, end).trim()) return null;
   const r = range.getBoundingClientRect();
   return { page: Number(a.dataset.quotePage), start, end, text, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
-}
-/** 这一格里正选着一段字（拖着选完松手时，那一下 click 不该当成「点开这一页」）。 */
-function selectedWithin(el: HTMLElement): boolean {
-  const sel = window.getSelection();
-  return !!sel && !sel.isCollapsed && !!sel.anchorNode && el.contains(sel.anchorNode);
 }
 /** 一段 [start, end) 在文字层上占的那几块（占文字层宽高的比例）。 */
 function quoteRects(root: HTMLElement, start: number, end: number): Array<{ x: number; y: number; w: number; h: number }> {
@@ -328,229 +323,12 @@ const PdfPage: React.FC<{
   );
 };
 
-/**
- * **点开单页看大图** ——「给 ppt 预览加一个能点开单页、zoom in 的功能吧」。
- *
- * 为什么要单独重画一遍而不是把小图 CSS 放大：canvas 是**位图**，拉伸就是糊。评审一页 deck 常常就是
- * 为了看清那几个数字和小字，糊了等于没打开。所以按当前缩放**重新 render** 一次。
- *
- * 缩放上限 4 倍：一页 1152×648 的幻灯片乘 dpr 2 再乘 4 已经是 9216×5184，再往上只是烧内存。
- */
 /** 备注栏宽度存在哪 —— 存进 ui-state，下次打开还是你调好的那个。 */
 const DECK_SIDE_W_KEY = 'kirolex-deck-side-w';
 /** 备注栏最窄多少 —— 再窄就读不了六百字的讲稿，那这一栏就白占地方。 */
 const SIDE_MIN = 200;
 /** 页那一栏最窄多少 —— 再窄幻灯片就看不出内容，而那是这个界面的主角。 */
 const CELL_MIN = 260;
-
-const PdfZoom: React.FC<{
-  doc: any;
-  page: number;
-  pages: number;
-  note?: string;
-  /**
-   * 大图里也要有的**入口和正在写的那个框** ——「如果当前页全屏的话页应该保留两个 comment 按钮
-   * 或正在填写的框和内容」。
-   *
-   * 放大一页通常正是为了对着它挑毛病，而这时唯一能写的地方被盖在遮罩后面 —— 只能先关掉大图再写，
-   * 那时你要挑的那个细节已经看不见了。
-   */
-  tools?: React.ReactNode;
-  /**
-   * 放大时的**整块讲稿区**（顶上一行页码 + 💬 / ✎，下面意见框、讲稿正文 / 编辑框）—— 给了就代替只读的 `note`。
-   *
-   * 「讲稿的 💬 移到讲稿格子右上角……放大看某一页时，讲稿区的入口也放在讲稿区右上角，不放底下」（2026-12-09）：
-   * 原来入口挂在备注**后面**，讲稿一长就得滚过整篇才点得到。版面那个入口照旧在页和备注之间（`tools`）。
-   */
-  noteArea?: React.ReactNode;
-  onPage: (page: number) => void;
-  onClose: () => void;
-  /** 这一页里改了哪几个字 —— 放大看的时候也叠上同样的标记 */
-  marks?: PdfMark[];
-  markGen?: number;
-  /** 当前那一处（逐处跳转时描边） */
-  current?: string | null;
-  /**
-   * **把某一处滚到放大视图中间**（逐处跳转 / 自动跳到第一处，放大视图开着时走这里 —— 页列表被盖着，滚它看不见）。
-   * `page` 不是当前页时上层先翻页；这一页画好之后再滚（画之前 canvas 还没有尺寸，标记的位置不对）。`seq` 每次请求都变。
-   * `onlyIfHidden` = 自动跳：已经看得见就不动。
-   */
-  focus?: { page: number; key: string | null; seq: number; onlyIfHidden?: boolean } | null;
-  /** 用户在放大视图里动手（滚轮 / 按下 / 按键 / 触摸）—— 上层据此判断「正在看」，不自动跳 */
-  onUserInput?: () => void;
-  /** 放大视图顶栏里也放「本次改了 N 处 ↑ ↓」（页列表上那一条被放大层盖住了） */
-  changeNav?: React.ReactNode;
-  /** 文字层 + 这一页的批注高亮（同页列表；不给就没有） */
-  quoteMarks?: QuoteHl[];
-}> = ({ doc, page, pages, note, tools, noteArea, onPage, onClose, marks, markGen = 0, current, focus, onUserInput, changeNav, quoteMarks }) => {
-  const t = useT();
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  /** 这一页（这个缩放）画好了没有 —— 没画好之前不滚（标记跟着 canvas 的尺寸走） */
-  const renderedRef = useRef(false);
-  const focusRef = useRef(focus);
-  focusRef.current = focus;
-  /** 已经处理过的定位请求（同一个请求只滚一次） */
-  const focusDoneRef = useRef(0);
-  const pageRef = useRef(page);
-  pageRef.current = page;
-  const applyFocus = () => {
-    const f = focusRef.current;
-    const box = boxRef.current;
-    if (!f || !box || f.seq === focusDoneRef.current || f.page !== pageRef.current || !renderedRef.current) return;
-    focusDoneRef.current = f.seq;
-    const reduce = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (f.key === null) { box.scrollTo({ top: 0, behavior: reduce ? 'auto' : 'smooth' }); return; }
-    const el = box.querySelector(`[data-pv-change="${f.key}"]`) as HTMLElement | null;
-    if (!el) return;
-    const hostRect = box.getBoundingClientRect();
-    const r = el.getBoundingClientRect();
-    if (f.onlyIfHidden && isInView(hostRect, r)) return;
-    const to = centerScroll(hostRect, r, { top: box.scrollTop, left: box.scrollLeft, clientHeight: box.clientHeight, clientWidth: box.clientWidth });
-    box.scrollTo({ ...to, behavior: reduce ? 'auto' : 'smooth' });
-  };
-  /* 新的定位请求：这一页已经画好就当场滚（下一帧，等标记层排完版）；没画好的等画完（见下面的 render） */
-  useEffect(() => { requestAnimationFrame(applyFocus); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [focus?.seq]);
-  /* 用户在放大视图里动手的时间（滚、拖滚动条、按键、触摸）—— 交给上层判断「正在看」 */
-  useEffect(() => {
-    const box = boxRef.current;
-    if (!box || !onUserInput) return;
-    const evs = ['wheel', 'pointerdown', 'keydown', 'touchstart'] as const;
-    for (const ev of evs) box.addEventListener(ev, onUserInput, { capture: true, passive: true });
-    return () => { for (const ev of evs) box.removeEventListener(ev, onUserInput, true); };
-  }, [onUserInput]);
-  /** 1 = 适应容器宽度。 */
-  const [zoom, setZoom] = useState(1);
-  const [why, setWhy] = useState<string | null>(null);
-  /** 这一页这次画成多大（CSS 宽 / scale = 1 的宽）—— 文字层按它排；没画好之前 0（不叠） */
-  const [zoomScale, setZoomScale] = useState(0);
-
-  /* 键盘：Esc 关、←/→ 翻页、+/-/0 缩放 —— 看大图时手在键盘上，不该被迫回去点按钮 */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      /*
-        **正在某个输入框里打字，这些就不是快捷键** ——「为什么再聊天框里输不了 0 这个，什么鬼啊」。
-        
-        这个放大层只盖住预览那一栏（实测 `position: absolute`、x=835、1057×974），可它的监听挂在
-        **window** 上：于是左边聊天框里敲的 `0` 被这儿吞掉（`e.preventDefault()`），
-        `+` `-` `=` 同理，方向键变成翻页，Esc 变成关大图。
-        
-        之前不容易撞上，因为换一次文档就会把放大层关掉；今天改成"改一页不再把你送回开头"
-        （放大的那一页留着）之后，它经常一直开着 —— 于是这个洞天天可见。
-        
-        组合键也一并让开：`⌘0` 之类是别人的快捷键，抢过来只会让人以为那个功能坏了。
-      */
-      const t = e.target as HTMLElement | null;
-      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'Escape') { onClose(); return; }
-      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { if (page < pages) onPage(page + 1); }
-      else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { if (page > 1) onPage(page - 1); }
-      else if (e.key === '+' || e.key === '=') setZoom((z) => Math.min(4, z * 1.25));
-      else if (e.key === '-' || e.key === '_') setZoom((z) => Math.max(0.5, z / 1.25));
-      else if (e.key === '0') setZoom(1);
-      else return;
-      e.preventDefault();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [page, pages, onPage, onClose]);
-
-  useEffect(() => {
-    const canvas = ref.current;
-    const box = boxRef.current;
-    if (!canvas || !box) return;
-    let cancelled = false;
-    let task: any = null;
-    renderedRef.current = false;
-    void (async () => {
-      try {
-        setWhy(null);
-        const p = await doc.getPage(page);
-        if (cancelled) return;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const base = p.getViewport({ scale: 1 });
-        /* 基准是"铺满容器宽度"，`zoom` 在它之上乘 —— 于是 1 永远是"看得见整页宽" */
-        const cssWidth = Math.max(240, box.clientWidth - 24) * zoom;
-        const viewport = p.getViewport({ scale: (cssWidth / base.width) * dpr });
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        canvas.style.width = `${Math.round(cssWidth)}px`;
-        canvas.style.height = `${Math.round(viewport.height / dpr)}px`;
-        setZoomScale(Math.round(cssWidth) / base.width);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
-        task = p.render({ canvasContext: ctx, viewport });
-        await task.promise;
-        if (cancelled) return;
-        /* 画好了：有等着的定位请求（翻页过来找那一处）就现在滚 */
-        renderedRef.current = true;
-        requestAnimationFrame(applyFocus);
-      } catch (err: any) {
-        const msg = String(err?.message || err);
-        if (!cancelled && !/cancel/i.test(msg)) setWhy(msg.slice(0, 160));
-      }
-    })();
-    return () => { cancelled = true; try { task?.cancel?.(); } catch {} };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc, page, zoom]);
-
-  return (
-    /* 点背景关掉 —— 和别处的浮层一致；点到内容上不关（`stopPropagation`） */
-    <div className="rv-zoom" onClick={onClose}>
-      <div className="rv-zoom-bar" onClick={(e) => e.stopPropagation()}>
-        <button type="button" className="btn" disabled={page <= 1} onClick={() => onPage(page - 1)} title={t('Previous page (←)')}>‹</button>
-        <span className="rv-zoom-at">{t('Page {page} / {pages}', { page, pages })}</span>
-        <button type="button" className="btn" disabled={page >= pages} onClick={() => onPage(page + 1)} title={t('Next page (→)')}>›</button>
-        {changeNav}
-        <span className="rv-zoom-gap" />
-        <button type="button" className="btn" onClick={() => setZoom((z) => Math.max(0.5, z / 1.25))} title={t('Zoom out (-)')}>－</button>
-        <span className="rv-zoom-at">{Math.round(zoom * 100)}%</span>
-        <button type="button" className="btn" onClick={() => setZoom((z) => Math.min(4, z * 1.25))} title={t('Zoom in (+)')}>＋</button>
-        <button type="button" className="btn" onClick={() => setZoom(1)} title={t('Fit width (0)')}>{t('Fit width')}</button>
-        {/*
-          这里**不再放一个刷新** ——「我看错了，放大页面上面有刷新」：顶栏那个 `⟳ 刷新` 就在这个遮罩
-          上方、够得着。同一件事两个入口只会让人猜它们有什么区别（「用系统应用打开」那次就是这样）。
-          要保证的是**刷完别退回总览** —— 那件事在 `PdfView` 里（不清 `doc`、`zoomAt` 只夹不清）。
-        */}
-        <button type="button" className="btn" onClick={onClose} title={t('Close preview (Esc)')}>✕</button>
-      </div>
-      {/* 放大之后要能滚着看 —— 不给滚动容器的话超出的部分根本到不了 */}
-      <div className="rv-zoom-body" ref={boxRef} onClick={(e) => e.stopPropagation()}>
-        {why && <p className="rv-review-why">{t('Couldn\'t render: {why}', { why })}</p>}
-        <div className="pv-pdf-box">
-          <canvas ref={ref} className="rv-zoom-page" />
-          {quoteMarks && zoomScale > 0 && <PdfTextLayer doc={doc} index={page} scale={zoomScale} marks={quoteMarks} />}
-          {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={page} gen={markGen} current={current} />}
-        </div>
-        {/*
-          备注跟着一起显示 —— 放大一页通常正是为了对着它读讲稿。只显示不编辑：
-          编辑的入口在后面那一行里，两处都能改会让"我刚写的那条在哪"变成一个问题。
-        */}
-        {/*
-          **版面那个入口在页和备注之间** ——「改 ppt 的按钮应该在 note 和 ppt 之间」。
-          事件不许冒上去：这一层的 `onClick` 是关掉大图，在框里点一下不该把大图关了
-          （那会让你刚写的半句话连着框一起消失）。
-        */}
-        {tools && (
-          <div
-            className="rv-zoom-tools"
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >{tools}</div>
-        )}
-        {/* 讲稿区：入口在它**顶上**；事件不许冒上去（点框 / 打字不该关大图、翻页） */}
-        {noteArea ? (
-          <div
-            className="rv-zoom-notes"
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >{noteArea}</div>
-        ) : note ? <div className="rv-zoom-note">{note}</div> : null}
-      </div>
-    </div>
-  );
-};
 
 /**
  * 一份 PDF，**我们自己画** —— 每页一张 canvas。
@@ -572,15 +350,6 @@ const PdfZoom: React.FC<{
  *
  * 页数原来靠 PyMuPDF（`import fitz`）数，拿不到就没有逐页评论。pdf.js 打开文档就有 `numPages`。
  */
-/**
- * **上次放大看的是哪一页**，按文件路径记 ——「每次刷新不要总回到之前的总览界面」。
- *
- * 放在模块级而不是组件里：正是要让它**活过一次重挂载**（那才是大图消失的原因）。
- * 也不落盘 —— 窗口重载/重启之后你打开一份 deck 想看的是总览，而不是被直接扔进上次那一页全屏里。
- * 手动关掉（✕ / Esc）会把这一项删掉，所以"我不想看大图了"这个意思留得住。
- */
-const lastZoom = new Map<string, number>();
-
 /** 指纹小图多宽（CSS 像素）—— 够看出版面 / 字变没变，画起来又快 */
 const PRINT_WIDTH = 96;
 /** 每画这么多页歇一下，把主线程让给滚动和看得见的页 —— 长文档的每一页都比，只是分批在后台算 */
@@ -694,11 +463,6 @@ export const PdfView: React.FC<{
   /** 文档打开后报告页数 —— 逐页评论用它，不必再靠 PyMuPDF。 */
   onPages?: (pages: number) => void;
   /**
-   * 这份文件的身份（用路径）—— 用来记住"上次放大的是哪一页"，见 `lastZoom`。
-   * 不给就没有这份记忆（文本预览那侧压根没有大图）。
-   */
-  zoomKey?: string;
-  /**
    * 摆在这一页**旁边**的东西（备注、💬、✕）。
    *
    * 「note 和页应该是同步的，而不能分开 scroll」—— 所以不是两个各自滚的栏，而是**一个滚动容器、
@@ -706,8 +470,6 @@ export const PdfView: React.FC<{
    * 因为备注高度和页高度根本不相等，滚动比例对不上。
    */
   sideFor?: (page: number) => React.ReactNode;
-  /** 这一页的演讲者备注原文 —— 放大看的时候一起显示（只显示，不编辑）。 */
-  noteFor?: (page: number) => string;
   /**
    * 叠在**这一页上**的东西 —— 通常是"这一页已经有意见了"那个标记。
    *
@@ -724,22 +486,12 @@ export const PdfView: React.FC<{
    */
   belowFor?: (page: number) => React.ReactNode;
   /**
-   * 放大看一页时，遮罩里也放上这一页的**入口和正在写的框**。
-   *
-   * 「如果当前页全屏的话页应该保留两个 comment 按钮或正在填写的框和内容」：放大常常正是为了对着它
-   * 挑毛病，而那时唯一能写的地方被盖在遮罩后面。草稿由上层拿着（`ReviewPane.draftLive`），
-   * 所以这里和后面那一份显示的是同一句话，在哪边写都一样。
-   */
-  zoomToolsFor?: (page: number) => React.ReactNode;
-  /** 放大时的整块讲稿区（入口在讲稿区顶上；版面那个走 `zoomToolsFor`，在页和备注之间）。没给就只读显示 `noteFor`。 */
-  zoomNoteFor?: (page: number) => React.ReactNode;
-  /**
-   * **能选字、能对一句话提意见**（Word / PDF，2026-12-24）—— 每页（和放大视图）叠一层 pdf.js 文字层；选中一段报给上层
+   * **能选字、能对一句话提意见**（Word / PDF，2026-12-24）—— 每页叠一层 pdf.js 文字层；选中一段报给上层
    * （上层出浮动工具条），上层给的批注画在页上；整份文档每页的文字取一遍交上去（按原文找回每条意见在哪）。
    * 不给就没有文字层 —— PPT 那侧的行为一点不变。
    */
   quoteLayer?: QuoteLayerApi;
-}> = ({ bytes, onPages, zoomKey, sideFor, overlayFor, noteFor, belowFor, zoomToolsFor, zoomNoteFor, quoteLayer }) => {
+}> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer }) => {
   const t = useT();
   /** 文字层的回调放 ref 里 —— 上层每次渲染给一个新对象，不能拿它当 effect 的依赖 */
   const quoteRef = useRef(quoteLayer);
@@ -839,31 +591,12 @@ export const PdfView: React.FC<{
    * 还是老那么宽。所以宽度进 state，`ResizeObserver` 一改就重画。
    */
   const [width, setWidth] = useState(0);
-  /**
-   * 正在放大看的那一页（`null` = 没开）。
-   *
-   * **初值从 `lastZoom` 取** ——「总之不要跳回之前的总览界面」。这个 state 原来只活在组件里，
-   * 于是这棵子树一被卸掉（面板那句 `!fileViewerLoading && fileViewer &&` 一闪、切了个 tab 再切回来、
-   * 开发时一次 HMR）大图就没了，你回到总览还得自己滚回去、再点开、再翻到那一页。
-   * 而"刷一下"这件事恰恰最容易碰上这些。判据见 `lastZoom`。
-   */
-  const [zoomAt, setZoomAt] = useState<number | null>(
-    () => (zoomKey ? lastZoom.get(zoomKey) ?? null : null),
-  );
-  /* 记住/忘掉：开着就记，关掉就删 —— 删掉是必须的，否则下次打开这份文件会直接弹全屏 */
-  useEffect(() => {
-    if (!zoomKey) return;
-    if (zoomAt === null) lastZoom.delete(zoomKey);
-    else lastZoom.set(zoomKey, zoomAt);
-  }, [zoomKey, zoomAt]);
-
   useEffect(() => {
     let cancelled = false;
     /*
-      **换文档时不清掉旧的那份** ——「放大的时候每次修改 ppt 都会回到之前的页面」。
+      **换文档时不清掉旧的那份** —— 每次改完文件都回到开头是最烦人的那种跳。
 
-      这里原来先 `setDoc(null); setPages(0); setZoomAt(null)`，然后才去解析新的字节。代价是三件
-      同时发生的事：放大的那一页当场关掉（`doc && zoomAt !== null` 不成立）、十四行页面整个卸载、
+      这里原来先 `setDoc(null); setPages(0)`，然后才去解析新的字节。代价是：十四行页面整个卸载、
       于是滚动位置回到顶部 —— 你刚改完第 9 页的字，改成了，界面却把你送回开头，还得自己滚回去、
       再点开一次。
 
@@ -921,11 +654,6 @@ export const PdfView: React.FC<{
             setChangeIdx(-1);
           });
         });
-        /*
-          放大的那一页跟着留下来，但要**夹住** —— 结构改动可以让页数变少（提交那条路允许加页删页），
-          而 `zoomAt` 指到一页不存在的地方，遮罩里就是一块空白。
-        */
-        setZoomAt((cur) => (cur === null ? null : Math.min(cur, d.numPages)));
       } catch (err: any) {
         if (cancelled) return;
         /* 说出是哪一步坏的 —— 空框不报错正是上一条路最难查的地方 */
@@ -1028,24 +756,11 @@ export const PdfView: React.FC<{
     return () => ro.disconnect();
   }, [pages]);
 
-  /**
-   * 放大视图开着时的定位请求（`PdfZoom` 的 `focus`）—— 逐处跳转 / 自动跳到第一处都走它：放大层盖着页列表，滚页列表用户看不见。
-   */
-  const [zoomFocus, setZoomFocus] = useState<{ page: number; key: string | null; seq: number; onlyIfHidden?: boolean } | null>(null);
-  const focusSeqRef = useRef(0);
-  const noteUserInput = useCallback(() => { lastInputRef.current = Date.now(); }, []);
-  /** 把第 i 处滚到可见区域的中间：放大视图开着 → 在放大视图里（不在当前页就翻过去）；否则在页列表里（退回页级的整页就是那一页） */
+  /** 把第 i 处滚到页列表可见区域的中间（退回页级的整页就是滚到那一页顶上） */
   const jumpToChange = (i: number, onlyIfHidden = false) => {
     const host = hostRef.current;
     const item = textChanges?.list[i];
-    if (!item) return;
-    const plan = zoomJumpPlan(zoomAt, item);
-    if (plan.mode === 'zoom') {
-      if (plan.switchPage) setZoomAt(plan.page);
-      setZoomFocus({ page: plan.page, key: plan.key, seq: ++focusSeqRef.current, onlyIfHidden: onlyIfHidden && !plan.switchPage });
-      return;
-    }
-    if (!host) return;
+    if (!item || !host) return;
     const el = (item.change === null
       ? host.children[item.page - 1]
       : host.querySelector(`[data-pv-change="${item.page}:${item.change}"]`)) as HTMLElement | null;
@@ -1104,18 +819,6 @@ export const PdfView: React.FC<{
     const it = changeIdx >= 0 ? textChanges?.list[changeIdx] : undefined;
     return it && it.change !== null ? `${it.page}:${it.change}` : null;
   })();
-  /* 放大视图顶栏里的「本次改了 N 处 ↑ ↓」—— 和页列表上那一条同一套逐处跳转 */
-  const zoomNav = textChanges && textChanges.list.length > 0 ? (
-    <span className="pv-zoom-nav">
-      <span className="pv-change-text">{t('Changed {n} places this time', { n: textChanges.list.length })}</span>
-      {changeIdx >= 0 && textChanges.list.length > 1 && <span className="pv-change-pos">{changeIdx + 1}/{textChanges.list.length}</span>}
-      {/* 在放大视图里浏览时没自动跳过去：这句要在看得见的地方说（页列表上那一条被盖住了） */}
-      {textChanges.held && <span className="pv-change-held">{t('You were reading, so the view did not jump')}</span>}
-      <button type="button" className="btn" title={t('Previous change')} onClick={() => go(-1)}>↑</button>
-      <button type="button" className="btn" title={t('Next change')} onClick={() => go(1)}>↓</button>
-    </span>
-  ) : null;
-
   return (
     <div className="rv-pdf" ref={rootRef}>
       {/* 「本次改了 N 处（第 x、y 页）↑ ↓」—— 页内逐字的每一处 + 退回页级的整页各算一处；↑ ↓ 逐处跳到可见区域中间 */}
@@ -1147,43 +850,16 @@ export const PdfView: React.FC<{
       >
         {doc && Array.from({ length: pages }, (_, i) => (
           <div className="rv-pdf-row" key={i}>
-            {/*
-              点这一页 = 放大看它 ——「加一个能点开单页、zoom in 的功能」。
-              整格可点（不只是 canvas）：点一张幻灯片的空白处也该算点它。
-              页上那些标记按钮自己 `stopPropagation`，所以点 💬 不会顺手把大图打开。
-            */}
             <div
               /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
               className={`rv-pdf-cell${changedSet.has(i + 1) ? ` pv-page-flash pv-flash-${(pageChanges?.gen || 0) % 2}` : ''}`}
-              role="button"
-              tabIndex={0}
-              title={t('Open page {n} full size', { n: i + 1 })}
-              onClick={(e) => {
-                /* 有文字层时：刚拖着选了一段字，松手那一下不是「点开这一页」 */
-                if (quoteOn && selectedWithin(e.currentTarget)) return;
-                setZoomAt(i + 1);
-              }}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setZoomAt(i + 1); } }}
             >
               <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey}
                 quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined} />
               {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
-              {/*
-                版面那条通道的入口挂在页底下（`belowFor`），而且**它里面的事件不许冒到这一格上**
-                ——「为什么我在填写 comment 的时候会自动进入当前页全屏？」
-
-                这一格既 `onClick` 也 `onKeyDown`（Enter / Space = 点开大图）。框就在格子里面，
-                于是**打字打到空格**就顺手把大图打开了 —— 按钮自己 `stopPropagation` 挡住了点击那一半，
-                键盘那一半没人挡。这里连点击带按键一起挡：入口和框都不是"点这一页"。
-              */}
-              {belowFor && (
-                <div
-                  className="rv-pdf-below"
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => e.stopPropagation()}
-                >{belowFor(i + 1)}</div>
-              )}
+              {/* 版面那条通道的入口挂在页底下（`belowFor`） */}
+              {belowFor && <div className="rv-pdf-below">{belowFor(i + 1)}</div>}
             </div>
             {sideFor && (
               <>
@@ -1208,25 +884,6 @@ export const PdfView: React.FC<{
           </div>
         ))}
       </div>
-      {doc && zoomAt !== null && (
-        <PdfZoom
-          doc={doc}
-          page={zoomAt}
-          pages={pages}
-          note={noteFor?.(zoomAt)}
-          tools={zoomToolsFor?.(zoomAt)}
-          noteArea={zoomNoteFor?.(zoomAt)}
-          onPage={setZoomAt}
-          onClose={() => setZoomAt(null)}
-          marks={textChanges?.byPage[zoomAt]}
-          markGen={textChanges?.gen}
-          current={currentKey}
-          focus={zoomFocus}
-          onUserInput={noteUserInput}
-          changeNav={zoomNav}
-          quoteMarks={quoteLayer ? quoteLayer.marksFor(zoomAt) : undefined}
-        />
-      )}
     </div>
   );
 };

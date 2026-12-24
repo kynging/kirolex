@@ -192,10 +192,10 @@ describe('页内逐字标注（2026-12-24）', () => {
     assert.match(PDF, /if \(i % 4 === 3\) await new Promise\(\(resolve\) => setTimeout\(resolve, 0\)\);/);
   });
 
-  test('标记层叠在页 canvas 上（缩略图和放大视图都有），不动 canvas', () => {
+  test('标记层叠在页 canvas 上，不动 canvas（放大视图去掉了，只有页列表这一处）', () => {
     assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{width\} marks=\{textChanges\?\.byPage\[i \+ 1\]\}/);
-    assert.match(PDF, /marks=\{textChanges\?\.byPage\[zoomAt\]\}/);
-    assert.equal(PDF.split('<PdfMarksLayer ').length - 1, 2);
+    assert.doesNotMatch(PDF, /zoomAt/);
+    assert.equal(PDF.split('<PdfMarksLayer ').length - 1, 1);
   });
 
   test('自动跳到第一处：用户正在滚 / 选字 / 写批注时不跳（shouldAutoJump），只在顶部条上说', () => {
@@ -296,26 +296,23 @@ test('页内标记的定位盒和 canvas 一样大：不限宽（放大视图 �
   assert.match(CSS, /\.pv-pdf-box > canvas \{ max-width: none; \}/);
 });
 
-describe('放大视图开着时：逐处跳转 / 自动跳到第一处都在放大视图里', () => {
-  test('跳转先问 zoomJumpPlan：放大视图开着就翻到那一页、交给 PdfZoom 滚（不滚被盖住的页列表）', () => {
+describe('放大视图去掉了（2026-12-24「review 的时候不要那个放大功能了」）', () => {
+  test('源码里没有放大层：没有 PdfZoom / setZoomAt / 上次放大的页的记忆 / 放大视图里的定位', () => {
+    for (const k of ['PdfZoom', 'setZoomAt', 'zoomAt', 'lastZoom', 'zoomKey', 'zoomFocus', 'zoomJumpPlan', 'zoomToolsFor', 'zoomNav', 'rv-zoom']) {
+      assert.ok(!PDF.includes(k), k);
+    }
+    assert.ok(!CSS.includes('.rv-zoom'));
+    assert.ok(!CSS.includes('.pv-zoom-nav'));
+  });
+  test('页格不再是按钮：点页 / Enter / Space 都不打开任何东西', () => {
+    const cell = PDF.slice(PDF.indexOf('className={`rv-pdf-cell'), PDF.indexOf('<PdfPage doc={doc} index={i + 1}'));
+    assert.doesNotMatch(cell, /role="button"|tabIndex|onClick|onKeyDown|Open page \{n\} full size/);
+  });
+  test('逐处跳转只在页列表里滚', () => {
     const fn = PDF.slice(PDF.indexOf('const jumpToChange = (i: number, onlyIfHidden = false) => {'));
     const body = fn.slice(0, fn.indexOf('\n  };\n'));
-    assert.match(body, /const plan = zoomJumpPlan\(zoomAt, item\);\n\s*if \(plan\.mode === 'zoom'\) \{\n\s*if \(plan\.switchPage\) setZoomAt\(plan\.page\);\n\s*setZoomFocus\(\{ page: plan\.page, key: plan\.key, seq: \+\+focusSeqRef\.current, onlyIfHidden: onlyIfHidden && !plan\.switchPage \}\);\n\s*return;/);
-    assert.match(PDF, /focus=\{zoomFocus\}/);
-  });
-
-  test('PdfZoom：这一页画好之后才滚（翻页过来找那一处），滚到放大视图中间；已经看得见的自动跳不动', () => {
-    assert.match(PDF, /renderedRef\.current = true;\n\s*requestAnimationFrame\(applyFocus\);/);
-    assert.match(PDF, /if \(f\.onlyIfHidden && isInView\(hostRect, r\)\) return;/);
-    assert.match(PDF, /const to = centerScroll\(hostRect, r, \{ top: box\.scrollTop, left: box\.scrollLeft, clientHeight: box\.clientHeight, clientWidth: box\.clientWidth \}\);/);
-  });
-
-  test('放大视图里的滚动 / 点击也算「正在看」：不自动跳；放大视图顶栏里也有 ↑ ↓', () => {
-    assert.match(PDF, /for \(const ev of evs\) box\.addEventListener\(ev, onUserInput, \{ capture: true, passive: true \}\);/);
-    assert.match(PDF, /onUserInput=\{noteUserInput\}/);
-    assert.match(PDF, /const noteUserInput = useCallback\(\(\) => \{ lastInputRef\.current = Date\.now\(\); \}, \[\]\);/);
-    assert.match(PDF, /changeNav=\{zoomNav\}/);
-    assert.match(PDF, /current=\{currentKey\}\n\s*focus=\{zoomFocus\}/);
+    assert.match(body, /const host = hostRef\.current;/);
+    assert.match(body, /host\.scrollTo\(\{ top: Math\.max\(0, top\), behavior: reduce \? 'auto' : 'smooth' \}\);/);
   });
 });
 
@@ -336,9 +333,8 @@ describe('大页的性能保护走在实际取字路径上', () => {
     assert.match(PDF, /const was = !now \|\| 'tooMany' in now \? null/);
   });
 
-  test('放大视图顶栏里也显示「你正在浏览，没有自动跳过去」', () => {
-    const at = PDF.indexOf('const zoomNav = ');
-    const nav = PDF.slice(at, PDF.indexOf(') : null;', at));
-    assert.match(nav, /\{textChanges\.held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
+  test('页列表顶上那一条显示「你正在浏览，没有自动跳过去」（放大视图顶栏那一份随放大层去掉）', () => {
+    assert.match(PDF, /\{textChanges\.held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
+    assert.doesNotMatch(PDF, /const zoomNav = /);
   });
 });

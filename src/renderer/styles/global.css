@@ -10689,7 +10689,6 @@ button.chat-crew-item:hover b { text-decoration: underline; }
 }
 .rv-review-anchor { font-size: 10px; color: var(--text-tertiary); letter-spacing: .02em; }
 .rv-pdf-below { width: 100%; }
-.rv-zoom-tools { width: 100%; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .rv-page-tools { display: flex; align-items: center; gap: 6px; padding: 4px 0 0; }
 .rv-page-tools-hint { font-size: 9px; color: var(--text-tertiary); }
 .rv-page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -10782,27 +10781,6 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   margin: 2px 0 0; font-size: 10px; color: var(--error);
   background: rgba(0, 0, 0, .5); padding: 3px 6px; border-radius: 4px;
 }
-.rv-zoom {
-  position: absolute; inset: 0; z-index: 30;
-  display: flex; flex-direction: column; gap: 8px;
-  background: rgba(0, 0, 0, .82); padding: 10px;
-}
-.rv-zoom-bar { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-.rv-zoom-bar .btn { padding: 2px 8px; font-size: 12px; }
-.rv-zoom-at { font-size: 11px; color: var(--text-secondary); min-width: 62px; text-align: center; }
-.rv-zoom-gap { flex: 1 1 auto; }
-.rv-zoom-body { flex: 1 1 auto; min-height: 0; overflow: auto; text-align: center; }
-.rv-zoom-page { display: block; margin: 0 auto; background: #fff; border-radius: 4px; }
-.rv-zoom-note {
-  margin: 10px auto 0; max-width: 900px; text-align: left;
-  font-size: 12px; line-height: 1.7; color: var(--text-secondary); white-space: pre-wrap;
-  max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
-}
-/* 放大图里的讲稿区：就是右边那一格（入口在它顶上），宽度和只读那份一样 */
-.rv-zoom-notes { margin: 10px auto 0; max-width: 900px; text-align: left; display: flex; flex-direction: column; }
-.rv-zoom-notes .rv-review-note { font-size: 12px; line-height: 1.7; }
-.rv-pdf-cell { cursor: zoom-in; }
-.rv-pdf-cell:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 
 /*
   页底下 / 讲稿底下那一行里的 💬 和「✕ 删掉这一页」**在流里**，不是绝对定位 —— 上面文本那侧把
@@ -10819,8 +10797,7 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-review .rv-page-tools .rv-insert-btn:is(:hover, :focus-visible, .has-note),
 .rv-review .rt-block-drop.rv-drop-page:is(:hover, :focus-visible, .on) { opacity: 1; }
 /*
-  **给 PDF 一块确定的高度** —— 页在 .rv-pdf-pages 里自己滚，放大浮层（.rv-zoom，absolute inset 0）
-  盖住的就是看得见的那一块，而不是整份文档那么高。
+  **给 PDF 一块确定的高度** —— 页在 .rv-pdf-pages 里自己滚，而不是整份文档那么高把预览栏撑开。
 */
 .workspace-file-modal-body:has(.rv-review-pdf) { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .workspace-file-modal-body:has(.rv-review-pdf) > .workspace-viewer-path { flex: none; }
@@ -11859,7 +11836,6 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 */
 .pv-pdf-box { position: relative; width: fit-content; }
 .pv-pdf-box > canvas { max-width: none; }
-.rv-zoom-body .pv-pdf-box { margin: 0 auto; }
 .pv-pdf-marks { position: absolute; inset: 0; pointer-events: none; }
 .pv-pdf-mark { position: absolute; border-radius: 2px; }
 .pv-pdf-mark.pv-add {
@@ -11930,6 +11906,16 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-quote-row-drop .rt-note-brief-text { color: var(--error); }
 .rv-quote-row.stale .rt-note-brief { opacity: .6; }
 .rv-quote-was { color: var(--text-tertiary); margin-right: 4px; white-space: nowrap; }
+/* Word 实时改：框里只有「发送」「取消」，一句话的高度就够（Shift+Enter 换行时自己长） */
+.rv-review .rv-live-input { min-height: 44px; }
+.rv-live-done {
+  display: flex; align-items: center; gap: 6px; margin-top: 3px; font-size: 11px; color: var(--success);
+}
+/* 「重试」「取消」是字，不是图标：按字撑宽，不在 20px 的小方块里挤成竖排 */
+.rv-review .rt-hist-btn.rv-live-retry,
+.rv-review .rt-hist-btn.rv-job-cancel { width: auto; padding: 0 6px; white-space: nowrap; }
+.rv-review .rt-hist-btn.rv-live-retry { color: var(--accent); }
+.rv-live-fail-what { font-size: 11px; color: var(--error); margin-right: 4px; }
 .rv-quote-pending {
   flex: none; font-size: 10px; line-height: 16px; padding: 0 6px; margin: 0 4px; border-radius: 999px;
   color: var(--text-tertiary); border: 1px dashed var(--border-strong); white-space: nowrap;
@@ -11952,5 +11938,3 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   .pv-pdf-mark.pv-add, .pv-pdf-mark.pv-mod { animation: none; }
 }
-/* 放大视图顶栏里的「本次改了 N 处 ↑ ↓」（页列表上那一条被放大层盖住了） */
-.pv-zoom-nav { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; font-size: 11px; }
