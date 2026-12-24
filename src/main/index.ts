@@ -169,7 +169,7 @@ import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayW
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
 import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
 import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
-import { OriginTextCache, WriteLedger, contentHash, editCandidates, hashAndReadStreaming, pathKey, toolEdits } from './writeOrigin.ts';
+import { OriginActivity, OriginTextCache, WriteLedger, commandTextOf, contentHash, decideOrigin, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits } from './writeOrigin.ts';
 import { writeViaCopy } from './scriptedWrite.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
 import { isBrowserKind, type BrowserAction } from './localBrowser.ts';
@@ -194,7 +194,7 @@ import { alignUiStateSessions, profileSyncFieldsOf, profileSyncLogLine, type Pro
 import { createCreationGate } from './creationGate.ts';
 import { CreationSwitchBook, applyBeforeStart, settleOnCreated, type CreationSwitch } from './creationSwitches.ts';
 import { settleCancelledToolCalls } from './cancelSettle.ts';
-import { commandTraceFields, mergeToolTrace, shouldRecordToolCall, subagentTraceFields, toolTimes, toolTraceFields } from './toolTrace.ts';
+import { commandTraceFields, isCommandCall, mergeToolTrace, shouldRecordToolCall, subagentTraceFields, toolTimes, toolTraceFields } from './toolTrace.ts';
 import { forkPointMeta, mainlineAcpMessageId, planEditFork, supportsForkPoint } from './editFork.ts';
 import { windowIsActive } from './idleNotice.ts';
 import { moveDirToTrash, scheduleBackgroundRetries, waitAtMost } from './sessionPurge.ts';
@@ -431,6 +431,34 @@ function kirolexWriting<T>(file: string, run: (workPath: string) => Promise<T>):
  * （此刻盘上的、预览最近读到的两版 —— 工具更新和 watcher 谁先到不一定）算出写完的样子，记下哈希。
  * 跑命令（execute）认不出写了什么，不记 —— 它造成的变化按外部修改提示。
  */
+/**
+ * **会话此刻在干什么**（第 16 轮）：哪条会话正在跑命令（及结束后 10 秒）、哪份文件的预览批注正在处理 ——
+ * 哈希认不出的变化（模型用 python-docx / pandoc / sed 改的 docx）按它归到 KiroLex（`decideOrigin`），见 writeOrigin.ts。
+ */
+const originActivity = new OriginActivity();
+/**
+ * 紧挨着这次 `enqueueRevise` 之前登记的批注任务（会话 → 来源记录的 key，`noteReviewStarted(…, 'job')` 放进来）：
+ * `enqueueRevise` 当场取走，排队的这个任务结束（成功 / 失败 / 取消）时收掉 —— 记录从提交、排队一直盖到任务结束。
+ */
+const pendingReviewOrigin = new Map<string, string>();
+/** acp:prompt 正在发的那几条（「会话|messageId」→ 票）：sendPromptOnce 真正发出去时据此 `promptSent`（见 OriginActivity.beginPrompt） */
+const acpPromptOrigin = new Map<string, import('./writeOrigin.ts').PromptTicket>();
+/**
+ * 一次工具调用的更新：是命令类（kiro execute_bash / shell、Claude Bash、Codex 命令、local_bash、bg_run，含各家的 MCP 前缀，
+ * 判据 `isCommandCall`）就登记「这条会话正在跑命令」—— 它的工作目录 / files 目录 / localDir 和命令全文；结束时记下结束时间。
+ */
+function noteCommandOrigin(
+  sessionId: string, toolCallId: string,
+  call: { kind?: string; title?: string; toolName?: string; command?: string }, rawInput: unknown, status: string, roots: string[],
+): void {
+  try {
+    if (!isCommandCall(call)) return;
+    const key = `${sessionId}:${toolCallId}`;
+    const command = [call.command, commandTextOf(rawInput, call.title)].filter(Boolean).join('\n');
+    originActivity.commandStart(key, { session: sessionId, roots: roots.filter(Boolean), command });
+    if (status === 'completed' || status === 'failed') originActivity.commandEnd(key);
+  } catch { /* 登记不上只是这次变化按外部修改处理，不影响工具调用本身 */ }
+}
 /** 每次工具调用第一条更新什么时候到的 —— 这次写入从那时开始（`WriteLedger.expect` 的 `since`：晚到的完成通知说的是哪一次写） */
 const toolCallFirstSeen = new Map<string, number>();
 function noteToolWriteOrigin(callKey: string, call: { diffs?: Array<{ path?: string; oldText?: string | null; newText?: string }> }, rawInput: unknown, cwd: string): void {
@@ -8449,6 +8477,10 @@ function enqueueRevise<T>(sessionId: string, job: () => Promise<T>, label?: stri
     next.then((res) => recordReviseOutcome(noticeKey, res), () => {});
     next.finally(() => { if (revisesInFlight.get(key) === next) revisesInFlight.delete(key); }).catch(() => {});
   }
+  /* 右侧预览的来源判断：这个任务的来源记录（`pendingReviewOrigin`）在它结束时收掉 */
+  const originKey = pendingReviewOrigin.get(sessionId);
+  pendingReviewOrigin.delete(sessionId);
+  if (originKey) next.finally(() => originActivity.reviewEnd(originKey)).catch(() => {});
   return next;
 }
 
@@ -12255,6 +12287,9 @@ function wireSession(sessionId: string, entry: SessionEntry) {
         Object.assign(next, subagentCallFields(entry, data, previous, status));
         /* 右侧预览：记下这次调用写完之后文件应有内容的哈希（对得上才算 KiroLex 写的）；远程会话的工作目录不在本机，只认绝对路径 */
         noteToolWriteOrigin(`${sessionId}:${toolCallId}`, { diffs }, u?.rawInput, remoteHost ? '' : String(entry.cwd || ''));
+        /* 跑命令的调用：这条会话的目录下 / 命令里提到的文件这会儿变了，算 KiroLex 的（远程会话的 cwd 在那台机器上，只认本机的 files 目录 / localDir / 本地工具目录） */
+        noteCommandOrigin(sessionId, toolCallId, next as any, u?.rawInput, status,
+          [remoteHost ? '' : String(entry.cwd || ''), sessionFilesDir(sessionId), String(entry.localDir || ''), localToolsDirBySession.get(sessionId) || '']);
         /* 文件的历史版本：模型真正写之前（这次调用还没完成）把盘上那一版存下来（远程会话自己的写工具写在那台机器上，不管） */
         if (!remoteHost && status !== 'completed' && status !== 'failed') snapshotToolTargets(`${sessionId}:${toolCallId}`, { diffs, kind: next.kind, locations: next.locations }, u?.rawInput, String(entry.cwd || ''));
         /* 「📦 产出」：本机会话写成的文件记进 outputs.json（远程会话自己的写文件工具写在那台机器上；写回本机的走 local_write） */
@@ -12534,6 +12569,7 @@ function wireSession(sessionId: string, entry: SessionEntry) {
     if (sessionClients.get(sessionId) !== entry || retiringClients.has(client)) return;
     /* 跑着一轮时断的：这一轮没完成 —— 等它回复的那边不能当成「回复完了」（`replyWatcher` / `replyVerdict`） */
     if (entry.busy) turnOutcomes.set(sessionId, { state: 'interrupted', at: Date.now() });
+    originActivity.sessionStopped(sessionId);   // 断了：命令 / 交过来的批注都到此为止（OriginActivity）
     endCompactWaitForExecutor(sessionId, entry, 'executor disconnected');
     sessionClients.delete(sessionId);
     const rec = store.readRecord(sessionId);
@@ -12859,6 +12895,7 @@ function autonomousDeps(sessionId: string, entry: SessionEntry): AutonomousDeps 
 function detachExecutor(sessionId: string, opts: { killTree?: boolean } = {}): Promise<void> {
   const entry = sessionClients.get(sessionId);
   if (!entry) return Promise.resolve();
+  originActivity.sessionStopped(sessionId);   // 命令 / 交过来的批注都到此为止（右侧预览的来源判断，见 OriginActivity）
   endCompactWaitForExecutor(sessionId, entry, 'executor detached');
   sessionClients.delete(sessionId); // free the slot synchronously
   let disconnected: Promise<void> = Promise.resolve();
@@ -15017,7 +15054,19 @@ ${hint}` : ''}` };
       if (promptsInFlight.has(sessionId, display?.messageId)) {
         logger.warn('prompt', `duplicate in flight sessionId=${sessionId} messageId=${display?.messageId} —— 合并到正在跑的那一次`);
       }
-      return await promptsInFlight.run(sessionId, display?.messageId, () => sendPromptOnce(sessionId, prompt, projectId, display, model));
+      /*
+        右侧预览的来源判断：这一条 prompt 的票。**真正发出去**（sendPromptOnce 里 sendPrompt 那一下）才认领交过来的
+        Word / PPT 批注、才算这一轮；发之前就被拒掉（会话正忙 / 压缩中…）的什么都不动（OriginActivity.beginPrompt）。
+      */
+      const originKey = `${sessionId}|${display?.messageId ?? ''}`;
+      const originTurn = originActivity.beginPrompt(sessionId);
+      acpPromptOrigin.set(originKey, originTurn);
+      try {
+        return await promptsInFlight.run(sessionId, display?.messageId, () => sendPromptOnce(sessionId, prompt, projectId, display, model));
+      } finally {
+        if (acpPromptOrigin.get(originKey) === originTurn) acpPromptOrigin.delete(originKey);
+        originActivity.promptFinished(originTurn);
+      }
     } catch (err) {
       // LAST LINE OF DEFENCE for the ride-along marker. sendPromptOnce writes it
       // before the send and only its streaming catch used to take it back, so
@@ -15983,6 +16032,8 @@ ${hint}` : ''}` };
               }
               return pending;
             };
+            /* 右侧预览的来源判断：这一轮真的发出去了（acp:prompt 发的那一条才有票，见 acpPromptOrigin） */
+            { const ot = acpPromptOrigin.get(`${sessionId}|${display?.messageId ?? ''}`); if (ot) originActivity.promptSent(ot); }
             const pre = preResponse;
             preResponse = undefined;
             const result = pre ? await adoptPreResponse(pre) : await entry.client.sendPrompt(entry.cliSessionId, prompt);
@@ -16005,6 +16056,7 @@ ${hint}` : ''}` };
               entry.fileChanges = settled.calls;
               for (const id of settled.settled) {
                 mainWindow?.webContents.send('acp:update', { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed' } });
+                originActivity.commandEnd(`${sessionId}:${id}`);
               }
             }
             /*
@@ -16085,6 +16137,7 @@ ${hint}` : ''}` };
             */
             if (entry.profile.remote?.sshHost) runLocalActions(sessionId, entry, '\n');
             logger.info('prompt', `done sessionId=${sessionId} stopReason=${String(result?.stopReason ?? 'n/a')} produced=${producedOutput}`);
+            originActivity.sessionTurnEnded(sessionId);   // 这一轮完了：还开着的命令一律收尾（取消后适配器不再发最终状态）
             eventLog.appendEvent(sessionId, {
               ts: Date.now(),
               type: 'prompt_end',
@@ -16350,6 +16403,7 @@ ${hint}` : ''}` };
       logger.warn('prompt', `error sessionId=${sessionId} cli=${entry.cliSessionId}`
         + ` 工具=${entry.toolsThisTurn || 0} 最大工具输出=${entry.maxToolOutputThisTurn || 0}字符`
         + `: ${err?.message || err}${detail}`);
+      originActivity.sessionTurnEnded(sessionId);   // 出错的这一轮：开着的命令收尾（见 OriginActivity）
       /**
        * **去 kiro-cli 自己的日志里拿那句真话** ——「还是不知道为什么会断」。
        *
@@ -17050,10 +17104,12 @@ ${hint}` : ''}` };
       }
       /* 前一轮在等这个结果才肯交棒：不是「自己起了一轮」，那就放开（或者交给排着的下一个） */
       if (entry.limbo && !entry.turnRunning && !(entry.steeringInFlight || 0)) handOverTurn(sessionId, entry);
+      if (res.steered) originActivity.steered(sessionId);   // 交过来的批注由正在跑的这一轮处理
       return { steered: res.steered, reason: res.reason };
     }
     // Same cap as the prompt path: a steer can carry attachments too.
     const steered = entry.client.steer(entry.cliSessionId, capImageRefsInText(message));
+    if (steered) originActivity.steered(sessionId);   // 交过来的批注由正在跑的这一轮处理
     return { steered, reason: steered ? undefined : 'write-failed' };
   });
 
@@ -21032,20 +21088,24 @@ ${hint}` : ''}` };
       origin,
       ...(origin === 'kirolex' && hash ? { hash } : {}),
     });
+    if (stamp === 'gone') logger.info('write-origin', originLogLine(full, { origin: 'external' }));   // 删掉了：没得证明是谁，按外部记一行
     if (stamp === 'gone') { report('external'); return; }
     void historyOnViewerChange(full);   // 文件的历史版本：把上一次看到的那一版存下来（同一版只存一次）
     /* 大文件流式算哈希（异步）：算的期间文件又变了就不报这一次（新的那次自己会报） */
     void originHashOf(full).then((hash) => {
       if (viewerSeen.get(full) !== stamp) return;
-      const origin = writeLedger.classify(full, hash);
-      if (origin === 'kirolex' || !hash) { report(origin, hash); return; }
+      /* 哈希先认；对不上再看有没有会话正在跑命令 / 处理这份文件的批注（decideOrigin），每次判定都记一行 */
+      const verdict = decideOrigin(writeLedger.classify(full, hash), originActivity, full);
+      if (verdict.origin === 'kirolex' || !hash) { logger.info('write-origin', originLogLine(full, verdict)); report(verdict.origin, hash); return; }
       /*
         对不上时再等一小会儿复核一次：模型的工具可能先写盘、后发带着改动内容的那条更新（哈希是那时才记下的）。
         这期间文件又变了就不报这一次（新的那次自己会报）。
       */
       setTimeout(() => {
         if (viewerSeen.get(full) !== stamp) return;
-        report(writeLedger.classify(full, hash), hash);
+        const late = decideOrigin(writeLedger.classify(full, hash), originActivity, full);
+        logger.info('write-origin', originLogLine(full, late));
+        report(late.origin, hash);
       }, ORIGIN_RECHECK_MS);
     });
   }
@@ -22403,6 +22463,7 @@ ${hint}` : ''}` };
     { const advRefused = sessionId ? refuseAdvancedOnly(sessionId, 'review:backup-file') : null; if (advRefused) return { ok: false, error: advRefused }; }
     const t = reviewTarget(sessionId, filePath);
     if (!t.ok) return t;
+    noteReviewStarted(sessionId, filePath, 'handoff');   // 批注要交给会话改了（Word / PPT）：真正带着它的那一轮认领
     /* 远端文件：从那台机器读出来，存本机 —— 只备份读得全的（ssh 回来的是前 512KB），读不全就说清楚 */
     if (t.remote) {
       try {
@@ -22443,6 +22504,26 @@ ${hint}` : ''}` };
    * `expectBase`：盘上此刻必须正好是这一份才写 —— 改写跑的那几分钟里文件被别的改动动过，拼上去就是错位。
    * 远端文件（远程会话那台机器上的）经 ssh 写回同一个路径（`writeRemoteReviewFile`）。
    */
+  /**
+   * 一条预览批注开始处理（第 16 轮）：这期间这份文件的任何变化都算 KiroLex 的（`OriginActivity`）。
+   * `job` = 侧栏改写 / 改一页版面文字（KiroLex 排队跑的那一个任务，调用方在任务结束时 `reviewEnd`）；
+   * `handoff` = Word / PPT 的批注交给会话（由之后真正带着它的那一轮认领，那一轮做完就结束）。
+   * 本机文件才登记（远端文件预览栏不盯）。返回登记用的 key（没登记 = null）。
+   */
+  let reviewOriginSeq = 0;
+  const noteReviewStarted = (sessionId: string | null | undefined, filePath: unknown, kind: 'job' | 'handoff'): string | null => {
+    try {
+      if (!sessionId || typeof filePath !== 'string' || !filePath) return null;
+      const t = reviewTarget(sessionId, filePath);
+      if (!t.ok || t.remote) return null;
+      const key = `${kind}|${sessionId}|${pathKey(t.want)}|${++reviewOriginSeq}`;
+      if (kind === 'job') {
+        originActivity.reviewStart(key, { session: sessionId, file: t.want });
+        pendingReviewOrigin.set(sessionId, key);   // 紧接着的 enqueueRevise 取走，任务结束时收掉
+      } else originActivity.handoffStart(key, { session: sessionId, file: t.want });
+      return key;
+    } catch { return null; /* 登记不上只是这次变化按外部修改处理 */ }
+  };
   const writeReviewFile = async (sessionId: string | null | undefined, filePath: string, text: string, expectBase?: string): Promise<any> => {
     if (typeof text !== 'string' || !text.trim()) return { ok: false, error: tr('The content is empty, so nothing was written') };
     { const advRefused = sessionId ? refuseAdvancedOnly(sessionId, 'review:write-file') : null; if (advRefused) return { ok: false, error: advRefused }; }
@@ -22666,6 +22747,8 @@ ${hint}` : ''}` };
     */
     /** 这次提交最近问过模型的那一问的 messageId —— 失败时据它判还能不能按同一次接着来（`retrySameIf`）。 */
     let askedId: string | undefined;
+    /* 右侧预览的来源判断：从提交（含排队）到这个任务结束（成功 / 失败 / 取消），这份文件的变化都算 KiroLex 的 */
+    noteReviewStarted(sessionId, input?.apply?.path, 'job');
     const job = enqueueRevise(sessionId, async () => {
       try { return await reviseOnce(); } finally { tk.close(); }
     }, input?.label || tr('Revision'), ticketIn);
@@ -23240,6 +23323,8 @@ ${hint}` : ''}` };
     if (!(await findPythonPptx())) return { ok: false, error: noPythonPptxWhy(process.platform) };
     const tk = openTicket(typeof input?.ticket === 'string' ? input.ticket : undefined, sid);
     let slideAsk: string | undefined;
+    /* 右侧预览的来源判断：从提交（含排队）到这个任务结束（成功 / 失败 / 取消），这份 deck 的变化都算 KiroLex 的 */
+    noteReviewStarted(sid, input?.filePath, 'job');
     return enqueueRevise(sid, async () => {
       if (tk.cancelled()) { tk.close(); return { ok: false, cancelled: true }; }
       await ensureAttached(sid);

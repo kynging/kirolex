@@ -26,17 +26,19 @@ describe('主进程：判来源', () => {
   test('watcher 发出的每次变化都带着来源（按此刻盘上内容的哈希判）', () => {
     const fn = MAIN.slice(MAIN.indexOf('function viewerChanged(full: string): void {'));
     const body = fn.slice(0, fn.indexOf('\n  }\n'));
-    assert.match(body, /if \(stamp === 'gone'\) \{ report\('external'\); return; \}/);
+    assert.match(body, /if \(stamp === 'gone'\) logger\.info\('write-origin', originLogLine\(full, \{ origin: 'external' \}\)\);[^\n]*\n\s*if \(stamp === 'gone'\) \{ report\('external'\); return; \}/);
     /* 多大的文件都算哈希（大的流式、异步）；算完文件又变了就不报这一次 */
     assert.match(body, /void originHashOf\(full\)\.then\(\(hash\) => \{\n\s*if \(viewerSeen\.get\(full\) !== stamp\) return;/);
-    assert.match(body, /const origin = writeLedger\.classify\(full, hash\);/);
+    /* 哈希先认，对不上再看有没有会话正在跑命令 / 处理批注（第 16 轮）；每次判定记一行 [write-origin] */
+    assert.match(body, /const verdict = decideOrigin\(writeLedger\.classify\(full, hash\), originActivity, full\);/);
+    assert.match(body, /logger\.info\('write-origin', originLogLine\(full, verdict\)\);/);
     assert.match(body, /origin,\n/);
   });
 
   test('哈希对不上时等一会儿复核一次（工具可能先写盘、后发改动内容），复核前文件又变了就不报', () => {
     const fn = MAIN.slice(MAIN.indexOf('function viewerChanged(full: string): void {'));
     const body = fn.slice(0, fn.indexOf('\n  }\n'));
-    assert.match(body, /if \(viewerSeen\.get\(full\) !== stamp\) return;\n\s*report\(writeLedger\.classify\(full, hash\), hash\);/);
+    assert.match(body, /if \(viewerSeen\.get\(full\) !== stamp\) return;\n\s*const late = decideOrigin\(writeLedger\.classify\(full, hash\), originActivity, full\);\n\s*logger\.info\('write-origin', originLogLine\(full, late\)\);\n\s*report\(late\.origin, hash\);/);
   });
 
   test('批注写回：写盘之前记下要写的内容', () => {
@@ -337,4 +339,57 @@ describe('大页的性能保护走在实际取字路径上', () => {
     assert.match(PDF, /\{textChanges\.held && <span className="pv-change-held">\{t\('You were reading, so the view did not jump'\)\}<\/span>\}/);
     assert.doesNotMatch(PDF, /const zoomNav = /);
   });
+});
+
+describe('模型用命令改的文件 / 批注进行中的修改（第 16 轮）的接线', () => {
+  test('每条工具调用更新都过一遍命令登记：会话的工作目录（远程会话不算）、files 目录、localDir、本地工具目录', () => {
+    assert.match(MAIN, /noteCommandOrigin\(sessionId, toolCallId, next as any, u\?\.rawInput, status,\n\s*\[remoteHost \? '' : String\(entry\.cwd \|\| ''\), sessionFilesDir\(sessionId\), String\(entry\.localDir \|\| ''\), localToolsDirBySession\.get\(sessionId\) \|\| ''\]\);/);
+    const fn = MAIN.slice(MAIN.indexOf('function noteCommandOrigin('));
+    const body = fn.slice(0, fn.indexOf('\n}\n'));
+    assert.match(body, /if \(!isCommandCall\(call\)\) return;/);
+    assert.match(body, /if \(status === 'completed' \|\| status === 'failed'\) originActivity\.commandEnd\(key\);/);
+  });
+
+  test('命令收尾：这一轮完了 / 出错 / 被取消（工具收成 failed）/ 执行器没了 都结束这条会话开着的命令', () => {
+    assert.match(MAIN, /done sessionId=\$\{sessionId\} stopReason=[^\n]*\n\s*originActivity\.sessionTurnEnded\(sessionId\);/);
+    assert.match(MAIN, /: \$\{err\?\.message \|\| err\}\$\{detail\}`\);\n\s*originActivity\.sessionTurnEnded\(sessionId\);/);
+    assert.match(MAIN, /toolCallId: id, status: 'failed' \} \}\);\n\s*originActivity\.commandEnd\(`\$\{sessionId\}:\$\{id\}`\);/);
+    assert.match(MAIN, /function detachExecutor\(sessionId: string, opts: \{ killTree\?: boolean \} = \{\}\): Promise<void> \{\n\s*const entry = sessionClients\.get\(sessionId\);\n\s*if \(!entry\) return Promise\.resolve\(\);\n\s*originActivity\.sessionStopped\(sessionId\);/);
+    assert.doesNotMatch(MAIN, /originActivity\.turnStarted\(/, '不再按「这一轮出了第一条文字」认领（会被正在跑的旧一轮抢走）');
+  });
+
+  test('Word / PPT 交过来的批注：由之后那条 prompt（acp:prompt）或成功的 steer 认领，那一轮做完（finally）就结束', () => {
+    /* acp:prompt 只开一张票；真正 sendPrompt 那一下才 promptSent —— 发之前被拒（SESSION_BUSY）的只有 begin / finish，不动正在跑的那一轮 */
+    assert.match(MAIN, /const originTurn = originActivity\.beginPrompt\(sessionId\);\n\s*acpPromptOrigin\.set\(originKey, originTurn\);\n\s*try \{\n\s*return await promptsInFlight\.run\(sessionId, display\?\.messageId, \(\) => sendPromptOnce\(sessionId, prompt, projectId, display, model\)\);\n\s*\} finally \{\n\s*if \(acpPromptOrigin\.get\(originKey\) === originTurn\) acpPromptOrigin\.delete\(originKey\);\n\s*originActivity\.promptFinished\(originTurn\);\n\s*\}/);
+    const send = MAIN.slice(MAIN.indexOf('async function sendPromptOnce('));
+    const sent = send.indexOf("if (ot) originActivity.promptSent(ot); }");
+    const busy = send.indexOf("throw Object.assign(new Error(tr('Wait for the active turn (including context compaction) to finish before sending the queued message.')), { code: SESSION_BUSY });");
+    const real = send.indexOf('const result = pre ? await adoptPreResponse(pre) : await entry.client.sendPrompt(entry.cliSessionId, prompt);');
+    assert.ok(busy > 0 && sent > busy && sent < real, '在忙闸之后、真正发出去那一行之前');
+    assert.doesNotMatch(MAIN, /originActivity\.promptStarted\(/);
+    assert.match(MAIN, /if \(res\.steered\) originActivity\.steered\(sessionId\);/);
+    assert.match(MAIN, /if \(steered\) originActivity\.steered\(sessionId\);/);
+    assert.match(MAIN, /noteReviewStarted\(sessionId, filePath, 'handoff'\);/);
+  });
+
+  test('侧栏改写 / 改一页版面文字：绑定那一个任务 —— 提交（含排队）到任务结束（成功 / 失败 / 取消）', () => {
+    assert.ok(MAIN.includes("const noteReviewStarted = (sessionId: string | null | undefined, filePath: unknown, kind: 'job' | 'handoff'): string | null => {"));
+    /* 登记紧挨着 enqueueRevise（校验都过了才登记），enqueueRevise 取走并在这个任务结束时收掉 */
+    assert.match(MAIN, /noteReviewStarted\(sessionId, input\?\.apply\?\.path, 'job'\);\n\s*const job = enqueueRevise\(sessionId, async \(\) => \{/);
+    assert.match(MAIN, /noteReviewStarted\(sid, input\?\.filePath, 'job'\);\n\s*return enqueueRevise\(sid, async \(\) => \{/);
+    assert.match(MAIN, /pendingReviewOrigin\.set\(sessionId, key\);/);
+    const fn = MAIN.slice(MAIN.indexOf('function enqueueRevise<T>('));
+    const body = fn.slice(0, fn.indexOf('\n}\n'));
+    assert.match(body, /const originKey = pendingReviewOrigin\.get\(sessionId\);\n\s*pendingReviewOrigin\.delete\(sessionId\);\n\s*if \(originKey\) next\.finally\(\(\) => originActivity\.reviewEnd\(originKey\)\)\.catch\(\(\) => \{\}\);\n\s*return next;/);
+    assert.equal((MAIN.match(/^\s*noteReviewStarted\(/gm) || []).length, 3, '三处调用（备份 handoff、侧栏改写 job、改一页版面文字 job）');
+  });
+});
+
+test('执行器意外断开（disconnected 回调，过了身份守卫之后）也结束这条会话的来源记录', () => {
+  const at = MAIN.indexOf("client.on('disconnected'");
+  const h = MAIN.slice(at, at + 1600);
+  const guard = h.indexOf('if (sessionClients.get(sessionId) !== entry || retiringClients.has(client)) return;');
+  const stop = h.indexOf('originActivity.sessionStopped(sessionId);');
+  assert.ok(guard > 0 && stop > guard, '在身份守卫之后（换下来的旧执行器断开不算）');
+  assert.ok(stop < h.indexOf('sessionClients.delete(sessionId);'));
 });

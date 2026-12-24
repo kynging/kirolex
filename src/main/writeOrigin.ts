@@ -10,8 +10,9 @@
  *   - 模型的写文件工具不经过 KiroLex 写盘（执行器自己写），但 ACP 的工具调用里带着它要写什么：
  *     整份新内容（Write / create）、或者「把哪段换成哪段」（Edit / str_replace / diff）。按写之前那一版正文把这次改动
  *     算出来（`editCandidates`），记下结果的哈希；
- *   - 跑命令（execute）不知道它会写什么、写成什么样 —— **不认**，它造成的变化按外部修改处理。
- *     模型命令跑着的时候你在别的编辑器里改了文件，同样是对不上 → 提示，不会被当成 KiroLex 写的直接重载。
+ *   - 跑命令（execute）不知道它会写什么、写成什么样 —— 按哈希认不出。第 16 轮（2026-12-24）起另按**会话此刻在干什么**认：
+ *     命令进行中（及结束后 10 秒）这条会话目录下 / 命令里提到的文件、批注处理期间那份文件的变化算 KiroLex 的
+ *     （`OriginActivity` / `decideOrigin`，见文件末尾）；对不上的照旧按外部修改处理。
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -302,4 +303,239 @@ export function editCandidates(pres: Array<string | null | undefined>, edit: Too
       break;
   }
   return [...out];
+}
+
+/* ================================================================ 命令 / 批注进行中的修改 */
+
+/**
+ * **模型用命令改的文件也算 KiroLex 写的**（2026-12-24 第 16 轮）—— docx / pptx 这类二进制文件模型只能用命令改
+ * （python-docx、pandoc、脚本：local_bash / Bash / execute_bash / bg_run …），命令写成什么样事先算不出来，按哈希认不出，
+ * 原来一律当成外部修改，于是用户明明没在外面动过文件，预览栏顶上却出了「文件在 KiroLex 外被修改了」。
+ *
+ * 所以按**这条会话此刻在干什么**认：
+ *   - 某条会话正在跑命令类工具调用（及结束后 `graceMs` 之内），变化的文件在这条会话的工作目录 / files 目录 / localDir 下，
+ *     或者命令全文里出现了这个文件的路径 / 文件名 / 所在目录 → `by: 'command'`；
+ *   - 这份文件有预览批注正在处理（侧栏改写从提交、排队到任务结束；Word / PPT 批注交给会话之后，到真正带着它的那一轮做完为止）→ `by: 'review'`；
+ *   - 命令收尾：工具的最终状态、这一轮结束 / 出错 / 被取消、执行器没了，都算结束；一直没收尾的最多算 `COMMAND_MAX_MS`。
+ *   - 其余照旧按外部修改处理（哈希对得上的仍然先按哈希认，见 `WriteLedger`）。
+ */
+export type OriginBy = 'hash' | 'command' | 'review';
+export interface OriginVerdict { origin: ChangeOrigin; by?: OriginBy; session?: string }
+
+interface CommandRun { session: string; roots: string[]; text: string; startedAt: number; endedAt?: number }
+/**
+ * 一条正在处理的预览批注。`job` = 侧栏改写 / 改一页版面文字：KiroLex 自己排队、自己跑的那一个任务，从提交（含排队）到它结束
+ * （成功 / 失败 / 取消都算结束）。`handoff` = Word / PPT 的批注交给会话去改：要等**真正带着这条批注的那一轮**
+ * （提交之后那条会话发出的下一条 prompt，或者插进正在跑那一轮的那次 steer）—— 认领之后到那一轮做完为止。
+ */
+interface ReviewRun { kind: 'job' | 'handoff'; session: string; file: string; at: number; claimedBy?: number; endedAt?: number }
+
+/** 记多少个已经收尾的命令调用（防晚到的更新把它重新登记） */
+const DONE_COMMANDS_MAX = 2000;
+/** 命令结束后这么久之内的变化还算它的（watcher 防抖、文件系统写回有延迟） */
+export const COMMAND_GRACE_MS = 10_000;
+/** 一条命令一直没收到结束（取消后适配器不再发最终状态、执行器崩了……）最多算这么久，别永远把外部修改算成 KiroLex 的 */
+export const COMMAND_MAX_MS = 60 * 60_000;
+/** 交给会话的批注一直没有哪一轮来认领（消息没发出去 / 被丢了）最多等这么久 */
+export const REVIEW_MAX_MS = 15 * 60_000;
+/** 一条批注任务 / 认领它的那一轮最多算这么久（保险：结束的通知丢了也会过期） */
+export const REVIEW_JOB_MAX_MS = 60 * 60_000;
+
+const norm = (p: string) => {
+  const s = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+};
+
+/**
+ * 命令全文里**作为一个整体**出现了这个名字 / 路径（前后不是文件名里的字符）—— `a.md` 不会因为命令里有 `data.md` 就算对上。
+ * 引号、空格、斜杠、`>`、`=` 之类都算边界。
+ */
+function mentions(text: string, name: string): boolean {
+  if (!name) return false;
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^\\w.\\-\\u4e00-\\u9fff])${esc}($|[^\\w.\\-\\u4e00-\\u9fff])`).test(text);
+}
+
+/** 一条要发的 prompt（`beginPrompt` 给的）：`id` 只在真正发出去之后才有 */
+export interface PromptTicket { session: string; id?: number }
+
+export class OriginActivity {
+  private now: () => number;
+  private graceMs: number;
+  private commands = new Map<string, CommandRun>();
+  /**
+   * 已经收尾的命令调用（key）—— 记录本身过了 graceMs 会被清掉，可同一个调用的更新还可能晚到（适配器补发的最终状态、重放）：
+   * 认得出是已经结束的那一次，就不当成新命令重新登记。留最近 `DONE_COMMANDS_MAX` 个。
+   */
+  private doneCommands = new Set<string>();
+  private reviews = new Map<string, ReviewRun>();
+  /** 每条会话此刻在跑的 prompt（序号）—— 认领交过来的批注用 */
+  private running = new Map<string, number[]>();
+  private seq = 0;
+
+  constructor(opts: { now?: () => number; graceMs?: number } = {}) {
+    this.now = opts.now || Date.now;
+    this.graceMs = opts.graceMs ?? COMMAND_GRACE_MS;
+  }
+
+  /** 一次命令类工具调用开始 / 又来一条更新（命令全文常常后面的更新才带全，合进去） */
+  commandStart(key: string, run: { session: string; roots: string[]; command: string }): void {
+    if (this.doneCommands.has(key)) return;    // 已经收尾的调用（记录可能已经清掉了），晚到的更新不让它复活
+    const prev = this.commands.get(key);
+    const text = [prev?.text, run.command].filter(Boolean).join('\n');
+    const roots = [...new Set([...(prev?.roots || []), ...run.roots.filter(Boolean)])];
+    this.commands.set(key, { session: run.session, roots, text, startedAt: prev?.startedAt ?? this.now() });
+  }
+
+  commandEnd(key: string): void {
+    const c = this.commands.get(key);
+    if (c && c.endedAt === undefined) c.endedAt = this.now();
+    this.markCommandDone(key);
+  }
+
+  private markCommandDone(key: string): void {
+    this.doneCommands.delete(key);
+    this.doneCommands.add(key);
+    while (this.doneCommands.size > DONE_COMMANDS_MAX) this.doneCommands.delete(this.doneCommands.values().next().value as string);
+  }
+
+  /**
+   * 这条会话这一轮结束了（正常结束、出错、被取消）：它还开着的命令一律收尾 —— 取消之后 Claude / Codex 不会再发
+   * 那条命令的最终状态，不收的话它会一直算「正在跑」。
+   */
+  sessionTurnEnded(session: string): void {
+    const now = this.now();
+    for (const [k, c] of this.commands) {
+      if (c.session === session && c.endedAt === undefined) { c.endedAt = now; this.markCommandDone(k); }
+    }
+  }
+
+  /** 这条会话的执行器没了（断开 / 回收 / 崩了）：命令、交过来还没做完的批注、在跑的 prompt 都到此为止 */
+  sessionStopped(session: string): void {
+    this.sessionTurnEnded(session);
+    const now = this.now();
+    for (const r of this.reviews.values()) if (r.session === session && r.kind === 'handoff' && r.endedAt === undefined) r.endedAt = now;
+    this.running.delete(session);
+  }
+
+  /** 一个批注任务（侧栏改写 / 改一页版面文字）提交了 —— 从这里（含排队）到 `reviewEnd`（任务结束：成功 / 失败 / 取消） */
+  reviewStart(key: string, run: { session: string; file: string }): void {
+    this.reviews.set(key, { kind: 'job', session: run.session, file: pathKey(run.file), at: this.now() });
+  }
+
+  reviewEnd(key: string): void {
+    const r = this.reviews.get(key);
+    if (r && r.endedAt === undefined) r.endedAt = this.now();
+  }
+
+  /**
+   * Word / PPT 的批注要交给会话改了（备份那一下）。还没有哪一轮认领它：等这条会话**之后真正发出去**的下一条 prompt
+   * （`promptSent`）或插进正在跑那一轮的 steer（`steered`）认领，那一轮做完（`promptFinished`）就结束。
+   * 会话正忙时提交的：正在跑的那一轮是之前就开始的，**不认领**，它结束了也不影响这一条。
+   */
+  handoffStart(key: string, run: { session: string; file: string }): void {
+    this.reviews.set(key, { kind: 'handoff', session: run.session, file: pathKey(run.file), at: this.now() });
+  }
+
+  /**
+   * 收到一条要发的 prompt（还没发）。返回一张票：**真正发出去**时调 `promptSent`，不管成没成都在最后调 `promptFinished`。
+   * 发之前就被拒掉的（会话正忙、压缩中…）只有 begin / finish、没有 sent —— 什么都不动：不认领批注，不收正在跑那一轮的命令。
+   */
+  beginPrompt(session: string): PromptTicket {
+    return { session };
+  }
+
+  /** 这张票的 prompt 真的发出去了：之前交过来、还没被认领的批注由这一轮处理（重发不会再认领一次） */
+  promptSent(t: PromptTicket): void {
+    if (t.id !== undefined) return;
+    const id = ++this.seq;
+    t.id = id;
+    this.running.set(t.session, [...(this.running.get(t.session) || []), id]);
+    for (const r of this.reviews.values()) {
+      if (r.session === t.session && r.kind === 'handoff' && r.endedAt === undefined && r.claimedBy === undefined) r.claimedBy = id;
+    }
+  }
+
+  /** 一条消息插进了正在跑的那一轮（steer 成功）：还没被认领的批注由正在跑的这一轮处理 */
+  steered(session: string): void {
+    const ids = this.running.get(session) || [];
+    const id = ids[ids.length - 1];
+    if (id === undefined) return;
+    for (const r of this.reviews.values()) {
+      if (r.session === session && r.kind === 'handoff' && r.endedAt === undefined && r.claimedBy === undefined) r.claimedBy = id;
+    }
+  }
+
+  /**
+   * 这张票的 prompt 结束了（成功 / 失败）。**没真正发出去的**（发之前被拒）什么都不做；发出去的：它认领的批注到此结束，
+   * 这条会话还开着的命令也收尾（这一轮都完了）。
+   */
+  promptFinished(t: PromptTicket): void {
+    const id = t.id;
+    if (id === undefined) return;
+    const now = this.now();
+    for (const r of this.reviews.values()) if (r.claimedBy === id && r.endedAt === undefined) r.endedAt = now;
+    const left = (this.running.get(t.session) || []).filter((x) => x !== id);
+    if (left.length) this.running.set(t.session, left); else this.running.delete(t.session);
+    this.sessionTurnEnded(t.session);
+  }
+
+  /** 这份文件的这次变化能不能归到某条会话正在做的事上（不能 = null） */
+  attribute(file: string): { by: 'command' | 'review'; session: string } | null {
+    const now = this.now();
+    this.prune(now);
+    const fk = pathKey(file);
+    for (const r of this.reviews.values()) {
+      if (r.file === fk && this.reviewLive(r, now)) return { by: 'review', session: r.session };
+    }
+    const f = norm(file);
+    const base = f.slice(f.lastIndexOf('/') + 1);
+    const dir = f.slice(0, f.lastIndexOf('/'));
+    for (const c of this.commands.values()) {
+      if (!this.commandLive(c, now)) continue;
+      if (c.roots.some((r) => { const n = norm(r); return !!n && (f === n || f.startsWith(n + '/')); })) return { by: 'command', session: c.session };
+      const t = norm(c.text);
+      if (t && (mentions(t, base) || mentions(t, dir))) return { by: 'command', session: c.session };
+    }
+    return null;
+  }
+
+  /** 命令此刻还算不算数：在跑（没超过上限）、或者结束不到 graceMs */
+  private commandLive(c: CommandRun, now: number): boolean {
+    const end = c.endedAt ?? (now - c.startedAt >= COMMAND_MAX_MS ? c.startedAt + COMMAND_MAX_MS : undefined);
+    return end === undefined || now - end <= this.graceMs;
+  }
+
+  private reviewLive(r: ReviewRun, now: number): boolean {
+    if (r.endedAt !== undefined) return now - r.endedAt <= this.graceMs;
+    const cap = r.kind === 'handoff' && r.claimedBy === undefined ? REVIEW_MAX_MS : REVIEW_JOB_MAX_MS;
+    return now - r.at < cap;
+  }
+
+  private prune(now: number): void {
+    /* 清掉的命令记成「已结束」（含一直没收尾、超过上限的那种），晚到的更新不让它复活 */
+    for (const [k, c] of this.commands) if (!this.commandLive(c, now)) { this.commands.delete(k); this.markCommandDone(k); }
+    for (const [k, r] of this.reviews) if (!this.reviewLive(r, now)) this.reviews.delete(k);
+  }
+}
+
+/**
+ * 一次变化的最终判定：哈希对得上（`WriteLedger.classify`）先认 —— `by: 'hash'`；对不上再看有没有会话正在跑命令 / 处理批注。
+ */
+export function decideOrigin(byHash: ChangeOrigin, activity: OriginActivity, file: string): OriginVerdict {
+  if (byHash === 'kirolex') return { origin: 'kirolex', by: 'hash' };
+  const a = activity.attribute(file);
+  return a ? { origin: 'kirolex', by: a.by, session: a.session } : { origin: 'external' };
+}
+
+/** 主日志的那一行（下次能直接查）：`[write-origin] <path> origin=… by=… session=…` 里 `[write-origin]` 之后那部分 */
+export function originLogLine(file: string, v: OriginVerdict): string {
+  return `${file} origin=${v.origin} by=${v.by ?? 'none'} session=${v.session ?? '-'}`;
+}
+
+/** 命令类工具调用的命令全文（rawInput 里的 command —— 字符串或 argv 数组 —— 没有就用标题） */
+export function commandTextOf(rawInput: any, title?: string): string {
+  const c = rawInput?.command ?? rawInput?.cmd ?? rawInput?.script;
+  const text = Array.isArray(c) ? c.map(String).join(' ') : typeof c === 'string' ? c : '';
+  return [text, title || ''].filter(Boolean).join('\n');
 }
