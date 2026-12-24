@@ -6,6 +6,7 @@ import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
 import { PrintBaseline, printAllPages, pagePairs, pdfChangeList, shouldAutoJump, stepIndex } from '../previewChanges';
 import { diffPageText, extractPageItems, type PdfMark, type PdfTextItem } from '../pdfTextDiff';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
+import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -59,7 +60,17 @@ const PdfMarksLayer: React.FC<{ marks: PdfMark[]; page: number; gen: number; cur
 };
 
 /** 页上的一条批注高亮：哪一条（键）、哪一种、这一页文字里的 [start, end)。 */
-export interface QuoteHl { key: string; kind: QuoteKind; start: number; end: number; title?: string; active?: boolean }
+export interface QuoteHl {
+  key: string; kind: QuoteKind; start: number; end: number; title?: string; active?: boolean;
+  /** 开着的那条：写意见的框，浮在**选中的文字下面**（`QuoteFloat`，放不下就翻到上面） */
+  box?: React.ReactNode;
+  /** 别的那几条：高亮末尾的小状态标记，悬停 / 点开看原文、意见、操作（`QuoteBadge`） */
+  badge?: QuoteBadgeSpec;
+}
+/** 状态标记长什么样：哪种状态、标记上的字、悬停的说明、展开的浮层。 */
+export interface QuoteBadgeSpec { tone: 'mark' | 'queued' | 'running' | 'done' | 'fail'; icon: string; label: string; pop: React.ReactNode }
+/** 不挂在高亮上的标记（改好了、原文已经变了的那条 —— 按它最后在页上的位置钉着，见 `quoteSpot`）。 */
+export interface QuotePin { key: string; x: number; y: number; badge: QuoteBadgeSpec }
 /** 选中的那一段：第几页、这一页文字里的 [start, end)、这一页的文字（同 `pageTextOfItems` 的口径）、选区在屏幕上的位置。 */
 export interface QuoteSelection {
   page: number; start: number; end: number; text: string;
@@ -67,6 +78,8 @@ export interface QuoteSelection {
 }
 export interface QuoteLayerApi {
   marksFor: (page: number) => QuoteHl[];
+  /** 这一页上钉着的状态标记（不跟着某段高亮的那种） */
+  pinsFor?: (page: number) => QuotePin[];
   onSelect: (sel: QuoteSelection | null) => void;
   /** `src` = 这些文字取自哪一份 PDF 字节（上层只认当前那一份 —— 重新转换期间旧那份取完的文字不算） */
   onTexts: (texts: string[], src: Uint8Array) => void;
@@ -137,15 +150,73 @@ function quoteRects(root: HTMLElement, start: number, end: number): Array<{ x: n
 }
 
 /**
+ * 每条标记**最后一次在页上量到的位置**（高亮末尾，占页宽高的比例）—— 改好之后原文多半变了、在新文档里找不到了，
+ * 「已改好」那个标记就钉在这里一会儿（ReviewPane 的 `pinsFor`）。模块级：页重画、pane 换了也还在。
+ */
+const lastQuoteSpot = new Map<string, { page: number; x: number; y: number }>();
+export function quoteSpot(key: string): { page: number; x: number; y: number } | undefined {
+  return lastQuoteSpot.get(key);
+}
+
+/**
+ * **写意见的框，浮在选中的文字下面**（第 11 轮「不要放到这一页的下面」）—— 页这一格里的浮层（跟着页滚），
+ * 位置按 `placeQuoteFloat` 算：最后一行底边往下、对齐选区起点，放不下翻到上面，左右不出这一格。量一次框多大再摆。
+ */
+const QuoteFloat: React.FC<{ boxes: Array<{ x: number; y: number; w: number; h: number }>; area: { w: number; h: number }; children: React.ReactNode }> = ({ boxes, area, children }) => {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      setSize((cur) => (Math.abs(cur.w - r.width) > 0.5 || Math.abs(cur.h - r.height) > 0.5 ? { w: r.width, h: r.height } : cur));
+    };
+    measure();
+    /* 写着写着框变高了（换行）也重新摆 —— 翻到上面的那种要往上挪 */
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const px = boxes.map((b) => ({ x: b.x * area.w, y: b.y * area.h, w: b.w * area.w, h: b.h * area.h }));
+  const at = placeQuoteFloat({ rects: px, box: size, area, gap: 6, margin: 4 });
+  return (
+    <div
+      ref={ref}
+      className={`pv-quote-float${at?.above ? ' above' : ''} nopan nodrag`}
+      style={{ left: at?.left ?? 0, top: at?.top ?? 0, visibility: at ? undefined : 'hidden' }}
+    >{children}</div>
+  );
+};
+
+/** 高亮末尾的小状态标记：悬停或点一下展开小浮层（原文、意见、操作按钮）。靠右的那几个浮层往左开，不出这一页。 */
+const QuoteBadge: React.FC<{ x: number; y: number; spec: QuoteBadgeSpec }> = ({ x, y, spec }) => {
+  const [open, setOpen] = useState(false);
+  const pct = (v: number) => `${(v * 100).toFixed(3)}%`;
+  return (
+    <div
+      className={`pv-quote-status pv-quote-status-${spec.tone}${open ? ' open' : ''}${x > 0.55 ? ' flip' : ''}`}
+      style={{ left: pct(x), top: pct(y) }}
+    >
+      <button type="button" className="pv-quote-badge nopan nodrag" title={spec.label} aria-label={spec.label} aria-expanded={open}
+        onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}>{spec.icon}</button>
+      <div className="pv-quote-pop">{spec.pop}</div>
+    </div>
+  );
+};
+
+/**
  * **文字层**（pdf.js `TextLayer`）—— 透明的字叠在 canvas 上，和它对齐，能用鼠标选。位置是占页宽高的百分比、字号跟着
  * `--scale-factor`，所以缩略图和放大视图各叠一层、画多大都对得上。下面一层画批注高亮（💬 黄底、✕ 红色删除线、＋ 绿色插入符）：
  * 按这一页文字里的偏移在文字层的 DOM 上量出那几块。文字层出不来（扫描件、出错）只是不能选字，页照样看。
  */
-const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: QuoteHl[] }> = ({ doc, index, scale, marks }) => {
+const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: QuoteHl[]; pins?: QuotePin[] }> = ({ doc, index, scale, marks, pins }) => {
   const ref = useRef<HTMLDivElement | null>(null);
   /** 文字层第几次排好（排好之后才量得出高亮的位置） */
   const [gen, setGen] = useState(0);
   const [rects, setRects] = useState<Array<{ key: string; kind: QuoteKind; active?: boolean; title?: string; boxes: Array<{ x: number; y: number; w: number; h: number }> }>>([]);
+  /** 这一页（文字层）此刻多大 —— 框按像素摆，比例坐标乘它 */
+  const [area, setArea] = useState({ w: 0, h: 0 });
   useEffect(() => {
     const el = ref.current;
     if (!el || !(scale > 0)) return;
@@ -171,7 +242,11 @@ const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: Qu
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !gen) { setRects([]); return; }
-    setRects(marks.map((m) => ({ key: m.key, kind: m.kind, active: m.active, title: m.title, boxes: quoteRects(el, m.start, m.end) })));
+    const next = marks.map((m) => ({ key: m.key, kind: m.kind, active: m.active, title: m.title, boxes: quoteRects(el, m.start, m.end) }));
+    for (const r of next) { const spot = quoteBadgeSpot(r.boxes); if (spot) lastQuoteSpot.set(r.key, { page: index, ...spot }); }
+    const box = el.getBoundingClientRect();
+    setArea((cur) => (cur.w === box.width && cur.h === box.height ? cur : { w: box.width, h: box.height }));
+    setRects(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gen, sig]);
   const pct = (v: number) => `${(v * 100).toFixed(3)}%`;
@@ -193,6 +268,17 @@ const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: Qu
         })}
       </div>
       <div className="textLayer" ref={ref} data-quote-page={index} />
+      {/* 框和状态标记压在文字层上面；这一层本身不接鼠标，只有它们接 */}
+      <div className="pv-quote-floats">
+        {rects.map((r) => {
+          const m = marks.find((x) => x.key === r.key);
+          if (!m || !r.boxes.length) return null;
+          if (m.box) return <QuoteFloat key={`${r.key}:box`} boxes={r.boxes} area={area}>{m.box}</QuoteFloat>;
+          const spot = m.badge ? quoteBadgeSpot(r.boxes) : null;
+          return spot && m.badge ? <QuoteBadge key={`${r.key}:badge`} x={spot.x} y={spot.y} spec={m.badge} /> : null;
+        })}
+        {(pins || []).map((p) => <QuoteBadge key={`${p.key}:pin`} x={p.x} y={p.y} spec={p.badge} />)}
+      </div>
     </>
   );
 };
@@ -210,7 +296,8 @@ const PdfPage: React.FC<{
   current?: string | null;
   /** 叠文字层（能选字）+ 这一页的批注高亮 —— 不给就没有文字层（PPT 那侧照旧） */
   quoteMarks?: QuoteHl[];
-}> = ({ doc, index, width, marks, markGen = 0, current, quoteMarks }) => {
+  quotePins?: QuotePin[];
+}> = ({ doc, index, width, marks, markGen = 0, current, quoteMarks, quotePins }) => {
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   /** 这一页 scale = 1 时多宽（文字层按 CSS 宽度 / 它 换算） */
@@ -313,7 +400,7 @@ const PdfPage: React.FC<{
           /* CSS 尺寸按比例给：画之前用来占位，画完之后保证不被拉伸变形 */
           style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
         />
-        {quoteMarks && near && baseW > 0 && width > 0 && <PdfTextLayer doc={doc} index={index} scale={width / baseW} marks={quoteMarks} />}
+        {quoteMarks && near && baseW > 0 && width > 0 && <PdfTextLayer doc={doc} index={index} scale={width / baseW} marks={quoteMarks} pins={quotePins} />}
         {marks && marks.length > 0 && <PdfMarksLayer marks={marks} page={index} gen={markGen} current={current} />}
       </div>
       {pageWhy && (
@@ -855,7 +942,8 @@ export const PdfView: React.FC<{
               className={`rv-pdf-cell${changedSet.has(i + 1) ? ` pv-page-flash pv-flash-${(pageChanges?.gen || 0) % 2}` : ''}`}
             >
               <PdfPage doc={doc} index={i + 1} width={width} marks={textChanges?.byPage[i + 1]} markGen={textChanges?.gen} current={currentKey}
-                quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined} />
+                quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
+                quotePins={quoteLayer?.pinsFor?.(i + 1)} />
               {changedSet.has(i + 1) && <span className="pv-page-badge" title={t('This page changed in the last edit')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/* 版面那条通道的入口挂在页底下（`belowFor`） */}

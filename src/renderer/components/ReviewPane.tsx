@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CommentBox, CommentOpener } from './CommentBox';
-import { PdfView, type QuoteSelection } from './PdfView';
+import { PdfView, quoteSpot, type QuoteSelection, type QuoteBadgeSpec } from './PdfView';
 import {
   anchorFromRange, locateQuote, parseQuoteKey, quoteAlive, quoteHandOffRules, quoteKey, quotePromptLine, quotesToSave, restoreQuotes,
   liveQuotes, newQuoteId, shortQuote, quoteListPage, type QuoteHit, type QuoteKind, type QuoteMark, type QuoteStatus,
@@ -73,7 +73,7 @@ type PaneApi = {
   setMarkOrder: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setNotes: React.Dispatch<React.SetStateAction<string[] | null>>;
   setQuotes: React.Dispatch<React.SetStateAction<Record<string, QuoteMark>>>;
-  setLiveDone: React.Dispatch<React.SetStateAction<Array<{ id: string; page: number; label: string }>>>;
+  setLiveDone: React.Dispatch<React.SetStateAction<Array<{ id: string; page: number; label: string; key?: string }>>>;
   /** 页文字 —— 只给 `since` 之后确认为当前这一版的那份，否则 null（Word 实时改发之前重新找原文用） */
   textsSince: (since: number) => string[] | null;
   typeDraft: (key: string, next: string) => void;
@@ -410,7 +410,7 @@ export const ReviewPane: React.FC<{
   const quotesRef = useRef(quotes);
   quotesRef.current = quotes;
   /** Word 实时改：刚改好的那几条（原位说一句「已改好」，一会儿自己收起）。 */
-  const [liveDone, setLiveDone] = useState<Array<{ id: string; page: number; label: string }>>([]);
+  const [liveDone, setLiveDone] = useState<Array<{ id: string; page: number; label: string; key?: string }>>([]);
   useEffect(() => {
     if (!liveDone.length) return;
     const timer = window.setTimeout(() => setLiveDone((cur) => cur.slice(1)), 15000);
@@ -1761,7 +1761,7 @@ export const ReviewPane: React.FC<{
       if (res.ok) {
         if (isQuote) livePane().setQuotes((cur) => { if (!(key in cur)) return cur; const n = { ...cur }; delete n[key]; return n; });
         livePane().setMarkOrder((cur) => { if (!(key in cur)) return cur; const n = { ...cur }; delete n[key]; return n; });
-        livePane().setLiveDone((cur) => [...cur, { id: ticket, page, label }]);
+        livePane().setLiveDone((cur) => [...cur, { id: ticket, page, label, ...(isQuote ? { key } : {}) }]);
         return true;
       }
       putBack();
@@ -1878,7 +1878,8 @@ export const ReviewPane: React.FC<{
     <button type="button" className="rt-hist-btn rv-live-retry nopan nodrag" title={t('Send this one to the session again')} onClick={resend}>{t('Retry')}</button>
   ) : null);
   /** 这一页刚改好的那几条（Word 实时改）—— 一会儿自己收起，也可以点掉。 */
-  const liveDoneRows = (page: number) => liveDone.filter((d) => d.page === page).map((d) => (
+  /* 对着原文、在页上有位置的那几条的「已改好」钉在页上（`pinsFor`），这里只列按页的、整份的 */
+  const liveDoneRows = (page: number) => liveDone.filter((d) => d.page === page && !(d.key && quoteSpot(d.key))).map((d) => (
     <div key={d.id} className="rv-live-done" role="status">
       <span>{t('✓ Changed: {what}', { what: d.label })}</span>
       <button type="button" className="rt-hist-btn nopan nodrag" title={t('Dismiss')} onClick={() => setLiveDone((cur) => cur.filter((x) => x.id !== d.id))}>✕</button>
@@ -1942,9 +1943,65 @@ export const ReviewPane: React.FC<{
     setQuoteOpen(key);
   };
 
+  /** 这一条交出去了、在队列里，而且在页上找得到位置 —— 它的排队 / 正在改显示在高亮旁边的标记里，页底下不再列 */
+  const pinnedJob = (j: Job) => { const k = j.persist?.key; return !!k && !!parseQuoteKey(k) && !!located[k]; };
+
   /**
-   * 这一页上对着原文的那几条（按在页上的先后）：开着的那条是框（和页级的 💬 / ＋ 同一个 `markBox`），其余收成一行 ——
-   * 种类 +「原文」+ 意见；点它接着改，✕ 去掉。原文此刻在文档里找不到的标「原文已变」（提交时不发）。
+   * 高亮末尾那个小状态标记（第 11 轮：「状态显示在页上那段批注高亮的旁边」）：排队 / 正在改 / 没改成 + 重试 / 还没发的意见。
+   * 悬停或点一下展开小浮层：选中的原文、意见、这一条现在怎样、操作（重试 / 撤销 / 接着改）。
+   */
+  const quoteBadge = (k: string): QuoteBadgeSpec => {
+    const m = quotes[k];
+    const glyph = QUOTE_GLYPH[m.kind];
+    const job = jobs.find((j) => j.persist?.key === k);
+    const said = m.kind === 'drop' ? t('Delete this passage') : String((job ? job.persist?.text : draftLive[k]) || '').trim();
+    const note = applyNote[k];
+    const reopen = m.kind === 'drop' ? undefined : () => { closeBoxes(); setQuoteOpen(k); };
+    let tone: QuoteBadgeSpec['tone'] = 'mark';
+    let icon = glyph;
+    let label = said;
+    if (job) {
+      tone = job.state === 'running' ? 'running' : 'queued';
+      icon = job.state === 'running' ? '…' : '⏳';
+      label = job.state === 'running' ? t('The session is changing this…') : t('Queued ({n} ahead)', { n: jobs.findIndex((x) => x.id === job.id) });
+    } else if (note) {
+      tone = 'fail';
+      icon = '!';
+      label = note;
+    }
+    const pop = (
+      <div className="pv-quote-pop-body" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="pv-quote-pop-orig">{glyph}「{shortQuote(m.anchor.quote, 60)}」</div>
+        {said && <div className="pv-quote-pop-said">{said}</div>}
+        {(job || note) && <div className={`pv-quote-pop-state ${tone}`}>{label}</div>}
+        <div className="pv-quote-pop-actions">
+          {job ? (job.cancel && <button type="button" className="rt-hist-btn nopan nodrag" onClick={() => job.cancel!()}>{t('Cancel')}</button>) : (
+            <>
+              {wordLive && note && <button type="button" className="rt-hist-btn nopan nodrag" title={t('Send this one to the session again')} onClick={() => sendQuote(k)}>{t('Retry')}</button>}
+              {reopen && <button type="button" className="rt-hist-btn nopan nodrag" title={t('Edit this mark')} onClick={reopen}>{t('Keep editing')}</button>}
+              <button type="button" className="rt-hist-btn rt-hist-del nopan nodrag" title={t('Remove this mark')} onClick={() => removeQuote(k)}>{t('Undo this mark')}</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+    return { tone, icon, label, pop };
+  };
+  /** 开着的那条的框（💬 / ＋）—— Word 实时改是「发送 / 取消」的框，PDF 照旧是积累模式的那个。在页上时浮在选中的文字下面。 */
+  const quoteBox = (k: string, page: number) => {
+    const m = quotes[k];
+    const short = shortQuote(m.anchor.quote);
+    const header = m.kind === 'insert' ? t('+ Add after "{quote}" on page {page}', { quote: short, page }) : t('💬 Change "{quote}" on page {page}', { quote: short, page });
+    const placeholder = m.kind === 'insert' ? t('What should be added after it?') : t('How should this text change?');
+    return wordLive
+      ? liveBox(k, header, placeholder, () => sendQuote(k), () => setQuoteOpen(null))
+      : markBox(k, header, placeholder, QUOTE_GLYPH[m.kind], () => setQuoteOpen(null));
+  };
+
+  /**
+   * 这一页上**找不到位置**的那几条对着原文的标记（原文已变、所在页已经没了、还没核对完）——它们没法挂在页上，
+   * 只好在页底下（页没了的在最后一页底下）列出来：种类 +「原文」+ 意见，可以看、可以撤销。
+   * 找得到位置的那几条都在页上：开着的框浮在选中的文字下面，别的是高亮末尾的状态标记（第 11 轮）。
    */
   const quoteRows = (page: number) => {
     if (!quotable) return null;
@@ -1952,7 +2009,7 @@ export const ReviewPane: React.FC<{
     /* 已经交给会话、在队列里的那几条在这一页的队列行里显示（排队 / 正在改），这里不重复 */
     const queued = new Set(jobs.map((j) => j.persist?.key).filter(Boolean));
     const keys = Object.keys(quotes)
-      .filter((k) => !queued.has(k) && quoteListPage(quotePage(k), pageCount || 0) === page)
+      .filter((k) => !queued.has(k) && !located[k] && quoteListPage(quotePage(k), pageCount || 0) === page)
       .sort((a, b) => (located[a]?.start ?? 0) - (located[b]?.start ?? 0));
     if (!keys.length) return null;
     return (
@@ -1963,12 +2020,7 @@ export const ReviewPane: React.FC<{
           const short = shortQuote(m.anchor.quote);
           if (quoteOpen === k) {
             return (
-              <React.Fragment key={k}>
-                {(wordLive ? (h: string, p: string) => liveBox(k, h, p, () => sendQuote(k), () => setQuoteOpen(null)) : (h: string, p: string) => markBox(k, h, p, glyph, () => setQuoteOpen(null)))(
-                  m.kind === 'insert' ? t('+ Add after "{quote}" on page {page}', { quote: short, page }) : t('💬 Change "{quote}" on page {page}', { quote: short, page }),
-                  m.kind === 'insert' ? t('What should be added after it?') : t('How should this text change?'),
-                )}
-              </React.Fragment>
+              <React.Fragment key={k}>{quoteBox(k, page)}</React.Fragment>
             );
           }
           if (!quoteAlive(m, draftLive[k])) return null;
@@ -2043,7 +2095,7 @@ export const ReviewPane: React.FC<{
 
   const pageToolRow = (page: number) => {
     if (!on) return null;
-    const busy = jobs.filter((j) => j.line === page && j.kind !== 'note' && j.kind !== 'whole');
+    const busy = jobs.filter((j) => j.line === page && j.kind !== 'note' && j.kind !== 'whole' && !pinnedJob(j));
     /* 积累模式：这一页有活在跑时只显示它在跑；Word 实时改：照样能接着写下一条（排在后面，一条条改） */
     if (busy.length && !wordLive) return <>{busy.map(jobRow)}</>;
     const open = openAt === page;
@@ -2388,7 +2440,32 @@ export const ReviewPane: React.FC<{
               marksFor: (page) => Object.keys(quotes).flatMap((k) => {
                 const hit = located[k];
                 if (!hit || hit.page !== page || !(quoteAlive(quotes[k], draftLive[k]) || quoteOpen === k || jobs.some((j) => j.persist?.key === k))) return [];
-                return [{ key: k, kind: quotes[k].kind, start: hit.start, end: hit.end, active: quoteOpen === k }];
+                return [{
+                  key: k, kind: quotes[k].kind, start: hit.start, end: hit.end, active: quoteOpen === k,
+                  /* 开着的那条：框浮在选中的文字下面；别的：高亮末尾的状态标记 */
+                  box: quoteOpen === k ? quoteBox(k, hit.page) : undefined,
+                  badge: quoteOpen === k ? undefined : quoteBadge(k),
+                }];
+              }),
+              /* 改好了的那几条（Word 实时改）：原文多半已经变了，「✓ 已改好」钉在它最后在页上的位置，一会儿自己收起 */
+              pinsFor: (page) => liveDone.flatMap((d) => {
+                const spot = d.key ? quoteSpot(d.key) : undefined;
+                if (!spot || spot.page !== page) return [];
+                const what = t('✓ Changed: {what}', { what: d.label });
+                return [{
+                  key: d.id, x: spot.x, y: spot.y,
+                  badge: {
+                    tone: 'done' as const, icon: '✓', label: what,
+                    pop: (
+                      <div className="pv-quote-pop-body">
+                        <div className="pv-quote-pop-state done">{what}</div>
+                        <div className="pv-quote-pop-actions">
+                          <button type="button" className="rt-hist-btn nopan nodrag" onClick={() => setLiveDone((cur) => cur.filter((x) => x.id !== d.id))}>{t('Dismiss')}</button>
+                        </div>
+                      </div>
+                    ),
+                  },
+                }];
               }),
               onSelect: setQuoteSel,
               onTexts: (texts, src) => { if (src === bytesRef.current) setPageTexts(texts); },

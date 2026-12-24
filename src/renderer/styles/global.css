@@ -11885,6 +11885,46 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   background: var(--success); color: white; font: 700 10px/12px sans-serif; text-align: center;
 }
 .pv-quote-caret.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+/*
+  选中文字批注的框和状态标记（第 11 轮：框出现在选中的文字下面，状态挂在高亮旁边）——
+  都是页这一格（.pv-pdf-box）里的浮层，跟着页一起滚；这一层本身不接鼠标，只有框和标记接。
+*/
+.pv-quote-floats { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
+.pv-quote-float {
+  position: absolute; z-index: 5; pointer-events: auto; box-sizing: border-box;
+  width: min(440px, calc(100% - 8px)); padding: 6px 8px 8px; text-align: left;
+  background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .28);
+}
+.pv-quote-float .rv-note-slot { margin: 0; }
+.pv-quote-status { position: absolute; z-index: 4; pointer-events: auto; transform: translate(2px, -70%); }
+.pv-quote-badge {
+  min-width: 16px; height: 16px; padding: 0 3px; border-radius: 999px; cursor: pointer;
+  font: 700 10px/14px sans-serif; text-align: center;
+  border: 1px solid var(--border-strong); background: var(--bg-secondary); color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25);
+}
+.pv-quote-status-queued .pv-quote-badge { color: var(--text-secondary); }
+.pv-quote-status-running .pv-quote-badge { color: var(--accent); border-color: var(--accent); }
+.pv-quote-status-done .pv-quote-badge { color: white; background: var(--success); border-color: var(--success); }
+.pv-quote-status-fail .pv-quote-badge { color: white; background: var(--error); border-color: var(--error); }
+/* 悬停或点开才出来的小浮层：选中的原文、意见、状态、操作 */
+.pv-quote-pop {
+  display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 6; width: 260px; box-sizing: border-box;
+  padding: 6px 8px; text-align: left; font-size: 11px; line-height: 1.5;
+  background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 7px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .28); color: var(--text-primary);
+}
+.pv-quote-status.flip .pv-quote-pop { left: auto; right: 0; }
+.pv-quote-status:hover .pv-quote-pop, .pv-quote-status.open .pv-quote-pop { display: block; }
+.pv-quote-pop-orig { color: var(--text-secondary); }
+.pv-quote-pop-said { margin-top: 2px; white-space: pre-wrap; word-break: break-word; }
+.pv-quote-pop-state { margin-top: 4px; color: var(--text-secondary); }
+.pv-quote-pop-state.running { color: var(--accent); }
+.pv-quote-pop-state.done { color: var(--success); }
+.pv-quote-pop-state.fail { color: var(--error); }
+.pv-quote-pop-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 6px; }
+.pv-quote-pop-actions .rt-hist-btn { width: auto; padding: 0 6px; white-space: nowrap; }
 /* 选中一段字时选区旁的浮动工具条 */
 .rv-quote-bar {
   position: fixed; z-index: 1300; display: flex; gap: 4px; padding: 4px;
