@@ -41,6 +41,11 @@ export interface OutputEntry {
   model?: OutputMark;
   /** 用户右键的标记（永远优先） */
   user?: OutputMark;
+  /**
+   * 「清空已删除」的墓碑：什么时候从列表里移除的。**比最后一次写入（`lastAt`）新就不显示**；之后同一路径又写出来（`lastAt` 更新）照常回来。
+   * 合并时取两边较新的（`mergeOutputs`），别的电脑上的旧副本不会把它复活；超过 `DISMISS_KEEP_MS` 的连条目一起真删掉（`purgeDismissed`）。
+   */
+  dismissedAt?: number;
 }
 
 export interface OutputsDoc {
@@ -251,11 +256,41 @@ function shortDir(e: OutputEntry, abs: string, home?: string): string {
  * 预览栏的列表：每条的本机路径、短目录、时间、次数、note、显示不显示、文件在不在。最近修改的在上。
  * `shown` = 标题栏 📦 N 的 N（只计显示的），`hidden` = 「另有 N 个文件未显示」。
  */
+/** 这一条被「清空已删除」移除了、之后也没再写过 */
+export function isDismissed(e: OutputEntry): boolean {
+  return typeof e.dismissedAt === 'number' && e.dismissedAt >= e.lastAt;
+}
+
+/** 墓碑留多久（之后连条目一起删掉） */
+export const DISMISS_KEEP_MS = 30 * 24 * 3600_000;
+
+/**
+ * **「清空已删除」**：给这些条目（列表上 state=deleted 的那几行的 key）记墓碑 `dismissedAt = now`。只改记录，不碰任何文件。
+ * 已经有更新墓碑的不动；找不到的 key 跳过。没变就回原对象。
+ */
+export function dismissOutputs(doc: OutputsDoc, keys: readonly string[], now: number): OutputsDoc {
+  const want = new Set(keys);
+  let changed = false;
+  const entries = doc.entries.map((e) => {
+    if (!want.has(entryKey(e)) || (e.dismissedAt ?? -1) >= now) return e;
+    changed = true;
+    return { ...e, dismissedAt: now };
+  });
+  return changed ? { ...doc, entries } : doc;
+}
+
+/** 墓碑超过 30 天、之后也没再写过的条目真删掉（没变就回原对象） */
+export function purgeDismissed(doc: OutputsDoc, now: number): OutputsDoc {
+  const entries = doc.entries.filter((e) => !(isDismissed(e) && now - (e.dismissedAt as number) > DISMISS_KEEP_MS));
+  return entries.length === doc.entries.length ? doc : { ...doc, entries };
+}
+
 export function outputRows(
   doc: OutputsDoc,
   ctx: OutputsCtx & { device: string; home?: string; stat: (p: string) => { mtimeMs: number } | null },
 ): { rows: OutputRow[]; shown: number; hidden: number } {
-  const rows: OutputRow[] = doc.entries.map((e) => {
+  /* 被「清空已删除」移除的不列（之后又写出来的照常列） */
+  const rows: OutputRow[] = doc.entries.filter((e) => !isDismissed(e)).map((e) => {
     const abs = resolveOutputPath(e, ctx.filesDir);
     const st = ctx.stat(abs);
     const { shown, by } = shownBy(e, ctx);
@@ -350,10 +385,13 @@ export function mergeOutputs(a: OutputsDoc, b: OutputsDoc): OutputsDoc {
     const later = e.lastAt > cur.lastAt ? e : cur;
     const model = newerMark(cur.model, e.model);
     const user = newerMark(cur.user, e.user);
+    /* 墓碑取两边较新的：旧副本没有墓碑也不会把清掉的那条复活（是否显示仍按「墓碑新于最后一次写入」判） */
+    const dismissedAt = Math.max(cur.dismissedAt ?? -1, e.dismissedAt ?? -1);
     const merged: OutputEntry = {
       path: later.path, ...(cur.rel ? { rel: cur.rel } : {}), ...(later.device ? { device: later.device } : {}),
       firstAt: Math.min(cur.firstAt, e.firstAt), lastAt: Math.max(cur.lastAt, e.lastAt), writes: Math.max(cur.writes, e.writes),
       ...(calls.length ? { calls } : {}), ...(model ? { model } : {}), ...(user ? { user } : {}),
+      ...(dismissedAt >= 0 ? { dismissedAt } : {}),
     };
     entries[i] = merged;
   }
@@ -387,6 +425,7 @@ export function parseOutputs(raw: string | null | undefined): OutputsDoc {
       ...(typeof e.device === 'string' && e.device ? { device: e.device } : {}),
       firstAt: Number(e.firstAt) || 0, lastAt: Number(e.lastAt) || 0, writes: Math.max(0, Math.floor(Number(e.writes) || 0)),
       ...(calls.length ? { calls } : {}), ...(model ? { model } : {}), ...(user ? { user } : {}),
+      ...(Number.isFinite(Number(e.dismissedAt)) && e.dismissedAt !== null && e.dismissedAt !== undefined ? { dismissedAt: Number(e.dismissedAt) } : {}),
     });
   }
   return { v: 1, ...(j.scanned ? { scanned: true } : {}), entries };

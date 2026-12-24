@@ -25,6 +25,11 @@ export function outputsCount(list: OutputsList | undefined, enabled: boolean): n
   return enabled && list ? list.shown : 0;
 }
 
+/** 列表里（含「另有 N 个」折叠的）有几条「已删除」—— 浮层顶上「清空已删除（N）」的 N；0 = 不显示那个按钮。「本机没有」（absent）不算 */
+export function deletedCount(list: OutputsList | undefined): number {
+  return list ? list.rows.filter((r) => r.state === 'deleted').length : 0;
+}
+
 /** 标题栏「📦 N」按钮出不出现：开关开着、而且 N > 0 */
 export function showOutputsButton(list: OutputsList | undefined, enabled: boolean): boolean {
   return outputsCount(list, enabled) > 0;

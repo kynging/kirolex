@@ -275,6 +275,7 @@ contextBridge.exposeInMainWorld('kiroApi', {
   historyRestore: (sessionId: string | null | undefined, filePath: string, id: string) => ipcRenderer.invoke('history:restore', sessionId, filePath, id),
   outputsList: (sessionId: string) => ipcRenderer.invoke('outputs:list', sessionId),
   outputsMark: (sessionId: string, key: string, mark: boolean | null) => ipcRenderer.invoke('outputs:mark', sessionId, key, mark),
+  outputsClearDeleted: (sessionId: string) => ipcRenderer.invoke('outputs:clear-deleted', sessionId),
   onOutputsChanged: (callback: (d: { sessionId: string }) => void) => {
     const handler = (_event: any, data: any) => callback(data);
     ipcRenderer.on('outputs:changed', handler);

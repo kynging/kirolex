@@ -9,7 +9,7 @@ import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../hooks/useLang';
 import { OutputsPanel } from './OutputsPanel';
-import { placeOutputsPopover, type OutputRow, type OutputsList } from '../outputsView';
+import { deletedCount, placeOutputsPopover, type OutputRow, type OutputsList } from '../outputsView';
 
 const WIDTH = 340;
 
@@ -21,10 +21,12 @@ interface Props {
   onReveal(row: OutputRow): void;
   onCopy(row: OutputRow): void;
   onMark(row: OutputRow, mark: boolean | null): void;
+  /** 「清空已删除（N）」：把列表里已经不在盘上的那几条记录清掉（不弹确认 —— 文件本来就不在了，清的只是记录） */
+  onClearDeleted(): void;
   onClose(): void;
 }
 
-export const OutputsPopover: React.FC<Props> = ({ anchor, list, isMac, onOpen, onReveal, onCopy, onMark, onClose }) => {
+export const OutputsPopover: React.FC<Props> = ({ anchor, list, isMac, onOpen, onReveal, onCopy, onMark, onClearDeleted, onClose }) => {
   const t = useT();
   const box = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -45,6 +47,7 @@ export const OutputsPopover: React.FC<Props> = ({ anchor, list, isMac, onOpen, o
       window.removeEventListener('resize', onClose);
     };
   }, [onClose]);
+  const deleted = deletedCount(list);
   const place = placeOutputsPopover({ anchor, width: WIDTH, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight });
   return createPortal(
     <div
@@ -54,7 +57,15 @@ export const OutputsPopover: React.FC<Props> = ({ anchor, list, isMac, onOpen, o
       aria-label={t('Key outputs of this chat')}
       style={{ left: place.left, width: place.width, top: place.top, bottom: place.bottom, maxHeight: place.maxHeight }}
     >
-      <div className="outputs-popover-title">📦 {t('Key outputs of this chat')}</div>
+      <div className="outputs-popover-title">
+        <span>📦 {t('Key outputs of this chat')}</span>
+        {/* 有「已删除」的（含折叠在「另有 N 个」里的）才出现 */}
+        {deleted > 0 && (
+          <button type="button" className="outputs-clear-deleted" onClick={onClearDeleted} title={t('Remove the entries whose files no longer exist from this list (files on other computers are kept)')}>
+            {t('Clear deleted ({n})', { n: deleted })}
+          </button>
+        )}
+      </div>
       <OutputsPanel compact list={list} isMac={isMac} onOpen={onOpen} onReveal={onReveal} onCopy={onCopy} onMark={onMark} />
     </div>,
     document.body,

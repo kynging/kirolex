@@ -269,6 +269,7 @@ declare global {
       historyRead?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; at?: number; blob?: string; text?: string }>;
       historyRestore?: (sessionId: string | null | undefined, filePath: string, id: string) => Promise<{ ok: boolean; savedCurrent?: boolean; error?: string }>;
       outputsMark?: (sessionId: string, key: string, mark: boolean | null) => Promise<boolean>;
+      outputsClearDeleted?: (sessionId: string) => Promise<number>;
       onOutputsChanged?: (cb: (d: { sessionId: string }) => void) => () => void;
       truncateTranscriptBefore: (sessionId: string, messageId: string) => Promise<{ id: string; role: 'user' | 'assistant'; content: string; ts: number; toolCalls?: ToolCall[] }[]>;
       forkBackendForEdit?: (sessionId: string, keepIds: string[]) => Promise<{ mode: 'none' | 'fork' | 'fresh' | 'snapshot' | 'fallback'; reason?: string; newId?: string }>;
@@ -6287,6 +6288,11 @@ const App: React.FC = () => {
             onMark={(row, mark) => {
               const sid = outputsPop.sid;
               void window.kiroApi.outputsMark?.(sid, row.key, mark).then(() => loadOutputs(sid));
+            }}
+            /* 清完马上重取：浮层里的列表、「另有 N 个」和标题栏「📦 N」一起更新，不用重开 */
+            onClearDeleted={() => {
+              const sid = outputsPop.sid;
+              void window.kiroApi.outputsClearDeleted?.(sid).then(() => loadOutputs(sid));
             }}
           />
         )}

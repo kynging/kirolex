@@ -315,6 +315,8 @@ export const ZH_SHELL: Record<string, string> = {
   'No key outputs yet. Files the model writes that are not key outputs are listed below.': '还没有关键产出。模型写过、但不算关键的文件在下面。',
   '{n} more files not shown': '另有 {n} 个文件未显示',
   'Copy path': '复制路径',
+  'Clear deleted ({n})': '清空已删除（{n}）',
+  'Remove the entries whose files no longer exist from this list (files on other computers are kept)': '把文件已经不在了的那几条从列表里清掉（别的电脑上的文件不动）',
   'Hide from the list': '不显示在列表',
   'Mark as key output': '设为关键',
   'Undo my mark (back to the model / default rule)': '取消我的标记（回到模型 / 默认判定）',

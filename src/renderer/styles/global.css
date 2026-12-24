@@ -11771,7 +11771,12 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
 }
-.outputs-popover-title { padding: 4px 10px 6px; font-size: 11px; color: var(--text-tertiary); }
+.outputs-popover-title { padding: 4px 10px 6px; font-size: 11px; color: var(--text-tertiary); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.outputs-clear-deleted {
+  flex: 0 0 auto; background: none; border: 1px solid var(--border); border-radius: 10px; padding: 1px 8px;
+  font-size: 11px; color: var(--text-secondary); cursor: pointer;
+}
+.outputs-clear-deleted:hover { color: var(--text-primary); border-color: var(--accent); }
 .outputs-panel { display: flex; flex-direction: column; gap: 2px; }
 .outputs-row {
   padding: 7px 10px;

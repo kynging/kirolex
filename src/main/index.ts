@@ -98,7 +98,7 @@ import {
 } from './catalogStore.ts';
 import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
 import { HISTORY_DIR, sessionFileOf, snapshotFile, recordCurrentVersions, snapshotFileAsync, listVersions, findVersion, currentHashFor, restoreVersion, pruneAllHistory, waitForRecording, ViewerHistory, type HistoryReason } from './fileHistory';
-import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
+import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, dismissOutputs, purgeDismissed, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
@@ -23812,14 +23812,30 @@ ${hint}` : ''}` };
     **「📦 产出」**（sessionOutputs.ts）：右侧预览栏的列表（第一次列时从工具调用记录回填）和右键「设为关键 / 不显示在列表」。
     mark：true / false = 用户标记（永远优先），null = 取消用户标记（带时间记成一条取消，同步合并时旧标记不会复活）。只改 outputs.json，不动文件本身。
   */
+  const outputsViewCtx = (sessionId: string) => ({
+    ...outputsCtxFor(sessionId), device: usageSelfId(), home: os.homedir(),
+    stat: (p: string) => { try { const st = fs.statSync(p); return st.isFile() ? { mtimeMs: st.mtimeMs } : null; } catch { return null; } },
+  });
   ipcMain.handle('outputs:list', async (_event, sessionId: string) => {
     const dir = outputsDirOf(sessionId);
     if (!dir) return { rows: [], shown: 0, hidden: 0 };
     if (!readOutputs(dir).scanned) await backfillOutputs(sessionId);
-    return outputRows(readOutputs(dir), {
-      ...outputsCtxFor(sessionId), device: usageSelfId(), home: os.homedir(),
-      stat: (p) => { try { const st = fs.statSync(p); return st.isFile() ? { mtimeMs: st.mtimeMs } : null; } catch { return null; } },
-    });
+    /* 「清空已删除」的墓碑超过 30 天：连条目一起真删掉（没有过期的就不写盘） */
+    updateOutputs(sessionId, (doc) => purgeDismissed(doc, Date.now()));
+    return outputRows(readOutputs(dir), outputsViewCtx(sessionId));
+  });
+  /*
+    「清空已删除」：只清此刻列表上 state=deleted 的（这台电脑写过、现在没了）；absent（别的电脑上的）不动。
+    记的是带时间的墓碑（dismissOutputs），跨电脑合并不复活；只改 outputs.json，不碰任何文件和历史版本。返回清掉了几条。
+  */
+  ipcMain.handle('outputs:clear-deleted', (_event, sessionId: string) => {
+    const dir = outputsDirOf(sessionId);
+    if (!dir) return 0;
+    const keys = outputRows(readOutputs(dir), outputsViewCtx(sessionId)).rows.filter((r) => r.state === 'deleted').map((r) => r.key);
+    if (!keys.length) return 0;
+    updateOutputs(sessionId, (doc) => dismissOutputs(doc, keys, Date.now()));
+    logger.info('outputs', `clear-deleted sessionId=${sessionId} n=${keys.length}`);
+    return keys.length;
   });
   ipcMain.handle('outputs:mark', (_event, sessionId: string, key: string, mark: boolean | null) => {
     if (typeof key !== 'string' || !key || (mark !== null && typeof mark !== 'boolean')) return false;
