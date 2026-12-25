@@ -10757,8 +10757,26 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-review-note.empty { color: var(--text-tertiary); font-style: italic; }
 .rv-pdf { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; }
 .rv-pdf-pages {
-  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  /* 横向可滚：预览栏放大之后页比栏宽（见 previewZoom.ts）；适合宽度时页就是栏宽，没有横向滚动条 */
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: auto;
   display: flex; flex-direction: column; gap: 8px;
+}
+/* 量「适合宽度」的量尺那一行：零高、看不见，排法和真页一样（PdfView 量它那一格的宽度） */
+.rv-pdf-probe { height: 0; overflow: hidden; visibility: hidden; pointer-events: none; margin-top: -8px; }
+/*
+  预览栏原地缩放 —— 流式视图（Word 修订视图）、文本 / Markdown 用 CSS zoom：**只缩正文那一块**，修订线、改动标记、
+  浮层都在正文外面按量出来的位置画（量的是缩放之后的实际位置），所以对得上。PDF 页面不走这里（按比例重画 canvas）。
+*/
+.workspace-file-modal-body .pv-change-host > .pv-rev-src,
+.workspace-file-modal-body .pv-change-host > .pv-rev-flow,
+.workspace-file-modal-body .pv-change-host > .pv-rev-original,
+.workspace-file-modal-body .rev-flow-wrap > .rev-flow { zoom: var(--pv-zoom, 1); }
+/* 工具条上的缩放控件：− / 比例 ▾ / ＋ */
+.pv-zoom-ctl { display: inline-flex; align-items: center; gap: 2px; margin-right: 4px; }
+.pv-zoom-ctl .pv-zoom-btn { min-width: 22px; padding: 0 4px; font-size: 14px; line-height: 20px; }
+.pv-zoom-select {
+  height: 22px; padding: 0 4px; font: inherit; font-size: 11px; color: var(--text-primary);
+  background: var(--bg-tertiary); border: 1px solid var(--border); border-radius: 4px; cursor: pointer;
 }
 .rv-pdf-page { display: block; border-radius: 4px; background: #fff; }
 .rv-pdf-progress { margin: 0 0 6px; font-size: 11px; color: var(--text-tertiary); }

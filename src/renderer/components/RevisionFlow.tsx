@@ -9,6 +9,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../hooks/useLang';
+import { usePreviewZoom } from '../previewZoomContext';
 import { applyFlow, markFlowText } from '../revisionFlow';
 import type { RevBase, RevItem } from '../revisionModel';
 import { RevFlowBars, barsFromPlaced, toggleRevBlocks, useRevHoverPop, type RevActions, type RevBar } from './RevisionUi';
@@ -112,6 +113,9 @@ export const RevisionFlowView: React.FC<{
 
   /* 换显示模式（所有标记 ↔ 简单标记）：删除藏起来 / 露出来，修订线重新量 */
   useLayoutEffect(() => { measureRef.current(); }, [display]);
+  /* 预览栏缩放（正文是 CSS zoom）：段落的位置变了、ResizeObserver 不一定报 —— 修订线重新量 */
+  const zoomZ = usePreviewZoom().z;
+  useLayoutEffect(() => { measureRef.current(); }, [zoomZ]);
   const byId: Record<string, RevItem> = Object.fromEntries(items.map((x) => [x.id, x]));
   const pop = useRevHoverPop(() => boxRef.current, byId, actions);
   return (

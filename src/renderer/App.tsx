@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
 import { baseName } from './pathBits.ts';
 import { type SubagentRow, type TurnSubagent } from '../main/subagents.ts';
 import { uiGet, uiSet, uiRemove } from './uiStore';
@@ -39,6 +39,10 @@ import { SkillDialog } from './components/SkillDialog';
 import { WorkspacePanel } from './components/WorkspacePanel';
 import { ReviewPane, isDeckPath, moveReviewMarks } from './components/ReviewPane';
 import { PreviewChangeLayer } from './components/PreviewChangeLayer';
+import { PreviewZoomControl } from './components/PreviewZoomControl';
+import { PreviewZoomContext } from './previewZoomContext';
+import { captureZoomAnchor, zoomAnchorRect, type ZoomAnchor } from './zoomAnchor';
+import { PREVIEW_ZOOM_STORE, anchorScroll, compensateScroll, previewZoomKey, readZoomStore, stepZoom, wheelZoom, writeZoomStore, zoomFactor, type ZoomValue } from './previewZoom';
 import { previewTooLarge } from './previewChanges';
 import { FileEventCoalescer, fileChangeAction, loadedVersionAction, pendingMarksIn, REVIEW_MARKS_KEY, type FileChangeOrigin } from './externalChange';
 import { PreviewFind } from './components/PreviewFind';
@@ -1806,6 +1810,121 @@ const App: React.FC = () => {
       window.removeEventListener('focusin', onFocusTarget, true);
     };
   }, []);
+  /**
+   * **预览栏原地缩放**（2026-12-25「review 现在无法缩放」，`previewZoom.ts`）—— 按（会话, 文件）记住（ui-state，重启还在），
+   * 新打开的文件没有记录 = 适合宽度。Word / PPT / PDF 页面视图、修订流式视图、文本 / Markdown 共用这一个比例：
+   * PDF 按 比例 × 适合宽度 重画 canvas（`PdfView` 从 `PreviewZoomContext` 拿），别的正文用 CSS zoom（`--pv-zoom`）。
+   * 不弹放大层（第 7 轮去掉的那个不回来），点页面照旧是选字 / 批注。
+   */
+  const [previewZoomMap, setPreviewZoomMap] = useState<Record<string, number>>(() => readZoomStore(uiGet(PREVIEW_ZOOM_STORE)));
+  const previewZoomAt = (key: string): ZoomValue => previewZoomMap[key] ?? 'fit';
+  const previewZoomVal: ZoomValue = previewZoomAt(previewZoomKey(fileViewer?.ownerSessionId, fileViewer?.path || ''));
+  const previewZoomFactor = zoomFactor(previewZoomVal);
+  /** 停下来之后的比例 —— 连续滚轮缩放时 PDF 不每一帧都重画高清 canvas，停 200ms 再画（排版先跟手） */
+  const [previewZoomDraw, setPreviewZoomDraw] = useState(previewZoomFactor);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setPreviewZoomDraw(previewZoomFactor), 200);
+    return () => window.clearTimeout(timer);
+  }, [previewZoomFactor]);
+  const previewZoomCtx = useMemo(() => ({ z: previewZoomFactor, draw: previewZoomDraw }), [previewZoomFactor, previewZoomDraw]);
+  /** 事件监听里读的是此刻这份文件和它的比例（监听只挂一次） */
+  const previewZoomStateRef = useRef<{ key: string; val: ZoomValue }>({ key: '', val: 'fit' });
+  previewZoomStateRef.current = { key: fileViewer ? previewZoomKey(fileViewer.ownerSessionId, fileViewer.path) : '', val: previewZoomVal };
+  const zoomSaveTimer = useRef<number | null>(null);
+  /**
+   * 缩放之后要把锚点滚回原处（下一次布局之后做，见下面的 layout effect）：`anchor` = 指针 / 视口中心底下的那一页 / 那个字
+   * （`zoomAnchor.ts`），按它排好版之后的实际位置补偿；量不到才退回按倍数算（`px/py/ratio`）。
+   */
+  const zoomAnchorRef = useRef<{ host: HTMLElement; left: number; top: number; px: number; py: number; ratio: number; at: { x: number; y: number }; anchor: ZoomAnchor | null } | null>(null);
+  /** 这一次连续缩放（滚轮 / 捏合）开头记的锚点 */
+  const zoomGestureRef = useRef<{ host: HTMLElement; at: { x: number; y: number }; anchor: ZoomAnchor | null; time: number } | null>(null);
+  /**
+   * 改这份文件的缩放比。`at` = 指针位置（滚轮 / 捏合）：以它为锚，锚点下面那一点缩放前后不动；不给就以可见区域中心为锚。
+   * 落盘晚 0.4 秒（连续滚轮缩放时不每一下都写 ui-state）。
+   */
+  const setPreviewZoom = useCallback((v: ZoomValue, at?: { x: number; y: number }) => {
+    const { key, val } = previewZoomStateRef.current;
+    if (!key) return;
+    const ratio = zoomFactor(v) / zoomFactor(val);
+    const body = fileBodyRef.current;
+    if (body && ratio !== 1) {
+      const host = scrollHostOf(body);
+      const r = host.getBoundingClientRect();
+      const px = at ? Math.min(Math.max(at.x - r.left, 0), host.clientWidth) : host.clientWidth / 2;
+      const py = at ? Math.min(Math.max(at.y - r.top, 0), host.clientHeight) : host.clientHeight / 2;
+      const point = { x: r.left + px, y: r.top + py };
+      /*
+        同一次连续滚轮 / 捏合（0.5 秒内、指针没挪）**沿用开头那一下记的锚点** —— 每一下都重新取的话，上一下换行之后
+        指针底下已经是旁边的字了，几下累积下来就漂到别的行去。
+      */
+      const g = zoomGestureRef.current;
+      const now = Date.now();
+      const anchor = g && g.host === host && now - g.time < 500 && Math.abs(g.at.x - point.x) < 4 && Math.abs(g.at.y - point.y) < 4 && g.anchor
+        ? g.anchor : captureZoomAnchor(host, point);
+      zoomGestureRef.current = { host, at: point, anchor, time: now };
+      zoomAnchorRef.current = { host, left: host.scrollLeft, top: host.scrollTop, px, py, ratio, at: point, anchor };
+    }
+    setPreviewZoomMap((cur) => {
+      const next = writeZoomStore(cur, key, v);
+      if (zoomSaveTimer.current) window.clearTimeout(zoomSaveTimer.current);
+      zoomSaveTimer.current = window.setTimeout(() => { zoomSaveTimer.current = null; uiSet(PREVIEW_ZOOM_STORE, JSON.stringify(next)); }, 400);
+      return next;
+    });
+  }, []);
+  /*
+    缩放后保持阅读位置：页宽 / 字号已经按新比例排好 —— 量锚点（那一页 / 那个字）此刻实际在哪，把它挪回原来在屏幕上的位置
+    （页间距、页底工具不跟着缩放、正文重新换行都不影响）；锚点量不到才按倍数估。
+  */
+  useLayoutEffect(() => {
+    const a = zoomAnchorRef.current;
+    zoomAnchorRef.current = null;
+    if (!a || !a.host.isConnected) return;
+    const rect = a.anchor ? zoomAnchorRect(a.anchor) : null;
+    const to = a.anchor && rect
+      ? compensateScroll({ left: a.host.scrollLeft, top: a.host.scrollTop, at: a.at, fx: a.anchor.fx, fy: a.anchor.fy, rect })
+      : anchorScroll(a);
+    a.host.scrollLeft = to.left;
+    a.host.scrollTop = to.top;
+  }, [previewZoomFactor]);
+  /*
+    **Ctrl/⌘ + 滚轮、触控板捏合**（Electron 里是带 ctrlKey 的 wheel）：鼠标在预览栏里时缩放预览，以指针为中心 ——
+    拦下来（preventDefault），不变成整个窗口的界面缩放，也不让页面跟着滚。一帧里来的几下攒在一起算一次。
+  */
+  useEffect(() => {
+    const body = fileBodyNode;
+    if (!body) return;
+    let acc = 0;
+    let frame = 0;
+    let at = { x: 0, y: 0 };
+    const onPreviewWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      acc += e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+      at = { x: e.clientX, y: e.clientY };
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        const d = acc;
+        acc = 0;
+        setPreviewZoom(wheelZoom(previewZoomStateRef.current.val, d), at);
+      });
+    };
+    body.addEventListener('wheel', onPreviewWheel, { passive: false, capture: true });
+    return () => { body.removeEventListener('wheel', onPreviewWheel, true); if (frame) window.cancelAnimationFrame(frame); };
+  }, [fileBodyNode, setPreviewZoom]);
+  /**
+   * Ctrl/⌘ + = / − / 0（主进程拦下转过来，见 `onUiZoomKey`）：**焦点在预览栏里**时给预览缩放（0 = 回到适合宽度），
+   * 不在时返回 false —— 照旧是界面缩放。图片 / 二进制没有缩放。
+   */
+  /** 能缩放的预览：页面视图（PDF / Office 文件 —— 它们的 `binary` 也是真的，但走页面视图）、文本 / Markdown；图片、别的二进制没有 */
+  const previewZoomable = (tab: { path: string; image?: boolean; binary?: boolean }) => !tab.image && (isDeckPath(tab.path) || !tab.binary);
+  const previewZoomKeyRef = useRef<((action: 'in' | 'out' | 'reset') => boolean) | null>(null);
+  previewZoomKeyRef.current = (action) => {
+    if (!focusInPreview || !fileViewer || !previewZoomable(fileViewer)) return false;
+    setPreviewZoom(action === 'reset' ? 'fit' : stepZoom(previewZoomVal, action === 'in' ? 1 : -1));
+    return true;
+  };
   const [settings, setSettings] = useState<Settings>(loadSettings);
   // App 自己在 <LangProvider> 外面（它就是那个 Provider 的父组件），useT() 在这里只会拿到默认的中文 ——
   // 所以 App 里的文案直接按 settings.language 取。身份随语言变，进了 useMemo/useCallback 依赖也会跟着重算。
@@ -3490,6 +3609,8 @@ const App: React.FC = () => {
   // Ctrl(⌘) + 加号 / 减号 / 0：主进程拦下后转过来，改的就是设置里这个值（设置对话框的数字跟着变）
   useEffect(() => {
     const off = (window as any).kiroApi?.onUiZoomKey?.((action: 'in' | 'out' | 'reset') => {
+      /* 焦点在预览栏里：缩放的是预览，不是整个界面 */
+      if (previewZoomKeyRef.current?.(action)) return;
       setSettings((cur) => {
         const next = stepUiZoom(cur.uiZoom, action);
         return next === cur.uiZoom ? cur : { ...cur, uiZoom: next };
@@ -6055,6 +6176,10 @@ const App: React.FC = () => {
                 ))}
               </div>
               <div className="workspace-file-actions">
+                {/* 预览栏原地缩放：− / 比例 ▾ / ＋（图片、二进制没有） */}
+                {fileViewer && previewZoomable(fileViewer) && (
+                  <PreviewZoomControl value={previewZoomVal} onChange={(v) => setPreviewZoom(v)} />
+                )}
                 {/*
                   没有「⟳ 刷新」了（2026-12-22：「不要重新加载按钮，文件变了就实时更新」）—— 文件一变就自动读：
                   fs.watch 盯着目录，不触发的文件系统（网络盘、某些容器）有主进程每 2 秒一次的 stat 轮询兜底（`VIEWER_POLL_MS`）。
@@ -6104,6 +6229,8 @@ const App: React.FC = () => {
             <div
               className="workspace-file-modal-body"
               ref={setFileBody}
+              /* 流式视图 / 文本用 CSS zoom 的比例（PDF 页面按 Context 里的比例重画，见 PdfView） */
+              style={{ ['--pv-zoom' as any]: previewZoomFactor }}
               /* capture：deck 是在里面那一列页（`.rv-pdf-pages`）里滚的，scroll 事件不冒泡 */
               onScrollCapture={(e) => {
                 // Remember where this tab was scrolled to; restored on switch back.
@@ -6116,6 +6243,7 @@ const App: React.FC = () => {
                 scrollSaveTimerRef.current = setTimeout(() => { scrollSaveTimerRef.current = null; persistOpenTabs(); }, 500);
               }}
             >
+              <PreviewZoomContext.Provider value={previewZoomCtx}>
               {fileViewerLoading && <div className="workspace-hint">{t('Loading file…')}</div>}
               {!fileViewerLoading && fileViewer && (
                 <>
@@ -6290,6 +6418,7 @@ const App: React.FC = () => {
                   )}
                 </>
               )}
+              </PreviewZoomContext.Provider>
             </div>
           </div>
         )}

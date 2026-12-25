@@ -172,6 +172,12 @@ export const ZH_REVIEW: Record<string, string> = {
   'Remove the whole block': '整块去掉',
   '✕ Remove': '✕ 删掉',
   'Add a comment': '写点意见',
+  // ── components/PreviewZoomControl.tsx（预览栏原地缩放）──
+  'Zoom': '缩放',
+  'Zoom out': '缩小',
+  'Zoom in': '放大',
+  'Fit width': '适合宽度',
+  'Zoom the preview (Ctrl/⌘ + scroll wheel or pinch inside the preview; Ctrl/⌘ + = / − / 0 while the preview has focus)': '缩放预览（鼠标在预览栏里时 Ctrl/⌘ + 滚轮或双指捏合；焦点在预览栏时 Ctrl/⌘ + = / − / 0）',
   // ── components/PdfView.tsx ──
   "Couldn't render page {index}: {why}": '第 {index} 页画不出来：{why}',
   'Failed to render the PDF: {err}': '渲染 PDF 失败：{err}',

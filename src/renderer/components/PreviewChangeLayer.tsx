@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../hooks/useLang';
+import { usePreviewZoom } from '../previewZoomContext';
 import { previewChangeDecision, shouldAutoJump, stepIndex, type PreviewSeen } from '../previewChanges';
 import { attributeChanges, markShown, relocateIndex, diffRevisions, displayAfterSettle, displayPlan, revisionBarShown, rejectChanges, type RevBase, type RevDisplay, type RevItem } from '../revisionModel';
 import { applyFlow, revAnchor, transplantFlow } from '../revisionFlow';
@@ -292,6 +293,9 @@ export const PreviewChangeLayer: React.FC<{
   }, [flowOn, flowSig, text, mode, variant]);
   /* 换显示模式（所有标记 ↔ 简单标记）：删除藏起来 / 露出来，修订线和跳转位置重新量 */
   useLayoutEffect(() => { remeasureRef.current(); }, [display]);
+  /* 预览栏缩放（正文是 CSS zoom）：块的位置变了、ResizeObserver 不一定报 —— 修订线 / 标记重新量 */
+  const zoomZ = usePreviewZoom().z;
+  useLayoutEffect(() => { remeasureRef.current(); }, [zoomZ]);
   /* 卸载时把搬进真 DOM 的拿掉 */
   useEffect(() => () => { undoRef.current?.(); undoRef.current = null; }, []);
   /* 拷出来的那份没有 React 的事件：链接自己接（外链交给系统浏览器，别的不跳走） */

@@ -33,6 +33,13 @@ describe('框放在哪', () => {
     assert.equal(placeQuoteFloat({ rects: [{ x: 500, y: 100, w: 60, h: 20 }], box, area, gap: 6, margin: 4 }).left, 600 - 300 - 4);
     assert.equal(placeQuoteFloat({ rects: [{ x: -10, y: 100, w: 60, h: 20 }], box, area, gap: 6, margin: 4 }).left, 4);
   });
+  test('预览栏放大后页比栏宽：框夹在这一页看得见的那一段里（不出预览栏）', () => {
+    const wide = { w: 1200, h: 1600 };
+    /* 看得见的是页内 300–800 这一段；选区起点在 700 → 框往左挪到 800 - 300 - 4 */
+    assert.equal(placeQuoteFloat({ rects: [{ x: 700, y: 100, w: 60, h: 20 }], box, area: wide, view: { left: 300, right: 800 }, gap: 6, margin: 4 }).left, 800 - 300 - 4);
+    /* 选区起点在看得见那一段左边之外 → 贴着看得见的左边 */
+    assert.equal(placeQuoteFloat({ rects: [{ x: 100, y: 100, w: 60, h: 20 }], box, area: wide, view: { left: 300, right: 800 }, gap: 6, margin: 4 }).left, 304);
+  });
   test('框比这一格还宽：贴左边', () => {
     assert.equal(placeQuoteFloat({ rects: [{ x: 200, y: 100, w: 60, h: 20 }], box: { w: 700, h: 100 }, area, gap: 6, margin: 4 }).left, 4);
   });
@@ -58,7 +65,7 @@ describe('接线：选中文字批注的框跟着选区，不再从页底下（q
     const marks = RV.slice(RV.indexOf('marksFor: (page) =>'), RV.indexOf('onSelect: setQuoteSel,'));
     assert.ok(marks.includes('box: quoteOpen === k ? quoteBox(k, hit.page) : undefined,'));
     assert.ok(marks.includes('badge: quoteOpen === k ? undefined : quoteBadge(k),'));
-    assert.ok(PV.includes('const at = placeQuoteFloat({ rects: px, box: size, area, gap: 6, margin: 4 });'));
+    assert.ok(PV.includes('const at = placeQuoteFloat({ rects: px, box: size, area, view, gap: 6, margin: 4 });'));
   });
   test('页底下那份列表只列找不到位置的那几条（原文已变 / 页没了 / 还没核对）', () => {
     const rows = RV.slice(RV.indexOf('const quoteRows = '), RV.indexOf('const quoteBar = '));

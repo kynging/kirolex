@@ -14,14 +14,21 @@ export interface FloatRect { x: number; y: number; w: number; h: number }
  */
 export function placeQuoteFloat(o: {
   rects: FloatRect[]; box: { w: number; h: number }; area: { w: number; h: number }; gap?: number; margin?: number;
+  /**
+   * 这一页**看得见**的那一段（横向，页内像素）—— 预览栏放大之后页比栏宽、横着滚，框要夹在看得见的那一段里
+   * （不出预览栏）；不给 = 整页都看得见。
+   */
+  view?: { left: number; right: number };
 }): { left: number; top: number; above: boolean } | null {
   if (!o.rects.length) return null;
   const gap = o.gap ?? 6;
   const margin = o.margin ?? 4;
   const first = o.rects[0];
   const last = o.rects[o.rects.length - 1];
-  const maxLeft = o.area.w - o.box.w - margin;
-  const left = maxLeft < margin ? margin : Math.min(Math.max(first.x, margin), maxLeft);
+  const lo = Math.max(0, o.view?.left ?? 0) + margin;
+  const hi = Math.min(o.area.w, o.view?.right ?? o.area.w) - margin;
+  const maxLeft = hi - o.box.w;
+  const left = maxLeft < lo ? lo : Math.min(Math.max(first.x, lo), maxLeft);
   const below = last.y + last.h + gap;
   const above = first.y - gap - o.box.h;
   if (below + o.box.h > o.area.h - margin && above >= margin) return { left, top: above, above: true };

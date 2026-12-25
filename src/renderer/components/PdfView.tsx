@@ -19,6 +19,7 @@ import { flowSelection, locateText, revAnchor } from '../revisionFlow';
 import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
+import { usePreviewZoom } from '../previewZoomContext';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -302,8 +303,27 @@ const QuoteFloat: React.FC<{ boxes: Array<{ x: number; y: number; w: number; h: 
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+  /*
+    这一页看得见的那一段（预览栏放大之后页比栏宽、横着滚）：框夹在它里面，不出预览栏 —— 横着滚的时候跟着重摆
+  */
+  const [view, setView] = useState<{ left: number; right: number } | undefined>(undefined);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const page = el?.parentElement?.closest('.pv-pdf-box') as HTMLElement | null;
+    const host = el?.closest('.rv-pdf-pages') as HTMLElement | null;
+    if (!page || !host) return;
+    const measure = () => {
+      const p = page.getBoundingClientRect();
+      const h = host.getBoundingClientRect();
+      const next = { left: Math.round(h.left - p.left), right: Math.round(h.left + host.clientWidth - p.left) };
+      setView((cur) => (cur && cur.left === next.left && cur.right === next.right ? cur : next));
+    };
+    measure();
+    host.addEventListener('scroll', measure, { passive: true });
+    return () => host.removeEventListener('scroll', measure);
+  }, [area.w]);
   const px = boxes.map((b) => ({ x: b.x * area.w, y: b.y * area.h, w: b.w * area.w, h: b.h * area.h }));
-  const at = placeQuoteFloat({ rects: px, box: size, area, gap: 6, margin: 4 });
+  const at = placeQuoteFloat({ rects: px, box: size, area, view, gap: 6, margin: 4 });
   return (
     <div
       ref={ref}
@@ -343,11 +363,19 @@ const QuoteBadge: React.FC<{ x: number; y: number; spec: QuoteBadgeSpec }> = ({ 
 
 /**
  * **文字层**（pdf.js `TextLayer`）—— 透明的字叠在 canvas 上，和它对齐，能用鼠标选。位置是占页宽高的百分比、字号跟着
- * `--scale-factor`，所以缩略图和放大视图各叠一层、画多大都对得上。下面一层画批注高亮（💬 黄底、✕ 红色删除线、＋ 绿色插入符）：
+ * `--scale-factor`，所以页画多大都对得上（预览栏缩放：`scale` 是此刻排版的比例、跟手改 `--scale-factor`；
+ * `renderScale` 是停下来之后的比例，按它重排一次 —— 只在这一页看得见（`active`）时）。下面一层画批注高亮（💬 黄底、✕ 红色删除线、＋ 绿色插入符）：
  * 按这一页文字里的偏移在文字层的 DOM 上量出那几块。文字层出不来（扫描件、出错）只是不能选字，页照样看。
  */
-const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: QuoteHl[]; pins?: QuotePin[] }> = ({ doc, index, scale, marks, pins }) => {
+const PdfTextLayer: React.FC<{
+  doc: any; index: number; scale: number; renderScale: number; active: boolean; marks: QuoteHl[]; pins?: QuotePin[];
+}> = ({ doc, index, scale, renderScale, active, marks, pins }) => {
   const ref = useRef<HTMLDivElement | null>(null);
+  /** 此刻排版的比例（重排时先把 --scale-factor 设成它） */
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  /** 上一次按哪份 doc、哪个比例排的（一样就不重排；看不见的页先不重排，滚回来再排） */
+  const renderedRef = useRef<{ doc: any; scale: number } | null>(null);
   /** 文字层第几次排好（排好之后才量得出高亮的位置） */
   const [gen, setGen] = useState(0);
   const [rects, setRects] = useState<Array<{ key: string; kind: QuoteKind; active?: boolean; title?: string; boxes: Array<{ x: number; y: number; w: number; h: number }> }>>([]);
@@ -355,7 +383,11 @@ const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: Qu
   const [area, setArea] = useState({ w: 0, h: 0 });
   useEffect(() => {
     const el = ref.current;
-    if (!el || !(scale > 0)) return;
+    if (!el || !(renderScale > 0)) return;
+    const done = renderedRef.current;
+    if (done && done.doc === doc && done.scale === renderScale) return;
+    /* 看不见的页先不重排（缩放时只重画看得见及相邻的页）—— 字号跟着 --scale-factor 照样对得上，滚回来再排 */
+    if (done && done.doc === doc && !active) return;
     let cancelled = false;
     let layer: any = null;
     void (async () => {
@@ -365,14 +397,29 @@ const PdfTextLayer: React.FC<{ doc: any; index: number; scale: number; marks: Qu
         const tc = await page.getTextContent();
         if (cancelled) return;
         el.replaceChildren();
-        el.style.setProperty('--scale-factor', String(scale));
+        el.style.setProperty('--scale-factor', String(scaleRef.current));
+        /* 按停下来之后的比例排（--scale-factor 是此刻排版的比例，跟手改，见下面） */
+        const scale = renderScale;
         layer = new (pdfjs as any).TextLayer({ textContentSource: tc, container: el, viewport: page.getViewport({ scale }) });
         await layer.render();
-        if (!cancelled) setGen((g) => g + 1);
+        if (cancelled) return;
+        renderedRef.current = { doc, scale: renderScale };
+        setGen((g) => g + 1);
       } catch { /* 出不来就是不能选字 */ }
     })();
     return () => { cancelled = true; try { layer?.cancel?.(); } catch {} };
-  }, [doc, index, scale]);
+  }, [doc, index, renderScale, active]);
+  /*
+    排版比例变了（预览栏缩放、栏宽变了）：**当场**改 --scale-factor —— 文字层的位置是百分比、字号按它乘，跟着就对齐了；
+    这一页多大也重新量一次（选区批注框按像素摆）。高清重排等停下来（`renderScale`）。
+  */
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.setProperty('--scale-factor', String(scale));
+    const box = el.getBoundingClientRect();
+    setArea((cur) => (cur.w === box.width && cur.h === box.height ? cur : { w: box.width, h: box.height }));
+  }, [scale]);
   /* 标记变了 / 文字层重排了才重新量（标记数组每次渲染都是新的，按内容比） */
   const sig = marks.map((m) => `${m.key}:${m.kind}:${m.start}:${m.end}:${m.active ? 1 : 0}`).join('|');
   useLayoutEffect(() => {
@@ -431,7 +478,14 @@ const PdfPage: React.FC<{
   /** 叠文字层（能选字）+ 这一页的批注高亮 —— 不给就没有文字层（PPT 那侧照旧） */
   quoteMarks?: QuoteHl[];
   quotePins?: QuotePin[];
-}> = ({ doc, index, width, rev, quoteMarks, quotePins }) => {
+}> = ({ doc, index, width: fitWidth, rev, quoteMarks, quotePins }) => {
+  /*
+    **预览栏缩放**（`previewZoom.ts`）：`width` 收的是「适合宽度」；排版宽度 = 比例 × 它（跟手），
+    canvas 按**停下来之后**的比例画（`drawWidth`，乘 dpr）—— 放大后照样清晰，不是把旧位图 CSS 拉伸。
+  */
+  const zoom = usePreviewZoom();
+  const width = Math.round(fitWidth * zoom.z);
+  const drawWidth = Math.round(fitWidth * zoom.draw);
   const t = useT();
   const ref = useRef<HTMLCanvasElement | null>(null);
   /** 这一页 scale = 1 时多宽（文字层按 CSS 宽度 / 它 换算） */
@@ -439,6 +493,9 @@ const PdfPage: React.FC<{
   /** 这一页按哪个 doc、多宽画过（换了 doc 或宽度变了要重画；null = 还没画）。判据见 `pdfPageNeedsDraw` */
   const drawnAt = useRef<PdfPageDrawn | null>(null);
   const [near, setNear] = useState(false);
+  /** 进过视口（文字层从这时起一直挂着，滚走了也不拆 —— 选区、批注高亮不闪） */
+  const [seen, setSeen] = useState(false);
+  useEffect(() => { if (near) setSeen(true); }, [near]);
   /**
    * 占位用的长宽比 —— **必须先有它**。
    *
@@ -469,12 +526,15 @@ const PdfPage: React.FC<{
     return () => { cancelled = true; };
   }, [doc, index]);
 
-  /* 进视口（或快进了）才画 —— 一份上百页的 PDF 不该在打开那一刻把主线程占满 */
+  /*
+    进视口（或快进了）才画 —— 一份上百页的 PDF 不该在打开那一刻把主线程占满。**离开了也记下来**：预览栏缩放时只重画
+    看得见及相邻的页（`rootMargin` 两屏），滚远了的那几页等滚回来再按新的宽度画。
+  */
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const io = new IntersectionObserver(
-      (entries) => { if (entries.some((e) => e.isIntersecting)) setNear(true); },
+      (entries) => { setNear(entries.some((e) => e.isIntersecting)); },
       /* 提前两屏开始画，滚到的时候通常已经画好了 */
       { rootMargin: '200% 0px' },
     );
@@ -483,6 +543,8 @@ const PdfPage: React.FC<{
   }, []);
 
   useEffect(() => {
+    /* 按停下来之后的宽度画 —— 这一段里的 width 就是它 */
+    const width = drawWidth;
     if (!near) return;
     if (!pdfPageNeedsDraw(drawnAt.current, doc, width)) return;
     const canvas = ref.current;
@@ -497,7 +559,7 @@ const PdfPage: React.FC<{
         /* 乘 dpr 是为了在 Retina 上不糊；封到 2 —— 再高只是多花内存，看不出差别 */
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const base = page.getViewport({ scale: 1 });
-        const viewport = page.getViewport({ scale: (width / base.width) * dpr });
+        const viewport = page.getViewport({ scale: (drawWidth / base.width) * dpr });
         /*
           先画到离屏 canvas，画完才一次换上去：给页面 canvas 设 width/height 会当场清空它，
           重画（换了 doc / 宽度）的那段时间就是一块白。这样旧画面一直留着，直到新的画好。
@@ -522,7 +584,7 @@ const PdfPage: React.FC<{
       }
     })();
     return () => { cancelled = true; try { task?.cancel?.(); } catch {} };
-  }, [doc, index, width, near]);
+  }, [doc, index, drawWidth, near]);
 
   return (
     <>
@@ -534,7 +596,9 @@ const PdfPage: React.FC<{
           /* CSS 尺寸按比例给：画之前用来占位，画完之后保证不被拉伸变形 */
           style={{ width: `${width || 240}px`, height: `${Math.round((width || 240) * ratio)}px` }}
         />
-        {quoteMarks && near && baseW > 0 && width > 0 && <PdfTextLayer doc={doc} index={index} scale={width / baseW} marks={quoteMarks} pins={quotePins} />}
+        {quoteMarks && seen && baseW > 0 && width > 0 && (
+          <PdfTextLayer doc={doc} index={index} scale={width / baseW} renderScale={drawWidth / baseW} active={near} marks={quoteMarks} pins={quotePins} />
+        )}
         {rev && rev.marks.length > 0 && <PdfMarksLayer rev={rev} pageW={width || 240} pageH={Math.round((width || 240) * ratio)} />}
       </div>
       {pageWhy && (
@@ -732,6 +796,8 @@ export const PdfView: React.FC<{
   revision?: PdfRevisionApi;
 }> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer, revision }) => {
   const t = useT();
+  /** 预览栏缩放（`previewZoom.ts`）：页宽 = 比例 × 适合宽度；`draw` 是停下来之后的比例（按它重画高清） */
+  const zoom = usePreviewZoom();
   /** 文字层的回调放 ref 里 —— 上层每次渲染给一个新对象，不能拿它当 effect 的依赖 */
   const quoteRef = useRef(quoteLayer);
   quoteRef.current = quoteLayer;
@@ -1029,15 +1095,19 @@ export const PdfView: React.FC<{
     const host = hostRef.current;
     if (!host) return;
     const measure = () => {
-      /* 有备注时这一行要分给右边一份，所以量的是**页那一格**的宽度，不是整行 */
-      const cell = host.querySelector('.rv-pdf-cell');
+      /*
+        有备注时这一行要分给右边一份，所以量的是**页那一格**的宽度，不是整行。量的是**量尺那一行**（`rv-pdf-probe`，
+        看不见、零高、和真页一样的排法）里的那一格：预览栏放大之后真页那一格变宽了，拿它量就会反过来把「适合宽度」也撑大。
+      */
+      const cell = host.querySelector('.rv-pdf-probe > .rv-pdf-cell') || host.querySelector('.rv-pdf-cell');
       const w = Math.floor((cell || host).getBoundingClientRect().width) - 2;
       const next = Math.max(240, w);
       /*
         只在**变化够大**时才重画（>16px）：拖动过程中 ResizeObserver 每帧都来，每次重画十几页
         会把主线程钉死。16px 以下的差别在屏幕上看不出来，重画一次的代价是实打实的。
       */
-      setWidth((cur) => (Math.abs(next - cur) > 16 ? next : cur));
+      /* 变窄了一律跟上（哪怕只差出一条滚动条 —— 页比栏宽就会冒出横向滚动条）；变宽差不到 16px 才不重画 */
+      setWidth((cur) => (next < cur || next - cur > 16 ? next : cur));
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -1052,7 +1122,7 @@ export const PdfView: React.FC<{
       两个都观察：格子管拖分隔线，容器管拖整个面板 / 窗口。
     */
     ro.observe(host);
-    const cell = host.querySelector('.rv-pdf-cell');
+    const cell = host.querySelector('.rv-pdf-probe > .rv-pdf-cell') || host.querySelector('.rv-pdf-cell');
     if (cell) ro.observe(cell);
     return () => ro.disconnect();
   }, [pages]);
@@ -1198,6 +1268,11 @@ export const PdfView: React.FC<{
   /* 页面视图：有要写进批注框的删除 / 原文时，页面缩小、右侧让出批注列（窄到页面 < 240px 才折成页边小气泡） */
   const hasComments = !flowActive && display === 'all' && Object.values(marksByPage).some((ms) => ms.some((m) => !!m.label && !!byId[m.id]?.old));
   const col = commentColumn(width, hasComments);
+  /* 预览栏缩放：页按 比例 × 适合宽度 排（PdfPage 自己乘，见那里）；批注列宽度不跟着缩放（字照常大小） */
+  const pageW = Math.round(col.pageW * zoom.z);
+  const zoomed = Math.abs(zoom.z - 1) > 0.001;
+  /* 放大 / 缩小时这一格按页（+ 批注列）的宽度给死 —— 超出预览栏就横着滚（`.rv-pdf-pages` 横向可滚） */
+  const cellStyle: React.CSSProperties | undefined = zoomed ? { flex: '0 0 auto', width: pageW + col.colW + 2 } : undefined;
   const pageRev = (p: number): PageRev | undefined => {
     const marks = marksByPage[p];
     if (!marks?.length || !cur || flowActive) return undefined;
@@ -1307,6 +1382,7 @@ export const PdfView: React.FC<{
             <div
               /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
               className={`rv-pdf-cell${fallbackSet.has(i + 1) && plan.marks ? ` pv-page-flash pv-flash-${(revView?.record?.seq || 0) % 2}` : ''}`}
+              style={cellStyle}
             >
               <PdfPage doc={doc} index={i + 1} width={col.pageW} rev={pageRev(i + 1)}
                 quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
@@ -1338,6 +1414,13 @@ export const PdfView: React.FC<{
             )}
           </div>
         ))}
+        {/* 量「适合宽度」的量尺：和真页一样的一行，零高、看不见（真页放大了它不变） */}
+        {doc && !flowActive && (
+          <div className="rv-pdf-row rv-pdf-probe" aria-hidden="true">
+            <div className="rv-pdf-cell" />
+            {sideFor && (<><div className="rv-pdf-grip" /><div className="rv-pdf-side" /></>)}
+          </div>
+        )}
       </div>
     </div>
   );
