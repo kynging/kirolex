@@ -5,6 +5,7 @@ import { usePreviewZoom } from '../previewZoomContext';
 import { previewChangeDecision, shouldAutoJump, stepIndex, type PreviewSeen } from '../previewChanges';
 import { attributeChanges, markShown, relocateIndex, diffRevisions, displayAfterSettle, displayPlan, revisionBarShown, rejectChanges, type RevBase, type RevDisplay, type RevItem } from '../revisionModel';
 import { applyFlow, revAnchor, transplantFlow } from '../revisionFlow';
+import { signalPreviewReady } from '../zoomAnchor';
 import {
   acceptRevisions, compareFor, finalizeRevision, getDisplay, rejectAllRevisions, setDisplay as saveDisplay, stopCompare,
   syncRevision, useRevisionVersion, type RevisionRecord,
@@ -209,7 +210,8 @@ export const PreviewChangeLayer: React.FC<{
     /* 上一次搬进真 DOM 的那几块先拿掉（重新插之前、关掉修订视图时） */
     undoRef.current?.();
     undoRef.current = null;
-    if (!flowOn || !wrap || !src || (!inPlace && !flow)) { setMarks([]); setBars([]); return; }
+    /* 没有要插的修订（最终效果 / 没有改动）：正文就是 React 渲染出来的那份，此刻就排好了 —— 发就绪事件（App 按阅读位置定位） */
+    if (!flowOn || !wrap || !src || (!inPlace && !flow)) { setMarks([]); setBars([]); signalPreviewReady(wrapRef.current); return; }
     const shown = String(text ?? '').split('\n').length;
     const visible = items.filter((it) => markShown(it, shown, curRef.current.lines.length));
     const recent = new Set(items.filter((x) => x.recent).map((x) => x.id));
@@ -257,6 +259,8 @@ export const PreviewChangeLayer: React.FC<{
       }
       blocksRef.current = new Map(placed.filter((p) => p.block).map((p) => [p.id, p.block!]));
       remeasure();
+      /* 修订插好了：发就绪事件（App 按阅读位置的锚点定位） */
+      signalPreviewReady(wrap);
     };
     /*
       **批注模式：React 改了真正文就重新搬一遍**——例如点 ✎ 时 ReviewPane 把同一个 div 从正文换成编辑框（class 变成 rv-edit-slot）、
@@ -292,7 +296,22 @@ export const PreviewChangeLayer: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flowOn, flowSig, text, mode, variant]);
   /* 换显示模式（所有标记 ↔ 简单标记）：删除藏起来 / 露出来，修订线和跳转位置重新量 */
-  useLayoutEffect(() => { remeasureRef.current(); }, [display]);
+  useLayoutEffect(() => { remeasureRef.current(); signalPreviewReady(wrapRef.current); }, [display]);
+  /*
+    **正文布局变了也发就绪事件**（预览栏变宽 / 变窄重新断行、图片加载完）：有没有修订、所有标记 / 最终效果都一样 ——
+    App 收到按阅读位置的锚点（第几块 + 块内比例）换算回去。一帧最多发一次。
+  */
+  useEffect(() => {
+    const wrap = wrapRef.current;
+    if (!wrap || typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const ro = new ResizeObserver(() => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; signalPreviewReady(wrap); });
+    });
+    ro.observe(wrap);
+    return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame); };
+  }, []);
   /* 预览栏缩放（正文是 CSS zoom）：块的位置变了、ResizeObserver 不一定报 —— 修订线 / 标记重新量 */
   const zoomZ = usePreviewZoom().z;
   useLayoutEffect(() => { remeasureRef.current(); }, [zoomZ]);

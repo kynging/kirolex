@@ -41,13 +41,13 @@ import { ReviewPane, isDeckPath, moveReviewMarks } from './components/ReviewPane
 import { PreviewChangeLayer } from './components/PreviewChangeLayer';
 import { PreviewZoomControl } from './components/PreviewZoomControl';
 import { PreviewZoomContext } from './previewZoomContext';
-import { captureZoomAnchor, zoomAnchorRect, type ZoomAnchor } from './zoomAnchor';
+import { PREVIEW_JUMP, PREVIEW_READY, READ_ANCHOR_STORE, applyReadAnchor, captureReadAnchor, captureZoomAnchor, readAnchorStore, writeAnchorStore, zoomAnchorRect, type ReadAnchor, type ZoomAnchor } from './zoomAnchor';
 import { PREVIEW_ZOOM_STORE, anchorScroll, compensateScroll, previewZoomKey, readZoomStore, stepZoom, wheelZoom, writeZoomStore, zoomFactor, type ZoomValue } from './previewZoom';
 import { previewTooLarge } from './previewChanges';
 import { FileEventCoalescer, fileChangeAction, loadedVersionAction, pendingMarksIn, REVIEW_MARKS_KEY, type FileChangeOrigin } from './externalChange';
 import { PreviewFind } from './components/PreviewFind';
 import { findOwner, isInPreview, previewSearchable } from './previewFind';
-import { scrollHostOf, restoreScroll } from './tabScroll';
+import { ReadPositionKeeper, scrollHostOf, restoreScroll, restoreToAnchor } from './tabScroll';
 import { tabKeyOf, tabsForSession, findSessionTab, activeTabOf, withActive, addSessionTab, closeSessionTab, dropSessionsTabs, goneSessionIds, splitGoneSessions, moveSessionTabs, opensInView, serializeSessionTabs, parseSavedSessionTabs, restoreSessionTabs } from './sessionFileTabs';
 import { IconClose, IconLogs, EngineIcon } from './components/Icons';
 import { Toasts, showToast } from './components/Toasts';
@@ -1733,8 +1733,24 @@ const App: React.FC = () => {
   fileViewSessionRef.current = currentSessionId;
   const activeTabBySessionRef = useRef<Record<string, string>>({});
   activeTabBySessionRef.current = activeTabBySession;
-  const fileScrollRef = useRef<Record<string, number>>({});   // tabId -> scrollTop
-  /** 正在把某个标签滚回原处（见 `restoreScroll`）—— 那期间程序自己滚出来的位置不算数，别记进 `fileScrollRef`。 */
+  /*
+    **阅读位置按内容锚点记**（「为什么每次切回会话它会复原回第一页」）：（会话, 文件）→ 视口顶边落在第几页 + 页内比例 / 第几块 + 块内比例
+    （`zoomAnchor.ts` 的 `ReadAnchor`），不记像素 —— 缩放比、预览栏宽度、「修订 | 最终效果」、修订视图 ↔ 页面视图一换，像素就不是那一处了。
+    **单独落盘**（ui-state 的 `READ_ANCHOR_STORE`，不跟着「开着哪些标签」走）：关掉标签 / 关掉预览栏只是不再开着，
+    重启之后再打开那份文件照样回到原处；开着的标签存档里也带一份（旧版本读得懂）。切会话、关开预览栏、重启都按它回去。
+  */
+  const [readAnchorsAtStart] = useState(() => readAnchorStore(uiGet(READ_ANCHOR_STORE)));
+  const readAnchorRef = useRef<Record<string, ReadAnchor>>(readAnchorsAtStart);
+  /** 旧存档里的像素位置（标签 id → scrollTop）：那份文件还没有锚点时兼容回退（`restoreScroll`），不再写新的 */
+  const legacyScrollRef = useRef<Record<string, number>>({});
+  /**
+   * **什么时候记阅读位置、什么时候按它换算回去**（`ReadPositionKeeper`）：用户在滚 / 预览自己跳之后的滚动记成新位置；
+   * 用户点了界面上的东西（切显示模式 / 视图、拖栏宽）之后的滚动不记、等就绪事件按锚点换算回去；就绪事件来时用户正在滚 / 刚跳就暂缓，
+   * 停下来补做（不丢）。`reapplyReadRef` = 补做 / 换算的那一下（下面的 effect 里接上）。
+   */
+  const reapplyReadRef = useRef<() => void>(() => {});
+  const [readKeeper] = useState(() => new ReadPositionKeeper(() => reapplyReadRef.current()));
+  /** 正在把某个标签滚回原处（见 `restoreToAnchor` / `restoreScroll`）—— 那期间程序自己滚出来的位置不算数，不记。 */
   const scrollRestoreStopRef = useRef<(() => void) | null>(null);
   /** 标签 id → 主进程判成 KiroLex 写的那一版的内容哈希；下一次读这个标签时核对（`refreshFileTab`），读完就清掉 */
   const verifyHashRef = useRef<Record<string, string>>({});
@@ -1845,6 +1861,8 @@ const App: React.FC = () => {
   const setPreviewZoom = useCallback((v: ZoomValue, at?: { x: number; y: number }) => {
     const { key, val } = previewZoomStateRef.current;
     if (!key) return;
+    /* 缩放自己按指针 / 视口中心的锚点补偿（下面的 layout effect）：补偿出来的那一下滚动就是新的阅读位置，不按旧锚点拉回 */
+    readKeeper.scrollInput();
     const ratio = zoomFactor(v) / zoomFactor(val);
     const body = fileBodyRef.current;
     if (body && ratio !== 1) {
@@ -2880,12 +2898,12 @@ const App: React.FC = () => {
       setActiveTabBySession((cur) => (cur[r.key] !== tabId ? cur : withActive(cur, r.key, r.neighbour)));
       return r.tabs;
     });
-    delete fileScrollRef.current[tabId];
+    delete legacyScrollRef.current[tabId];
   }, []);
   /** 去掉这些会话名下的全部标签（「✕ 关闭面板」只关当前会话的；会话删除 / 归档时清掉它那份） */
   const dropTabsOf = useCallback((sessionIds: (string | null | undefined)[]) => {
     const r = dropSessionsTabs(fileTabsRef.current, activeTabBySessionRef.current, sessionIds);
-    for (const id of r.dropped) delete fileScrollRef.current[id];
+    for (const id of r.dropped) delete legacyScrollRef.current[id];
     setFileTabs((prev) => dropSessionsTabs(prev, {}, sessionIds).tabs);
     setActiveTabBySession((prev) => dropSessionsTabs([], prev, sessionIds).active);
     setLoadingBySession((prev) => {
@@ -3073,8 +3091,16 @@ const App: React.FC = () => {
     if (!activeFileTabId) return;
     const node = fileBodyRef.current;
     if (!node) return;
-    const target = fileScrollRef.current[activeFileTabId] ?? 0;
-    const stop = restoreScroll(node, target, () => { scrollRestoreStopRef.current = null; }, 15000);
+    /*
+      有锚点：等预览发就绪事件（PdfView 的页有了真实高度、修订视图排好分页和缩放、文本的修订插好）再按锚点定位；
+      没有锚点（旧存档）才按像素兼容回退。用户自己一动就停，15 秒兜底。
+    */
+    const tab = fileTabsRef.current.find((t) => t.id === activeFileTabId);
+    const anchor = tab ? readAnchorRef.current[previewZoomKey(tab.ownerSessionId, tab.path)] : undefined;
+    const onStop = () => { scrollRestoreStopRef.current = null; };
+    const stop = anchor
+      ? restoreToAnchor(node, (host) => applyReadAnchor(host, anchor), onStop, 15000, PREVIEW_READY)
+      : restoreScroll(node, legacyScrollRef.current[activeFileTabId] ?? 0, onStop, 15000);
     scrollRestoreStopRef.current = stop;
     return () => {
       stop();
@@ -3085,22 +3111,87 @@ const App: React.FC = () => {
   // Persist WHICH files are open (paths only, plus the raw/rendered choice) so the
   // set survives a restart; content is re-read lazily on first activation.
   /**
-   * 把此刻开着的标签（连同各自的滚动位置）写进 `OPEN_TABS_KEY`。读的是 ref，所以滚动的防抖和关窗前都能直接调。
-   * **按会话分开存**（`serializeSessionTabs`）：每条会话各自的标签、当前标签、原文/渲染、滚动位置（按路径 —— 开回来标签 id 就变了）。
+   * 把此刻开着的标签（连同各自的阅读位置）写进 `OPEN_TABS_KEY`。读的是 ref，所以滚动的防抖和关窗前都能直接调。
+   * **按会话分开存**（`serializeSessionTabs`）：每条会话各自的标签、当前标签、原文/渲染、阅读位置（内容锚点，按（会话, 路径）—— 开回来标签 id 就变了）。
    */
   const persistOpenTabs = useCallback(() => {
     if (!tabsRestoredRef.current) return;
     try {
       // Shared store, not origin-scoped localStorage -- same reason as the drafts and
       // split sizes: the set of open files was reset on every dev/prod origin switch.
-      const raw = serializeSessionTabs(fileTabsRef.current, activeTabBySessionRef.current, (id) => fileScrollRef.current[id] || 0);
+      const raw = serializeSessionTabs(fileTabsRef.current, activeTabBySessionRef.current, (id) => legacyScrollRef.current[id] || 0,
+        (tab) => readAnchorRef.current[previewZoomKey(tab.ownerSessionId, tab.path)]);
       if (raw === null) uiRemove(OPEN_TABS_KEY); else uiSet(OPEN_TABS_KEY, raw);
     } catch {}
   }, []);
+  /** 记下当前标签此刻的阅读位置（视口顶边落在哪一页 / 哪一块），半秒后落盘 */
+  const readCaptureFrameRef = useRef(0);
+  const captureReadPosition = useCallback(() => {
+    const body = fileBodyRef.current;
+    const tab = fileTabsRef.current.find((t) => t.id === activeFileTabIdRef.current);
+    if (!body || !tab) return;
+    const a = captureReadAnchor(scrollHostOf(body));
+    if (!a) return;
+    readAnchorRef.current = writeAnchorStore(readAnchorRef.current, previewZoomKey(tab.ownerSessionId, tab.path), a);
+    delete legacyScrollRef.current[tab.id];
+    if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
+    scrollSaveTimerRef.current = setTimeout(() => { scrollSaveTimerRef.current = null; persistReadAnchors(); persistOpenTabs(); }, 500);
+  }, [persistOpenTabs]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** 阅读位置那张表落盘（关掉的标签那几份也在里面 —— 关标签不删阅读位置） */
+  const persistReadAnchors = () => { try { uiSet(READ_ANCHOR_STORE, JSON.stringify(readAnchorRef.current)); } catch {} };
+  /*
+    **排版变了就按锚点换算回去**：预览发就绪事件（预览栏变宽 / 缩放之后页重排、「修订 | 最终效果」切换、修订视图 ↔ 页面视图、
+    修订被接受 / 拒绝后正文变了）时，把当前标签的锚点重新定到那一页 / 那一块。用户此刻正在滚、预览刚自己跳就暂缓、停下来补做
+    （`ReadPositionKeeper.ready`）；正在滚回原处时由 `restoreToAnchor` 自己处理。
+    用户在滚：滚轮、翻页键（不带 Alt / Ctrl / ⌘）；预览自己跳（`PREVIEW_JUMP`）。
+    按住拖（在正文里按下 / 拖滚动条、触摸）是一个手势：按下到松手期间多久都记，松手（pointerup / 取消 / 窗口失焦）时把最终停住的位置记下来。
+    用户点了界面上的东西（按钮、下拉、正文外面 —— 拖栏宽、浮层里的接受 / 拒绝）、带 Alt / Ctrl / ⌘ 的快捷键：之后排版会变。
+  */
+  useEffect(() => {
+    const body = fileBodyNode;
+    if (!body) return;
+    reapplyReadRef.current = () => {
+      if (scrollRestoreStopRef.current) return;
+      const tab = fileTabsRef.current.find((t) => t.id === activeFileTabIdRef.current);
+      const a = tab ? readAnchorRef.current[previewZoomKey(tab.ownerSessionId, tab.path)] : undefined;
+      if (a && body.isConnected) applyReadAnchor(scrollHostOf(body), a);
+    };
+    const onScrollInput = () => readKeeper.scrollInput();
+    const onJump = () => readKeeper.scrollInput(true);
+    const onTouch = () => readKeeper.gestureStart();
+    const onRelease = () => { if (readKeeper.gestureEnd()) captureReadPosition(); };
+    const onKey = (e: KeyboardEvent) => { if (!e.altKey && !e.ctrlKey && !e.metaKey) readKeeper.scrollInput(); else readKeeper.layoutAction(); };
+    const onDown = (e: Event) => {
+      const el = e.target as Element | null;
+      const inText = !!el && scrollHostOf(body).contains(el) && !el.closest?.('button, select, input, a, [role="menu"], .pv-rev-bar, .pv-change-bar');
+      if (inText) readKeeper.gestureStart(); else readKeeper.layoutAction();
+    };
+    const onReady = () => { if (!scrollRestoreStopRef.current) readKeeper.ready(); };
+    body.addEventListener('wheel', onScrollInput, { capture: true, passive: true });
+    body.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onDown, true);
+    body.addEventListener('touchstart', onTouch, { capture: true, passive: true });
+    for (const ev of ['pointerup', 'pointercancel', 'touchend', 'touchcancel'] as const) document.addEventListener(ev, onRelease, true);
+    window.addEventListener('blur', onRelease);
+    body.addEventListener(PREVIEW_JUMP, onJump);
+    body.addEventListener(PREVIEW_READY, onReady);
+    return () => {
+      for (const ev of ['pointerup', 'pointercancel', 'touchend', 'touchcancel'] as const) document.removeEventListener(ev, onRelease, true);
+      window.removeEventListener('blur', onRelease);
+      readKeeper.cancel();
+      body.removeEventListener('wheel', onScrollInput, true);
+      body.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onDown, true);
+      body.removeEventListener('touchstart', onTouch, true);
+      body.removeEventListener(PREVIEW_JUMP, onJump);
+      body.removeEventListener(PREVIEW_READY, onReady);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileBodyNode]);
   /* 关窗口 / 刷新前补写一次 —— 滚动的防抖那一下可能还没到点 */
   useEffect(() => {
     const flush = () => {
-      if (scrollSaveTimerRef.current) { clearTimeout(scrollSaveTimerRef.current); scrollSaveTimerRef.current = null; }
+      if (scrollSaveTimerRef.current) { clearTimeout(scrollSaveTimerRef.current); scrollSaveTimerRef.current = null; persistReadAnchors(); }
       persistOpenTabs();
     };
     window.addEventListener('beforeunload', flush);
@@ -3131,8 +3222,16 @@ const App: React.FC = () => {
     const saved = parseSavedSessionTabs(uiGet(OPEN_TABS_KEY), currentSessionId);
     const restored = restoreSessionTabs(saved, () => `ft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, MAX_FILE_TABS);
     if (!restored.tabs.length) return;
-    /* 存下的滚动位置挂回**新的**标签 id 上（旧存档没有这一项 = 顶部）；当前标签靠下面那一推滚，其余的切过去时滚 */
-    for (const [id, top] of Object.entries(restored.scroll)) if (!fileScrollRef.current[id]) fileScrollRef.current[id] = top;
+    /*
+      存下的阅读位置：内容锚点按（会话, 文件）挂回去；旧存档只有像素的挂回**新的**标签 id 上（兼容回退；都没有 = 顶部）。
+      当前标签靠下面那一推滚，其余的切过去时滚。
+    */
+    for (const tab of restored.tabs) {
+      const a = restored.anchors[tab.id];
+      const k = previewZoomKey(tab.ownerSessionId, tab.path);
+      if (a && !readAnchorRef.current[k]) readAnchorRef.current[k] = a;
+    }
+    for (const [id, top] of Object.entries(restored.scroll)) if (!legacyScrollRef.current[id]) legacyScrollRef.current[id] = top;
     setFileTabs((prev) => [...restored.tabs, ...prev]);
     setActiveTabBySession((prev) => ({ ...restored.active, ...prev }));
     setScrollRestoreTick((n) => n + 1);
@@ -5436,7 +5535,7 @@ const App: React.FC = () => {
   /** 「本次改了 N 处」顶部条挂在 💬 / 原文 那一行里（那一行不在时 PreviewChangeLayer 自己钉在正文上方） */
   const [changeSlot, setChangeSlot] = useState<HTMLDivElement | null>(null);
   /** 改动落地自动跳过去之前，停掉还在进行的「滚回上次位置」（见 `restoreScroll`），免得两边抢 */
-  const stopScrollRestore = useCallback(() => { scrollRestoreStopRef.current?.(); }, []);
+  const stopScrollRestore = useCallback(() => { scrollRestoreStopRef.current?.(); readKeeper.scrollInput(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const previewOwnsFind = findOwner({ previewShown: !!fileViewer && !previewHidden, focusInPreview }) === 'preview';
   const fileViewerMax = filePanelMax({ winWidth, sidebarShownWidth: sidebarHidden ? 0 : sidebarWidth, chatMin: CHAT_MIN_WIDTH, panelMin: FILE_PANEL_MIN });
   const fileViewerShown = Math.min(fileViewerWidth, fileViewerMax);
@@ -6233,14 +6332,18 @@ const App: React.FC = () => {
               style={{ ['--pv-zoom' as any]: previewZoomFactor }}
               /* capture：deck 是在里面那一列页（`.rv-pdf-pages`）里滚的，scroll 事件不冒泡 */
               onScrollCapture={(e) => {
-                // Remember where this tab was scrolled to; restored on switch back.
+                // Remember where this tab was scrolled to (as a content anchor); restored on switch back.
                 const body = fileBodyRef.current;
                 /* 正在滚回原处时那些位置是程序滚出来的（内容还没长够），不记 */
                 if (!activeFileTabId || !body || scrollRestoreStopRef.current) return;
                 if (e.target !== scrollHostOf(body)) return;   // 代码块横向滚、输入框里滚都不算
-                fileScrollRef.current[activeFileTabId] = (e.target as HTMLElement).scrollTop;
-                if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
-                scrollSaveTimerRef.current = setTimeout(() => { scrollSaveTimerRef.current = null; persistOpenTabs(); }, 500);
+                /* 排版变了浏览器自己挪的那一下不记（那时按锚点换算回去）—— 只记用户自己 / 预览自己跳出来的 */
+                if (!readKeeper.shouldCapture()) return;
+                if (readCaptureFrameRef.current) return;
+                readCaptureFrameRef.current = requestAnimationFrame(() => {
+                  readCaptureFrameRef.current = 0;
+                  captureReadPosition();
+                });
               }}
             >
               <PreviewZoomContext.Provider value={previewZoomCtx}>

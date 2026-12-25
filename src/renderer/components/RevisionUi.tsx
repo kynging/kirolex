@@ -416,14 +416,14 @@ export function useRevHoverPop(container: () => HTMLElement | null, byId: Record
 }
 
 /** 修订线（左边距的细竖线）：按块量出来的位置；最近一次写入的加粗；点它跳到这一处（简单标记下展开这一段的修订） */
-export interface RevBar { id: string; /** 这条线代表的几处（同一块里的几处；简单标记下藏着的整段删除和它后面那一段共用一条） */ ids: string[]; top: number; height: number; recent: boolean }
+export interface RevBar { id: string; /** 这条线代表的几处（同一块里的几处；简单标记下藏着的整段删除和它后面那一段共用一条） */ ids: string[]; top: number; height: number; recent: boolean; /** 横向位置（不给 = 样式表里的固定位置）：Word 修订视图放在纸张的左边距里 */ left?: number }
 export const RevFlowBars: React.FC<{ bars: RevBar[]; onBar: (id: string, ids: string[]) => void }> = ({ bars, onBar }) => {
   const t = useT();
   return (
     <div className="rev-flow-bars" aria-hidden="false">
       {bars.map((b) => (
         <button key={b.id} type="button" className={`rev-bar${b.recent ? ' recent' : ''}`} data-rev-bar={b.id}
-          style={{ top: b.top, height: Math.max(8, b.height) }} title={t('Changed here (click to go to it)')} onClick={() => onBar(b.id, b.ids)} />
+          style={{ top: b.top, height: Math.max(8, b.height), ...(b.left !== undefined ? { left: b.left } : {}) }} title={t('Changed here (click to go to it)')} onClick={() => onBar(b.id, b.ids)} />
       ))}
     </div>
   );

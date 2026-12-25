@@ -237,6 +237,7 @@ describe('App.tsx 接线', () => {
 
   test('存档按会话：读旧格式时没主人的归启动时的当前会话', () => {
     assert.ok(APP.includes('const saved = parseSavedSessionTabs(uiGet(OPEN_TABS_KEY), currentSessionId);'));
-    assert.ok(APP.includes('const raw = serializeSessionTabs(fileTabsRef.current, activeTabBySessionRef.current, (id) => fileScrollRef.current[id] || 0);'));
+    /* 按会话存；阅读位置是（会话, 文件）的内容锚点，旧存档的像素只作兼容回退（第 17 轮） */
+    assert.ok(APP.includes('const raw = serializeSessionTabs(fileTabsRef.current, activeTabBySessionRef.current, (id) => legacyScrollRef.current[id] || 0,\n        (tab) => readAnchorRef.current[previewZoomKey(tab.ownerSessionId, tab.path)]);'));
   });
 });

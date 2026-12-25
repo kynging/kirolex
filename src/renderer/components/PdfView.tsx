@@ -20,6 +20,7 @@ import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
 import { usePreviewZoom } from '../previewZoomContext';
+import { signalPreviewJump, signalPreviewReady } from '../zoomAnchor';
 // eslint-disable-next-line import/no-unresolved
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -511,6 +512,12 @@ const PdfPage: React.FC<{
    * 长得一模一样。一页失败不该带崩整份文档，但**必须说出来**。
    */
   const [pageWhy, setPageWhy] = useState<string | null>(null);
+  /*
+    **这一页有了真实高度**（量出了页面比例）、或者宽度变了（预览栏拉宽 / 缩放）：发就绪事件，App 按阅读位置的锚点重新定位
+    （前面的页量出真实高度，目标页就挪了）。
+  */
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => { if (baseW > 0) signalPreviewReady(boxRef.current); }, [baseW, ratio, width]);
 
   useEffect(() => {
     let cancelled = false;
@@ -589,7 +596,7 @@ const PdfPage: React.FC<{
   return (
     <>
       {/* canvas 外面包一层定位用的盒子：页内改动的标记叠在它上面（`PdfMarksLayer`） */}
-      <div className="pv-pdf-box">
+      <div className="pv-pdf-box" ref={boxRef}>
         <canvas
           ref={ref}
           className="rv-pdf-page"
@@ -1147,6 +1154,8 @@ export const PdfView: React.FC<{
     const r = el.getBoundingClientRect();
     /* 自动跳：已经在看得见的地方就不动 */
     if (onlyIfHidden && r.top >= hostRect.top && r.bottom <= hostRect.bottom) return;
+    /* 跳过去的那一下滚动就是新的阅读位置（App 记它，不按旧锚点拉回来） */
+    signalPreviewJump(host);
     const top = item.id === null
       ? r.top - hostRect.top + host.scrollTop - 6
       : r.top - hostRect.top + host.scrollTop - host.clientHeight / 2 + r.height / 2;

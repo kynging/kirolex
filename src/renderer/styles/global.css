@@ -12040,14 +12040,22 @@ ins.rev-ins { text-decoration: underline; text-decoration-color: var(--rev-color
 .pv-change-host.pv-rev-inplace { padding-left: 12px; }
 .pv-change-host.pv-rev-inplace > .rev-flow-bars .rev-bar { left: 3px; }
 .pv-change-host.pv-rev-inplace > .rev-flow-bars .rev-bar.recent { left: 2px; }
-/* Word 的修订视图：一张白纸，正文可重排；左边距留给修订线 */
-.rev-flow-wrap { padding: 4px 2px 16px; }
+/*
+  Word 的修订视图：**按 docx 的真实页面排**（docx-preview 写在每页 section 上的页宽 / 页高 / 页边距照用，不改）——
+  每页一张白纸（细阴影、页间留白，和 PDF 页面视图一样）；整体按「适合宽度 × 缩放比」缩放（RevisionFlow 的 zoom），断行不变。
+  修订线画在纸张的左边距里。docx 没写字体时的默认字体、主题里没给的中文字体，按系统近似的补上（docxPage.ts 的回退同一套）。
+*/
+.rev-flow-wrap { padding: 4px 0 16px; }
 .kx-docx-host {
-  background: white; color: black; border: 1px solid var(--border); border-radius: 2px;
-  padding: 28px 28px 28px 34px; box-shadow: 0 1px 4px rgba(0, 0, 0, .18); overflow-wrap: anywhere;
+  color: black;
+  font-family: DengXian, 'PingFang SC', 'Microsoft YaHei', Calibri, Carlito, sans-serif;
+  --docx-minorEastAsia-font: DengXian, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --docx-majorEastAsia-font: DengXian, 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
-.kx-docx-host section.kx-docx { padding: 0 !important; width: auto !important; min-height: 0 !important; background: none !important; box-shadow: none !important; margin: 0 !important; }
-.kx-docx-host table { max-width: 100%; }
+.kx-docx-host .kx-docx-wrapper { background: none; padding: 0; display: flex; flex-flow: column; align-items: safe center; }
+.kx-docx-host .kx-docx-wrapper > section.kx-docx {
+  flex: none; background: white; margin: 0 0 12px; border: 0; border-radius: 0; box-shadow: 0 1px 4px rgba(0, 0, 0, .25);
+}
 .kx-docx-host img { max-width: 100%; height: auto; }
 
 /* 修订视图里的批注（页面视图里选字提的意见）：和页面视图同样的颜色；状态标记接在那段字后面；正在写的那一条停靠在顶上 */

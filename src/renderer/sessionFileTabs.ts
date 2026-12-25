@@ -9,6 +9,8 @@
  * 纯函数，不碰 React / 存储，`tests/sessionFileTabs.test.ts` 守着。
  */
 
+import { cleanReadAnchor, type ReadAnchor } from './zoomAnchor.ts';
+
 export interface SessionTab {
   id: string;
   path: string;
@@ -139,25 +141,33 @@ export function moveSessionTabs<T extends SessionTab>(
 
 // ---------------------------------------------------------------- 持久化
 
-export interface SavedTab { path: string; raw?: boolean; scroll?: number }
+/**
+ * 一个标签的存档。阅读位置存**内容锚点**（`anchor`：第几页 + 页内比例 / 第几块 + 块内比例，见 `zoomAnchor.ts` 的 `ReadAnchor`）；
+ * `scroll`（像素 scrollTop）是旧存档里的，只在没有锚点时读来兼容回退，不再写。
+ */
+export interface SavedTab { path: string; raw?: boolean; scroll?: number; anchor?: ReadAnchor }
 export interface SavedSessionTabs { tabs: SavedTab[]; activePath: string | null }
 /** 会话键（`tabKeyOf`）→ 那条会话的标签。 */
 export type SavedTabsBySession = Record<string, SavedSessionTabs>;
 
 /**
- * 存档的样子：`{ v: 2, sessions: { <会话 id>: { tabs: [{ path, raw, scroll? }], activePath } } }`。
- * 一个标签都没有时回 null（调用方删掉这一项）。滚动位置按路径存 —— 开回来标签 id 是新的。
+ * 存档的样子：`{ v: 2, sessions: { <会话 id>: { tabs: [{ path, raw, anchor?, scroll? }], activePath } } }`。
+ * 一个标签都没有时回 null（调用方删掉这一项）。阅读位置按（会话, 路径）存 —— 开回来标签 id 是新的。
+ * `anchorOf` 给内容锚点；`scrollOf` 只给还没有锚点的标签留着旧存档里的像素（兼容回退）。
  */
 export function serializeSessionTabs<T extends SessionTab>(
   tabs: T[], active: Record<string, string>, scrollOf: (tabId: string) => number,
+  anchorOf?: (tab: T) => ReadAnchor | null | undefined,
 ): string | null {
   if (!tabs.length) return null;
   const sessions: SavedTabsBySession = {};
   for (const t of tabs) {
     const key = tabKeyOf(t.ownerSessionId);
-    const scroll = Math.round(scrollOf(t.id) || 0);
+    const anchor = cleanReadAnchor(anchorOf?.(t));
+    const scroll = anchor ? 0 : Math.round(scrollOf(t.id) || 0);
     (sessions[key] ||= { tabs: [], activePath: null }).tabs.push({
       path: t.path, raw: !!t.raw,
+      ...(anchor ? { anchor } : {}),
       ...(scroll > 0 ? { scroll } : {}),
     });
   }
@@ -172,7 +182,10 @@ function cleanTabs(list: unknown): SavedTab[] {
   if (!Array.isArray(list)) return [];
   return list
     .filter((t) => t && typeof t.path === 'string' && t.path)
-    .map((t) => ({ path: t.path, ...(t.raw ? { raw: true } : {}), ...(Number(t.scroll) > 0 ? { scroll: Number(t.scroll) } : {}) }));
+    .map((t) => {
+      const anchor = cleanReadAnchor(t.anchor);
+      return { path: t.path, ...(t.raw ? { raw: true } : {}), ...(anchor ? { anchor } : {}), ...(Number(t.scroll) > 0 ? { scroll: Number(t.scroll) } : {}) };
+    });
 }
 
 /**
@@ -218,10 +231,13 @@ export function restoreSessionTabs(
   tabs: { id: string; path: string; requestedPath: string; content: string; ownerSessionId?: string; raw?: boolean; unread: true }[];
   active: Record<string, string>;
   scroll: Record<string, number>;
+  /** 新标签 id → 存下的内容锚点（有它就不用 scroll） */
+  anchors: Record<string, ReadAnchor>;
 } {
   const tabs: ReturnType<typeof restoreSessionTabs>['tabs'] = [];
   const active: Record<string, string> = {};
   const scroll: Record<string, number> = {};
+  const anchors: Record<string, ReadAnchor> = {};
   for (const [key, entry] of Object.entries(saved)) {
     const seen = new Set<string>();
     const list = entry.tabs.filter((t) => (seen.has(t.path) ? false : (seen.add(t.path), true))).slice(-max);
@@ -229,11 +245,12 @@ export function restoreSessionTabs(
     for (const t of list) {
       const id = makeId();
       mine.push({ id, path: t.path, requestedPath: t.path, content: '', ...(key ? { ownerSessionId: key } : {}), ...(t.raw ? { raw: true } : {}), unread: true });
-      if (t.scroll && t.scroll > 0) scroll[id] = Math.round(t.scroll);
+      if (t.anchor) anchors[id] = t.anchor;
+      else if (t.scroll && t.scroll > 0) scroll[id] = Math.round(t.scroll);
     }
     if (!mine.length) continue;
     tabs.push(...mine);
     active[key] = (mine.find((t) => t.path === entry.activePath) || mine[mine.length - 1]).id;
   }
-  return { tabs, active, scroll };
+  return { tabs, active, scroll, anchors };
 }
