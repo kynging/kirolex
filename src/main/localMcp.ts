@@ -221,6 +221,12 @@ export interface LocalMcpDeps {
   /** `local_write` 要往这份本机文件写这份内容（写之前调）—— 右侧预览据此认出这是 KiroLex 写的（`writeOrigin.ts`）。 */
   willWrite?(file: string, content: string): void;
   /**
+   * KiroLex 自己在本机跑一条命令（`local_bash`）：执行之前 `start`、结束（正常 / 超时 / 出错都算）`end`。
+   * 右侧预览据此认出这期间这条会话目录下变了的文件是模型改的（`writeOrigin.ts` 的 `OriginActivity`）——
+   * 不靠引擎发来的工具标题（各家格式不一样，kiro 的那种原来就认不出）。`key` 每条命令一个。
+   */
+  commandRunning?(sessionId: string, phase: 'start' | 'end', run: { key: string; command: string; cwd: string }): void;
+  /**
    * `local_browser_*`（接管用户已登录的浏览器，见 `localBrowser.ts`）。不给 / `enabled()` 为假 =
    * 设置里的总开关没开：工具清单里不出现，调到了也只回一句"没开"。
    */
@@ -714,6 +720,10 @@ export async function callTool(
         把真正的回复挤得看不见。全文照旧记在 main.log 里（下面这行）。
       */
       deps.log('info', `local_bash sessionId=${session.sessionId} cwd=${cwd} cmd=${command.replace(/\s+/g, ' ').slice(0, 400)}`);
+      /* 右侧预览的来源判断：这条命令跑的期间（及结束后 10 秒）这条会话目录下的变化算 KiroLex 的（见 commandRunning） */
+      const runKey = `${session.sessionId}:local:${++localCommandSeq}`;
+      try { deps.commandRunning?.(session.sessionId, 'start', { key: runKey, command, cwd }); } catch { /* 登记不上不挡命令 */ }
+      try {
       /*
         **Windows 上没有 `bash`** —— 换成 `%ComSpec% /d /s /c`（`loopVerify.ts` 里
         已经是这个写法，这里跟它一致）。注意这意味着模型写的命令要是 **cmd 语法**:
@@ -727,11 +737,17 @@ export async function callTool(
           ? await run('powershell.exe', powershellArgs(command), cwd, timeoutMs)
           : await run(process.env.ComSpec || 'cmd.exe', cmdUtf8Args(), cwd, timeoutMs, true, { ...process.env, [CMD_UTF8_VAR]: command }, true);
       return capped(`[exit ${r.code}]\n${r.out.trim()}`);
+      } finally {
+        try { deps.commandRunning?.(session.sessionId, 'end', { key: runKey, command, cwd }); } catch { /* 同上 */ }
+      }
     }
     default:
       return text(`没有这个工具：${name}`, true);
   }
 }
+
+/** `local_bash` 每条命令一个序号（`commandRunning` 的 key） */
+let localCommandSeq = 0;
 
 /* ------------------------------------------------------------- JSON-RPC */
 

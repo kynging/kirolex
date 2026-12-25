@@ -400,3 +400,35 @@ test('执行器意外断开（disconnected 回调，过了身份守卫之后）�
   assert.ok(guard > 0 && stop > guard, '在身份守卫之后（换下来的旧执行器断开不算）');
   assert.ok(stop < h.indexOf('sessionClients.delete(sessionId);'));
 });
+
+describe('第 20 轮：KiroLex 自己执行的命令自己登记（不靠引擎的工具标题）', () => {
+  test('localMcp 的 commandRunning：开始登记会话的本机目录、记一行 command-start（不打命令全文）；结束就收', () => {
+    const at = MAIN.indexOf('commandRunning: (sid, phase, run) => {');
+    const h = MAIN.slice(at, MAIN.indexOf('\n    },\n', at));
+    assert.match(h, /if \(phase === 'end'\) \{ originActivity\.commandEnd\(run\.key\); return; \}/);
+    assert.match(h, /originActivity\.commandStart\(run\.key, \{ session: sid, roots: originRootsFor\(sid, run\.cwd\), command: run\.command \}, \{ owned: true \}\);/, 'KiroLex 自己执行的：这一轮结束不收它');
+    assert.match(h, /logger\.info\('write-origin', `command-start session=\$\{sid\} via=localmcp`\);/);
+    assert.doesNotMatch(h, /run\.command\}`/, '日志里不出现命令全文');
+    assert.match(MAIN, /function originRootsFor\(sessionId: string, cwd\?: string\): string\[\] \{\n\s*return \[cwd \|\| '', sessionFilesDir\(sessionId\), String\(sessionClients\.get\(sessionId\)\?\.localDir \|\| ''\), localToolsDirBySession\.get\(sessionId\) \|\| ''\]\.filter\(Boolean\);/);
+  });
+
+  test('后台任务：BgJobManager 每次变化都同步给 originActivity（以任务起止为准）', () => {
+    /* 不用 running() 里那份 80 字的摘要（那只给界面 / 落盘）：经 backgroundRuns 从 detail 取完整命令和实际 cwd */
+    assert.match(MAIN, /originActivity\.syncBackground\(backgroundRuns\(running, \(sid, jobId\) => bgJobs\.detail\(sid, jobId\)\), \(sid, cwd\) => originRootsFor\(sid, cwd\)\);/);
+    assert.doesNotMatch(MAIN, /syncBackground\(running\.map\(/);
+  });
+
+  test('localMcp 的 local_bash：执行前 start，finally 里 end（超时 / 出错也收）', () => {
+    const MCP = read('src', 'main', 'localMcp.ts');
+    const at = MCP.indexOf("case 'local_bash': {");
+    const body = MCP.slice(at, MCP.indexOf('    default:', at));
+    const start = body.indexOf("deps.commandRunning?.(session.sessionId, 'start'");
+    const runAt = body.indexOf("await run('bash'");
+    assert.ok(start > 0 && start < runAt, '执行之前登记');
+    assert.match(body, /\} finally \{\n\s*try \{ deps\.commandRunning\?\.\(session\.sessionId, 'end', \{ key: runKey, command, cwd \}\); \} catch/);
+  });
+});
+
+test('后台任务按完整命令和实际 cwd 登记：BgJobManager 变化时经 backgroundRuns 从 detail 取（running() 的摘要只给界面 / 落盘）', () => {
+  assert.match(MAIN, /originActivity\.syncBackground\(backgroundRuns\(running, \(sid, jobId\) => bgJobs\.detail\(sid, jobId\)\), \(sid, cwd\) => originRootsFor\(sid, cwd\)\);/);
+});

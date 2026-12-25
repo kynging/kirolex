@@ -170,7 +170,7 @@ import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayW
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
 import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
 import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
-import { OriginActivity, OriginTextCache, WriteLedger, commandTextOf, contentHash, decideOrigin as decideOriginRaw, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits, type OriginVerdict } from './writeOrigin.ts';
+import { OriginActivity, OriginTextCache, backgroundRuns, WriteLedger, commandTextOf, contentHash, decideOrigin as decideOriginRaw, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits, type OriginVerdict } from './writeOrigin.ts';
 import { WriteSources, listenLedger } from './writeSource.ts';
 import { writeViaCopy } from './scriptedWrite.ts';
 import { LocalBrowserHost, browserActionTitle, createQuitGuard } from './localBrowserHost.ts';
@@ -449,6 +449,10 @@ function kirolexWriting<T>(file: string, run: (workPath: string) => Promise<T>):
  * 哈希认不出的变化（模型用 python-docx / pandoc / sed 改的 docx）按它归到 KiroLex（`decideOrigin`），见 writeOrigin.ts。
  */
 const originActivity = new OriginActivity();
+/** 一条会话的本机目录（命令在这些目录下改的文件算它的）：命令自己的 cwd、files 目录、localDir、本地工具目录 */
+function originRootsFor(sessionId: string, cwd?: string): string[] {
+  return [cwd || '', sessionFilesDir(sessionId), String(sessionClients.get(sessionId)?.localDir || ''), localToolsDirBySession.get(sessionId) || ''].filter(Boolean);
+}
 /**
  * 紧挨着这次 `enqueueRevise` 之前登记的批注任务（会话 → 来源记录的 key，`noteReviewStarted(…, 'job')` 放进来）：
  * `enqueueRevise` 当场取走，排队的这个任务结束（成功 / 失败 / 取消）时收掉 —— 记录从提交、排队一直盖到任务结束。
@@ -3869,6 +3873,12 @@ function ensureLocalMcpServer(): Promise<LocalMcpServer> {
     browser: {
       enabled: () => localBrowser().enabled(),
       call: (name, args, sid) => localBrowser().tools.call(name, args, sid),
+    },
+    /* local_bash：KiroLex 自己执行的命令，开始 / 结束都在这里（不靠引擎发来的工具标题，见 OriginActivity） */
+    commandRunning: (sid, phase, run) => {
+      if (phase === 'end') { originActivity.commandEnd(run.key); return; }
+      originActivity.commandStart(run.key, { session: sid, roots: originRootsFor(sid, run.cwd), command: run.command }, { owned: true });
+      logger.info('write-origin', `command-start session=${sid} via=localmcp`);   // 不打命令全文（可能带凭证）
     },
     wake: wakeMcpTools,   /* schedule_* / bg_* / watch（见 wakeTools.ts） */
     sessions: sessionMcpTools,
@@ -7874,6 +7884,11 @@ const bgJobs = new BgJobManager({
   /* 落进会话记录（重开也在）：`noteInSession` 同时推给界面当场插进这条会话（正在回复就等这一轮结束再插）；状态行上也说一声 */
   note: (sessionId, text) => { noteInSession(sessionId, text); sessionNotice(sessionId, text); },
   changed: (running) => {
+    /* 右侧预览的来源判断：后台任务跑着的期间（及结束后 10 秒）这条会话目录下的变化算 KiroLex 的 */
+    try {
+      /* running() 里的命令是 80 字的摘要：按 jobId 取完整命令和实际 cwd 来登记（界面、落盘照旧用摘要） */
+      originActivity.syncBackground(backgroundRuns(running, (sid, jobId) => bgJobs.detail(sid, jobId)), (sid, cwd) => originRootsFor(sid, cwd));
+    } catch { /* 登记不上只是这次变化按外部修改处理 */ }
     /* 只记标签和命令前 80 字（见 bgJobs.ts）—— 重启后据此补一句「已中断」 */
     try { writeRunningJobs(os.homedir(), running); } catch (err: any) { logger.warn('bg', `bg-jobs.json 写不进去: ${err?.message || err}`); }
     mainWindow?.webContents.send('bg:changed');

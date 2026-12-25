@@ -65,11 +65,13 @@ export function summarizeToolInput(raw: unknown, max = INPUT_MAX): string | unde
  * **工具名去掉各家的 MCP 前缀**（2026-11-25 第 6 轮）：
  * Claude Code `mcp__kirolex-local__local_bash`、kiro `@kirolex-local/local_bash` / `Running local_bash from kirolex-local`、
  * Codex `kirolex-local.local_bash` / `kirolex-local/local_bash` → `local_bash`；本来就没前缀的（`Read`）原样。
- * 带空格的描述性标题（`Read src/x.ts`、kiro 的 `Running: ls`）不是工具名 → undefined。
+ * kiro 给 MCP 工具调用的标题是 `Running: @kirolex-local/local_bash`（也可能是 `Running: mcp__srv__tool`）—— 先剥掉 `Running:` 再认
+ * （第 20 轮：原来这种整条带空格，被当成描述性标题，kiro 远程会话的 local_bash 认不出是命令）。
+ * 带空格的描述性标题（`Read src/x.ts`、kiro 的 `Running: ls` —— 冒号后面是命令本身，不是工具名）不是工具名 → undefined。
  */
 export function bareToolName(name: unknown): string | undefined {
   if (typeof name !== 'string') return undefined;
-  const t = name.trim().replace(/^Tool:\s*/, '');
+  const t = name.trim().replace(/^Tool:\s*/, '').replace(/^Running:\s*(?=(@[^/\s]+\/|mcp__)\S+$)/, '');
   const from = /^Running\s+([\w.-]+)\s+from\s+\S+$/.exec(t);
   if (from) return from[1];
   if (!t || /\s/.test(t)) return undefined;

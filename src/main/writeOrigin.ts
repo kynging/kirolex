@@ -322,7 +322,13 @@ export function editCandidates(pres: Array<string | null | undefined>, edit: Too
 export type OriginBy = 'hash' | 'command' | 'review';
 export interface OriginVerdict { origin: ChangeOrigin; by?: OriginBy; session?: string }
 
-interface CommandRun { session: string; roots: string[]; text: string; startedAt: number; endedAt?: number }
+/**
+ * 一条正在跑的命令。`owned` = **KiroLex 自己执行的**（local_bash、后台任务 bg_run / watch）：起止由 KiroLex 自己报
+ * （local_bash 执行完的 finally、后台任务从「还在跑」的名单里消失），这一轮结束 / 被取消 / 执行器断开都**不**收它 ——
+ * 那些进程不跟着回复走（回复结束了后台任务照样在跑），也不套 `COMMAND_MAX_MS` 的上限。
+ * 不是 owned 的 = 引擎报来的工具调用：最终状态可能丢，所以靠这一轮结束、执行器断开、上限兜底。
+ */
+interface CommandRun { session: string; roots: string[]; text: string; startedAt: number; endedAt?: number; owned?: boolean }
 /**
  * 一条正在处理的预览批注。`job` = 侧栏改写 / 改一页版面文字：KiroLex 自己排队、自己跑的那一个任务，从提交（含排队）到它结束
  * （成功 / 失败 / 取消都算结束）。`handoff` = Word / PPT 的批注交给会话去改：要等**真正带着这条批注的那一轮**
@@ -356,6 +362,25 @@ function mentions(text: string, name: string): boolean {
   return new RegExp(`(^|[^\\w.\\-\\u4e00-\\u9fff])${esc}($|[^\\w.\\-\\u4e00-\\u9fff])`).test(text);
 }
 
+/** 一个在跑的后台任务（来源登记用）：**完整**命令和它实际的 cwd */
+export interface BackgroundRun { key: string; session: string; command: string; cwd?: string }
+
+/**
+ * 后台任务（`BgJobManager.running()` 那份）→ 来源登记用的 `BackgroundRun`。`running()` 里的 `command` 是界面 / 落盘用的
+ * **摘要**（最多 80 字，见 bgJobs.ts）—— 命令里在第 80 字之后才提到的文件就对不上了。所以按 jobId 从 `detail`
+ * （`BgJobManager.detail`，内部只读接口）取完整命令和实际 cwd；取不到才退回摘要。
+ */
+export function backgroundRuns(
+  running: Array<{ jobId: string; sessionId: string; command: string }>,
+  detail: (sessionId: string, jobId: string) => { command: string; cwd: string } | null,
+): BackgroundRun[] {
+  return running.map((j) => {
+    let d: { command: string; cwd: string } | null = null;
+    try { d = detail(j.sessionId, j.jobId); } catch { d = null; }
+    return { key: `${j.sessionId}:bg:${j.jobId}`, session: j.sessionId, command: d?.command || j.command, ...(d?.cwd ? { cwd: d.cwd } : {}) };
+  });
+}
+
 /** 一条要发的 prompt（`beginPrompt` 给的）：`id` 只在真正发出去之后才有 */
 export interface PromptTicket { session: string; id?: number }
 
@@ -379,12 +404,12 @@ export class OriginActivity {
   }
 
   /** 一次命令类工具调用开始 / 又来一条更新（命令全文常常后面的更新才带全，合进去） */
-  commandStart(key: string, run: { session: string; roots: string[]; command: string }): void {
+  commandStart(key: string, run: { session: string; roots: string[]; command: string }, opts: { owned?: boolean } = {}): void {
     if (this.doneCommands.has(key)) return;    // 已经收尾的调用（记录可能已经清掉了），晚到的更新不让它复活
     const prev = this.commands.get(key);
     const text = [prev?.text, run.command].filter(Boolean).join('\n');
     const roots = [...new Set([...(prev?.roots || []), ...run.roots.filter(Boolean)])];
-    this.commands.set(key, { session: run.session, roots, text, startedAt: prev?.startedAt ?? this.now() });
+    this.commands.set(key, { session: run.session, roots, text, startedAt: prev?.startedAt ?? this.now(), ...(opts.owned || prev?.owned ? { owned: true } : {}) });
   }
 
   commandEnd(key: string): void {
@@ -406,7 +431,8 @@ export class OriginActivity {
   sessionTurnEnded(session: string): void {
     const now = this.now();
     for (const [k, c] of this.commands) {
-      if (c.session === session && c.endedAt === undefined) { c.endedAt = now; this.markCommandDone(k); }
+      /* KiroLex 自己执行的（owned）不收：它们的起止 KiroLex 自己报，回复结束了后台任务照样在跑 */
+      if (c.session === session && c.endedAt === undefined && !c.owned) { c.endedAt = now; this.markCommandDone(k); }
     }
   }
 
@@ -416,6 +442,23 @@ export class OriginActivity {
     const now = this.now();
     for (const r of this.reviews.values()) if (r.session === session && r.kind === 'handoff' && r.endedAt === undefined) r.endedAt = now;
     this.running.delete(session);
+  }
+
+  /** 此刻还在跑的后台任务（bg_run / watch）的 key —— `syncBackground` 用它算出哪些刚结束 */
+  private background = new Set<string>();
+
+  /**
+   * **后台任务（bg_run / watch）**：命令以后台任务的起止为准，不以那次工具调用为准（工具调用当场就返回了）。
+   * `running` = 此刻还在跑的全部（`BgJobManager` 每次变化都给一份）：新出现的登记开始，不在了的登记结束（同样有 graceMs）。
+   */
+  syncBackground(running: BackgroundRun[], rootsFor: (session: string, cwd?: string) => string[]): void {
+    const now = new Set(running.map((r) => r.key));
+    for (const r of running) {
+      if (this.background.has(r.key)) continue;
+      this.commandStart(r.key, { session: r.session, roots: rootsFor(r.session, r.cwd), command: r.command }, { owned: true });
+    }
+    for (const k of this.background) if (!now.has(k)) this.commandEnd(k);
+    this.background = now;
   }
 
   /** 一个批注任务（侧栏改写 / 改一页版面文字）提交了 —— 从这里（含排队）到 `reviewEnd`（任务结束：成功 / 失败 / 取消） */
@@ -502,7 +545,7 @@ export class OriginActivity {
 
   /** 命令此刻还算不算数：在跑（没超过上限）、或者结束不到 graceMs */
   private commandLive(c: CommandRun, now: number): boolean {
-    const end = c.endedAt ?? (now - c.startedAt >= COMMAND_MAX_MS ? c.startedAt + COMMAND_MAX_MS : undefined);
+    const end = c.endedAt ?? (!c.owned && now - c.startedAt >= COMMAND_MAX_MS ? c.startedAt + COMMAND_MAX_MS : undefined);
     return end === undefined || now - end <= this.graceMs;
   }
 
