@@ -23319,6 +23319,56 @@ ${hint}` : ''}` };
     }
   });
 
+  /*
+    **修订视图要的 docx 字节**（Word 类文件在「所有标记」下用 docx-preview 渲染成可重排的流式视图，修订插进文字流）。
+    只给这条会话的预览读过的 Word 类文件（和 preview:pdf-bytes 同一道闸）：.docx 直接读；.doc / .odt / .rtf 用现有的 soffice
+    转成 docx（放进预览缓存，按文件的大小 + 修改时间命中；转不了就说为什么，渲染层退回页面视图）。
+  */
+  const docxConversions = new ConvertOnce<{ ok: boolean; docx?: string; why?: string }>();
+  ipcMain.handle('preview:docx-bytes', async (_event, sessionId: string | null | undefined, rawPath: string) => {
+    let file: string;
+    try { file = resolveUserPath(String(rawPath || ''), sessionId); } catch { return { ok: false, why: tr('Invalid path') }; }
+    if (!/\.(docx|doc|odt|rtf)$/i.test(file)) return { ok: false, why: 'not-a-word-file' };
+    if (!wasReviewed(sessionId, file)) return { ok: false, why: 'not-opened' };
+    const send = (p: string) => { const buf = fs.readFileSync(p); return { ok: true, base64: buf.toString('base64'), bytes: buf.length }; };
+    try {
+      if (/\.docx$/i.test(file)) return send(file);
+      const stat = fs.statSync(file);
+      const key = `${previewKey({ path: file, mtimeMs: stat.mtimeMs, size: stat.size }, sha16)}-docx`;
+      const outDir = path.join(previewsRoot, key);
+      const cached = path.join(outDir, 'doc.docx');
+      if (fs.existsSync(cached) && fs.statSync(cached).size > 0) return send(cached);
+      const { bin: soffice } = await findSoffice();
+      if (!soffice) return { ok: false, why: 'no-converter' };
+      const outcome = await docxConversions.run(key, async () => {
+        const stage = `${outDir}.partial-${Date.now()}`;
+        fs.mkdirSync(stage, { recursive: true });
+        try {
+          const profile = path.join(os.homedir(), '.kirolex', LO_PROFILE_DIR);
+          fs.mkdirSync(profile, { recursive: true });
+          await new Promise<void>((resolve, reject) => {
+            execFile(soffice, [userInstallationArg(profile), '--headless', '--convert-to', 'docx', '--outdir', stage, file],
+              { timeout: PREVIEW_TIMEOUT_MS, windowsHide: true }, (err) => (err ? reject(err) : resolve()));
+          });
+          const made = fs.readdirSync(stage).find((n) => /\.docx$/i.test(n));
+          if (!made) throw new Error('no docx produced');
+          fs.renameSync(path.join(stage, made), path.join(stage, 'doc.docx'));
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.renameSync(stage, outDir);
+          keepNewestIn(previewsRoot, PREVIEW_CACHE_KEPT, '预览缓存');
+          return { ok: true, docx: cached };
+        } catch (err: any) {
+          fs.rmSync(stage, { recursive: true, force: true });
+          logger.warn('preview', `${file}: converting to docx for the revision view failed: ${String(err?.message || err).slice(0, 200)}`);
+          return { ok: false, why: String(err?.message || err).slice(0, 200) };
+        }
+      });
+      return outcome.ok && outcome.docx ? send(outcome.docx) : { ok: false, why: outcome.why };
+    } catch (err: any) {
+      return { ok: false, why: String(err?.message || err).slice(0, 200) };
+    }
+  });
+
   /** deck 写盘那几条共用的闸：会话 + 路径 → 要写的那个 `.pptx`（解析、读过、只认 `.pptx`、页码）。 */
   const deckTarget = (sessionId: string | null | undefined, filePath: string, page: number):
     { ok: true; want: string; at: number } | { ok: false; error: string } => {

@@ -29,6 +29,8 @@
   --accent-hover: #6b5fd4;
   --success: #4caf50;
   --error: #ef5350;
+  /* 修订色（预览栏修订模式：删除线 / 下划线 / 修订线）—— Word 默认作者色那种红，深色底上提亮一点 */
+  --rev-color: #ff6b6b;
   --warning: #ff9800;
   /* 信息蓝（恢复页「本机较新」）：不用紫色 --accent，免得和 Kiro 引擎色（色相 255–275°）混；对 --bg-primary 约 6.1:1、--bg-secondary 约 5.4:1，过 WCAG AA */
   --info: #4f9fe0;
@@ -76,6 +78,7 @@
   --accent-hover: #5a4fc0;
   --success: #2e7d32;
   --error: #c62828;
+  --rev-color: #c00000;
   --warning: #a35a00;
   --info: #1565c0;
   --input-bg: #f0f0f0;
@@ -11819,16 +11822,6 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .pv-pdf-box > canvas { max-width: none; }
 .pv-pdf-marks { position: absolute; inset: 0; pointer-events: none; }
 .pv-pdf-mark { position: absolute; border-radius: 2px; }
-.pv-pdf-mark.pv-add {
-  background-color: color-mix(in srgb, var(--success) 26%, transparent);
-  box-shadow: inset 2px 0 0 var(--success);
-  animation: pv-pdf-add .6s ease-out;
-}
-.pv-pdf-mark.pv-mod {
-  background-color: color-mix(in srgb, var(--warning) 22%, transparent);
-  animation: pv-pdf-mod 2.1s ease-out;
-}
-.pv-pdf-mark.current { outline: 2px solid var(--accent); outline-offset: 1px; }
 /*
   **文字层**（Word / PDF 能选字，2026-12-24）—— pdf.js 的 TextLayer：透明的字叠在 canvas 上、和它对齐。
   从 pdfjs-dist/web/pdf_viewer.css 的 .textLayer 那几条搬过来（只搬选字要的；整份 viewer 的样式不引），只在页盒子里生效。
@@ -11940,129 +11933,132 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   flex: none; font-size: 10px; line-height: 16px; padding: 0 6px; margin: 0 4px; border-radius: 999px;
   color: var(--warning); border: 1px solid var(--warning); white-space: nowrap;
 }
-@keyframes pv-pdf-add { from { opacity: 0; } to { opacity: 1; } }
-@keyframes pv-pdf-mod {
-  0%, 70% { background-color: color-mix(in srgb, var(--warning) 55%, transparent); }
-  100% { background-color: color-mix(in srgb, var(--warning) 22%, transparent); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .pv-pdf-mark.pv-add, .pv-pdf-mark.pv-mod { animation: none; }
-  .pv-pdf-mark.recent, .pv-mark.recent::after { animation: none; }
-}
 /*
-  ── 预览栏修订模式（照 Word「审阅 → 修订」，RevisionUi / PdfView / PreviewChangeLayer）──
-  绿 = 新增 / 改后的新文字（底色 + 下划线）；红删除线 = 原文（删掉的 / 被替换掉的，常显的小标签或页边批注框）。
-  最近一次写入（.recent）先亮一下、颜色更深、左侧带细条；之前累计的更淡。颜色全用主题变量；PDF 页面本身是白底，标签底色混白。
+  ── 预览栏修订模式（照 Word「审阅 → 修订 → 所有标记」，RevisionUi / RevisionFlow / PdfView / PreviewChangeLayer）──
+  **一个修订色**（--rev-color，深浅主题各一个，Word 默认作者色那种红）：删除 = 修订色文字 + 删除线，新增 = 修订色文字 + 下划线，
+  不要底色、不要圆角框、不要描边；有改动的段落左边距一条修订线（最近一次写入的那几处加粗）。没有任何盖在正文上的东西：
+  Word / 文本 / Markdown 的修订插进文字流；PPT / PDF（不能重排）的原文写进页面右侧的批注列。
 */
 .pv-rev-bar { flex-wrap: wrap; row-gap: 3px; }
-.pv-rev-recent { color: var(--success); font-weight: 600; white-space: nowrap; }
+.pv-rev-recent { color: var(--rev-color); font-weight: 600; white-space: nowrap; }
 .pv-rev-select {
   font: inherit; font-size: 11px; padding: 1px 2px; border-radius: 4px; cursor: pointer;
   border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary);
 }
 .pv-change-btn.on { border-color: var(--accent); color: var(--accent); }
 .pv-change-btn.pv-rev-accept { color: var(--success); }
-.pv-change-btn.pv-rev-reject { color: var(--error); }
+.pv-change-btn.pv-rev-reject { color: var(--rev-color); }
 .pv-change-btn.pv-rev-final { border-color: color-mix(in srgb, var(--success) 60%, transparent); }
-.pv-rev-legend { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.pv-rev-legend-add { padding: 0 3px; border-radius: 2px; background: color-mix(in srgb, var(--success) 22%, transparent); box-shadow: inset 0 -2px 0 var(--success); color: var(--text-primary); }
-.pv-rev-legend-del { color: var(--error); text-decoration-color: var(--error); }
+.pv-rev-legend { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--text-secondary); }
+.pv-rev-legend-bar { display: inline-block; width: 2px; height: 12px; border-radius: 1px; background: var(--rev-color); margin-left: 2px; }
 .pv-rev-note { color: var(--warning); }
 .pv-rev-reopen { position: sticky; top: 0; z-index: 6; align-self: flex-end; margin: 2px 4px; }
 .rv-pdf:focus, .pv-change-host:focus { outline: none; }
 .pv-rev-original { flex: 1 1 auto; min-height: 0; overflow: auto; }
 .file-tab-rev-dot { flex: none; width: 6px; height: 6px; margin-left: 4px; border-radius: 50%; background: var(--warning); }
 
-/* 文本 / Markdown：改后的新文字（行级）—— 底色一直留着（直到定稿），本次的更深 + 先亮一下 */
-.pv-mark.pv-rev-add, .pv-mark.pv-rev-mod {
-  border-left: 2px solid color-mix(in srgb, var(--success) 50%, transparent);
-  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--success) 40%, transparent);
-  --pv-tint: color-mix(in srgb, var(--success) 10%, transparent);
+/* 修订（文字流里）：del / ins —— 修订色，删除线 / 下划线，占正常宽度 */
+del.rev-del, ins.rev-ins { color: var(--rev-color); background: none; border: 0; border-radius: 0; box-shadow: none; }
+del.rev-del { text-decoration: line-through; text-decoration-color: var(--rev-color); white-space: pre-wrap; }
+ins.rev-ins { text-decoration: underline; text-decoration-color: var(--rev-color); text-underline-offset: 2px; }
+.rev-del-block { margin: 0 0 .4em; }
+/* 批注模式：插了修订的正文搬进真 DOM 后，原来那份藏起来（按钮还是原来的） */
+[data-rev-hidden] { display: none !important; }
+.rev-warn { color: var(--warning); font-size: .85em; margin-left: 3px; cursor: help; }
+/* 跳到一处时短暂闪一下底色（不留描边） */
+.rev-flash { animation: rev-flash 1.3s ease-out; }
+@keyframes rev-flash { 0%, 30% { background-color: color-mix(in srgb, var(--rev-color) 28%, transparent); } 100% { background-color: transparent; } }
+/* 简单标记：正文只显示当前版本；点修订线展开那一段（rev-open）才显示它的 del / ins */
+.rev-simple del.rev-del, .rev-simple .rev-del-block { display: none; }
+.rev-simple ins.rev-ins { color: inherit; text-decoration: none; }
+.rev-simple .rev-open del.rev-del, .rev-simple .rev-del-block.rev-open { display: revert; }
+.rev-simple .rev-open del.rev-del { display: inline; }
+.rev-simple .rev-open ins.rev-ins { color: var(--rev-color); text-decoration: underline; }
+/* 左边距修订线：按段落量出来的位置；最近一次写入的加粗 */
+.rev-flow-wrap, .pv-change-host { position: relative; }
+.rev-flow-bars { position: absolute; left: 0; top: 0; width: 0; height: 0; z-index: 3; }
+.rev-bar {
+  position: absolute; left: 6px; width: 2px; padding: 0; border: 0; border-radius: 1px; cursor: pointer;
+  background: var(--rev-color); opacity: .85;
 }
-.pv-mark.pv-rev-add::after, .pv-mark.pv-rev-mod::after { animation: none; background-color: var(--pv-tint); }
-.pv-mark.pv-rev-add.recent, .pv-mark.pv-rev-mod.recent {
-  border-left: 3px solid var(--success); box-shadow: inset 0 -2px 0 var(--success);
-  --pv-tint: color-mix(in srgb, var(--success) 22%, transparent);
+.rev-bar.recent { width: 4px; left: 5px; opacity: 1; }
+.pv-change-host > .rev-flow-bars .rev-bar { left: -10px; }
+.pv-change-host > .rev-flow-bars .rev-bar.recent { left: -11px; }
+/* 批注模式（ReviewPane 逐块列表）：左边自己留一条修订线的位置（外面那一圈放不下 / 会被裁掉） */
+.pv-change-host.pv-rev-inplace { padding-left: 12px; }
+.pv-change-host.pv-rev-inplace > .rev-flow-bars .rev-bar { left: 3px; }
+.pv-change-host.pv-rev-inplace > .rev-flow-bars .rev-bar.recent { left: 2px; }
+/* Word 的修订视图：一张白纸，正文可重排；左边距留给修订线 */
+.rev-flow-wrap { padding: 4px 2px 16px; }
+.kx-docx-host {
+  background: white; color: black; border: 1px solid var(--border); border-radius: 2px;
+  padding: 28px 28px 28px 34px; box-shadow: 0 1px 4px rgba(0, 0, 0, .18); overflow-wrap: anywhere;
 }
-.pv-mark.recent::after { animation: pv-rev-flash 1.6s ease-out forwards; }
-@keyframes pv-rev-flash {
-  0%, 35% { background-color: color-mix(in srgb, var(--success) 50%, transparent); }
-  100% { background-color: var(--pv-tint, color-mix(in srgb, var(--success) 22%, transparent)); }
-}
-/* 行内删了几个字：这一行左边一个红色插入符（细竖线 + 小三角）；整段删掉：原位置一条细的红色虚线 */
-.pv-del-caret { position: absolute; left: -8px; width: 2px; border-radius: 1px; background: var(--error); }
-.pv-del-caret::after {
-  content: ''; position: absolute; left: -4px; bottom: -5px;
-  border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 5px solid var(--error);
-}
-.pv-del-sep { position: absolute; left: 0; right: 0; height: 0; border-top: 1px dashed var(--error); opacity: .8; }
-.pv-del-caret.current, .pv-del-sep.current { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kx-docx-host section.kx-docx { padding: 0 !important; width: auto !important; min-height: 0 !important; background: none !important; box-shadow: none !important; margin: 0 !important; }
+.kx-docx-host table { max-width: 100%; }
+.kx-docx-host img { max-width: 100%; height: auto; }
 
-/* Word / PPT / PDF 页上 */
-.pv-pdf-mark.pv-add, .pv-pdf-mark.pv-mod {
-  background-color: color-mix(in srgb, var(--success) 13%, transparent);
-  box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--success) 55%, transparent);
-  animation: none;
+/* 修订视图里的批注（页面视图里选字提的意见）：和页面视图同样的颜色；状态标记接在那段字后面；正在写的那一条停靠在顶上 */
+mark.rev-quote { color: inherit; padding: 0; border-radius: 2px; background: rgba(255, 204, 0, .38); }
+mark.rev-quote-drop { background: rgba(229, 57, 53, .12); }
+mark.rev-quote-insert { background: color-mix(in srgb, var(--success) 14%, transparent); }
+mark.rev-quote.active { box-shadow: 0 0 0 2px rgba(214, 158, 0, .9); }
+.rev-quote-status { position: relative; display: inline-block; vertical-align: baseline; margin: 0 2px; }
+.rev-quote-status .pv-quote-pop { left: 0; }
+.rev-quote-status:hover .pv-quote-pop, .rev-quote-status.open .pv-quote-pop { display: block; }
+.rev-flow-quote-dock {
+  position: sticky; top: 0; z-index: 8; margin: 4px 2px 8px; padding: 6px 8px;
+  background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, .22);
 }
-.pv-pdf-mark.recent.pv-add, .pv-pdf-mark.recent.pv-mod {
-  background-color: color-mix(in srgb, var(--success) 28%, transparent);
-  box-shadow: inset 0 -2px 0 var(--success), -3px 0 0 var(--success);
-  animation: pv-rev-flash-pdf 1.6s ease-out;
+/* 悬停 / 点中一处修订：小浮层「✓ 接受 / ↶ 拒绝」 */
+.pv-rev-hover {
+  position: fixed; z-index: 1400; display: flex; gap: 4px; padding: 3px;
+  background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .25);
 }
-@keyframes pv-rev-flash-pdf {
-  0%, 35% { background-color: color-mix(in srgb, var(--success) 55%, transparent); }
-  100% { background-color: color-mix(in srgb, var(--success) 28%, transparent); }
-}
-.pv-pdf-mark.pv-del { width: 2px !important; margin-left: -1px; border-radius: 1px; background: var(--error); }
-.pv-pdf-mark.pv-del::after {
-  content: ''; position: absolute; left: -4px; bottom: -5px;
-  border-left: 5px solid transparent; border-right: 5px solid transparent; border-bottom: 5px solid var(--error);
-}
-.pv-pdf-mark.pv-delblock { height: 0 !important; border-top: 1.5px dashed var(--error); }
-.pv-pdf-mark.recent.pv-del, .pv-pdf-mark.recent.pv-delblock { box-shadow: 0 0 0 1px color-mix(in srgb, var(--error) 40%, transparent); }
+
+/* PPT / PDF（和 Word 的页面视图）：canvas 上只画修订色细下划线、删除点一根细竖插入符；原文进页面右侧的批注列 */
+.pv-pdf-mark.pv-rev-under { border-bottom: 1px solid var(--rev-color); border-radius: 0; }
+/* 字框的下沿是基线，中文字形会伸到基线下面一点：往下挪一截，线落在字的下面（不然看着像删除线） */
+.pv-pdf-mark.pv-rev-under { transform: translateY(24%); }
+.pv-pdf-mark.pv-rev-under.recent { border-bottom-width: 2px; }
+.pv-pdf-mark.pv-rev-caret { width: 1.5px !important; margin-left: -1px; border-radius: 0; background: var(--rev-color); }
 .pv-rev-links { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
-.pv-rev-links line { stroke: var(--error); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
-
-/* 原文标签（常显，红色删除线）：行内的贴在那一行上方；页边的是批注框；挤不下收成「原文 ▸ / −N 处」 */
-.pv-rev-label {
+.pv-rev-links line { stroke: var(--rev-color); stroke-width: 1; stroke-dasharray: 3 3; opacity: .8; }
+.pv-rev-balloon {
   position: absolute; z-index: 4; pointer-events: auto; cursor: pointer; box-sizing: border-box;
-  height: 15px; padding: 0 4px; font-size: 11px; line-height: 13px; font-weight: 400; white-space: nowrap;
-  border-radius: 3px; border: 1px solid color-mix(in srgb, var(--error) 40%, transparent);
-  background: color-mix(in srgb, var(--error) 9%, var(--bg-primary)); color: var(--error);
+  height: 22px; padding: 2px 6px; overflow: visible; white-space: nowrap; font-size: 11px; line-height: 16px; text-align: left;
+  color: var(--text-primary); background: var(--bg-secondary); border: 1px solid color-mix(in srgb, var(--rev-color) 55%, transparent);
+  border-left: 3px solid var(--rev-color); border-radius: 2px;
 }
-.pv-pdf-marks .pv-rev-label { background: color-mix(in srgb, var(--error) 8%, white); }
-.pv-rev-label del { text-decoration: line-through; text-decoration-color: var(--error); }
-.pv-rev-label.recent { border-color: var(--error); font-weight: 600; }
-.pv-pdf-marks .pv-rev-label.recent { background: color-mix(in srgb, var(--error) 15%, white); }
-.pv-rev-label.current { outline: 2px solid var(--accent); outline-offset: 1px; }
-.pv-rev-label-btn { font-weight: 600; }
-.pv-rev-balloon { height: 20px; line-height: 18px; overflow: visible; }
-.pv-rev-balloon del { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: top; }
+.pv-rev-balloon.recent { border-left-width: 4px; font-weight: 600; }
+.pv-rev-balloon-head { color: var(--rev-color); }
+.pv-rev-balloon-text { display: inline-block; max-width: calc(100% - 46px); overflow: hidden; text-overflow: ellipsis; vertical-align: top; }
+.pv-rev-bubble {
+  position: absolute; z-index: 4; pointer-events: auto; cursor: pointer; width: 20px; padding: 1px 0; text-align: center;
+  font-size: 10px; line-height: 14px; color: white; background: var(--rev-color); border-radius: 8px 0 0 8px;
+}
 .pv-rev-pop {
-  position: absolute; top: calc(100% + 3px); left: 0; z-index: 7; box-sizing: border-box; width: 280px; max-height: 240px; overflow: auto;
+  position: absolute; top: calc(100% + 3px); right: 0; z-index: 7; box-sizing: border-box; width: 260px; max-height: 240px; overflow: auto;
   display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; cursor: auto;
-  white-space: pre-wrap; word-break: break-word; font-size: 11px; line-height: 1.5; font-weight: 400;
-  color: var(--text-primary); background: var(--bg-primary); border: 1px solid var(--error); border-radius: 6px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+  white-space: pre-wrap; word-break: break-word; font-size: 11px; line-height: 1.5; font-weight: 400; color: var(--text-primary);
+  background: var(--bg-primary); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
 }
-.pv-rev-label.flip .pv-rev-pop, .pv-rev-balloon .pv-rev-pop { left: auto; right: 0; }
-.pv-rev-label.up .pv-rev-pop { top: auto; bottom: calc(100% + 3px); }
-.pv-rev-pop .pv-del-head { padding: 0 0 2px; }
-.pv-rev-pop-old { color: var(--error); text-decoration-color: var(--error); }
-.pv-rev-pop-new { color: var(--success); text-decoration: underline; text-decoration-color: var(--success); }
 .pv-rev-pop-acts { display: flex; justify-content: flex-end; gap: 4px; }
 .pv-rev-pop-row { display: flex; flex-direction: column; gap: 2px; padding-bottom: 4px; border-bottom: 1px solid var(--border); }
-.pv-rev-pop-row.current { outline: 1px solid var(--accent); }
+.pv-rev-pop-row.current { background: color-mix(in srgb, var(--rev-color) 12%, transparent); }
+.pv-rev-more { color: var(--rev-color); font-weight: 600; text-align: center; }
+/* 「还有 N 处」在批注列最后一格：列表往上开（下面就是页底）；列表里的字一律左对齐 */
+.pv-rev-more .pv-rev-pop { top: auto; bottom: calc(100% + 3px); }
+.pv-rev-pop { text-align: left; }
 
-/* 简单标记：改过的行左边一条红色竖线（修订栏），点它切到所有标记并定位 */
+/* 简单标记（页面视图）：改过的行左边一条修订线，点它切到所有标记并定位 */
 .pv-rev-change-bar {
-  position: absolute; left: 1%; width: 3px; padding: 0; border: 0; border-radius: 2px; cursor: pointer;
-  pointer-events: auto; background: var(--error); opacity: .7;
+  position: absolute; left: 1%; width: 2px; padding: 0; border: 0; border-radius: 1px; cursor: pointer;
+  pointer-events: auto; background: var(--rev-color); opacity: .85;
 }
-.pv-marks .pv-rev-change-bar { left: -9px; }
 .pv-rev-change-bar.recent { opacity: 1; width: 4px; }
 
-/* 审阅窗格（修订列表）：浮在预览右上角，逐条列出；和页上标记同一份数据 */
+/* 审阅窗格（修订列表）：浮在预览右上角，逐条列出；和正文里的修订同一份数据 */
 .pv-rev-panel-anchor { position: sticky; top: 0; z-index: 20; height: 0; }
 .pv-rev-panel {
   position: absolute; top: 4px; right: 4px; z-index: 20; box-sizing: border-box; width: min(340px, 92%); max-height: 60vh; overflow: auto;
@@ -12074,22 +12070,20 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .pv-rev-filters { display: flex; flex-wrap: wrap; gap: 4px; }
 .pv-rev-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .pv-rev-row { display: flex; align-items: flex-start; gap: 4px; padding: 3px 4px; border-radius: 5px; border-left: 2px solid transparent; }
-.pv-rev-row.recent { border-left-color: var(--success); }
+.pv-rev-row.recent { border-left-color: var(--rev-color); }
 .pv-rev-row.current { background: var(--bg-hover); }
+.pv-rev-row-new { font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 7px; color: white; background: var(--rev-color); }
 .pv-rev-row-main {
   flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 0; border: 0; cursor: pointer;
   font: inherit; text-align: left; background: none; color: var(--text-primary);
 }
-.pv-rev-row-kind { font-weight: 600; }
-.pv-rev-row-add .pv-rev-row-kind { color: var(--success); }
-.pv-rev-row-del .pv-rev-row-kind { color: var(--error); }
-.pv-rev-row-mod .pv-rev-row-kind { color: var(--warning); }
+.pv-rev-row-kind { font-weight: 600; color: var(--rev-color); }
 .pv-rev-row-page { color: var(--text-muted); }
 .pv-rev-row-text { flex-basis: 100%; word-break: break-word; }
-.pv-rev-row-text del { color: var(--error); }
-.pv-rev-row-text ins { color: var(--success); text-decoration: underline; }
+.pv-rev-row-text del { color: var(--rev-color); }
+.pv-rev-row-text ins { color: var(--rev-color); text-decoration: underline; }
 .pv-rev-row-src { flex-basis: 100%; color: var(--text-muted); }
 .pv-rev-row-acts { display: flex; gap: 2px; flex: none; }
 @media (prefers-reduced-motion: reduce) {
-  .pv-mark.recent::after, .pv-pdf-mark.recent.pv-add, .pv-pdf-mark.recent.pv-mod { animation: none; }
+  .rev-flash { animation: none; }
 }

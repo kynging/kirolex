@@ -4,16 +4,18 @@ import { uiGet, uiSet } from '../uiStore';
 import { useT } from '../hooks/useLang';
 import { pdfPageNeedsDraw, type PdfPageDrawn } from '../pdfPageDraw';
 import { PrintBaseline, printAllPages, pagePairs, changedPages, removedBasePages, shouldAutoJump, stepIndex } from '../previewChanges';
-import { extractPageItems, groupLines, revisionDraw, revisionMarks, rightMargin, type FlatLine, type PdfLine, type PdfTextItem, type RevMark } from '../pdfTextDiff';
+import { commentColumn, commentPopOpen, extractPageItems, groupLines, layoutCommentColumn, revisionDraw, revisionMarks, type FlatLine, type PdfLine, type PdfTextItem, type RevMark } from '../pdfTextDiff';
 import {
-  attributeChanges, balloonPlace, diffRevisions, relocateIndex, gonePageCount, displayAfterSettle, displayPlan, revisionBarShown, labelWidthPx, layoutLineLabels, stackBalloons, truncateLabel, BASE_MAX_BYTES,
-  type RevBalloon, type RevBase, type RevDisplay, type RevItem,
+  attributeChanges, diffRevisions, relocateIndex, gonePageCount, displayAfterSettle, displayPlan, revisionBarShown, BASE_MAX_BYTES,
+  type RevBase, type RevDisplay, type RevItem,
 } from '../revisionModel';
 import {
-  acceptRevisions, compareFor, finalizeRevision, getBalloon, getDisplay, rejectAllRevisions, setBalloon as saveBalloon, setDisplay as saveDisplay,
+  acceptRevisions, compareFor, finalizeRevision, getDisplay, rejectAllRevisions, setDisplay as saveDisplay,
   noteDocText, stopCompare, syncRevision, useRevisionVersion, type RevisionRecord,
 } from '../revisionClient';
-import { RevisionBar, RevisionPanel, RevOldLabel, useRevisionKeys, type RevActions } from './RevisionUi';
+import { RevBalloon, RevisionBar, RevisionPanel, flashRevision, useRevisionKeys, type RevActions } from './RevisionUi';
+import { RevisionFlowView, type FlowQuote } from './RevisionFlow';
+import { flowSelection, locateText, revAnchor } from '../revisionFlow';
 import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
 import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
@@ -27,15 +29,13 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 */
 (pdfjs as any).GlobalWorkerOptions.workerSrc = workerUrl;
 
-/** 一页上要画的修订（PdfView 算好交下来）：标记、每处改动、显示模式、原文放哪、当前 / 展开的那一处、操作 */
+/** 一页上要画的修订（PdfView 算好交下来）：标记、每处改动、显示模式、批注列怎么分、当前 / 展开的那一处、操作 */
 interface PageRev {
   marks: RevMark[];
   items: Record<string, RevItem>;
   display: RevDisplay;
-  /** 这一页原文放哪（页边够宽才是批注框，见 `balloonPlace`） */
-  balloon: RevBalloon;
-  /** 这一页的右边距（占页宽） */
-  margin: number;
+  /** 页面右侧的批注列（`commentColumn`）：none / column（批注框）/ bubbles（折成页边小气泡） */
+  col: { mode: 'none' | 'column' | 'bubbles'; colW: number };
   current: string | null;
   openId: string | null;
   setOpenId: (id: string | null) => void;
@@ -44,21 +44,18 @@ interface PageRev {
   onBar: (id: string) => void;
 }
 
-/** 原文标签多高（px）—— 放在那一行上方的行间距里 */
-const LABEL_H = 15;
-/** 页边批注框多高（px，一行截断的原文） */
-const BALLOON_H = 20;
+/** 批注框多高（px，一行截断的原文） */
+const BALLOON_H = 22;
 
 /**
- * **页上的修订标记**（照 Word「审阅 → 修订」）—— 叠在页 canvas 上的一层（不动 canvas 本身），标记是占页宽 / 页高的比例，
- * 画多大都对得上（`revisionMarks`）：
- *   - 新增 / 修改后的新文字：绿底 + 绿色下划线；**修改**的那一处上方常显一个红色删除线原文小标签；
- *   - 行内删字：原位一个红色插入符（细竖线 + 小三角）+ 常显的删除线原文标签；整段删除：一条细的红色虚线 +「删了一段：…」；
- *   - 同一行几个标签依次排开不重叠，放不下收成「−N 处 / 原文 ▸」（`layoutLineLabels`）；页边够宽时原文放进右边的批注框、
- *     细虚线连到正文位置（`stackBalloons`）；
- *   - 最近一次写入的（`recent`）先亮一下、颜色更深、左侧带细条；之前的更淡 —— 原文标签都留着，直到定稿；
- *   - 简单标记：只在改过的行左边画一条红色竖线（修订栏），点它切到所有标记并定位；无标记 / 原始版本：什么都不画。
- * 标记本身不接鼠标（下面的文字层要能选字写批注），只有标签 / 批注框 / 修订栏能点。
+ * **页上的修订标记**（PPT / PDF，以及 Word 的页面视图；照 Word「在批注框中显示修订」）—— 叠在页 canvas 上的一层（不动 canvas 本身），
+ * 标记是占页宽 / 页高的比例（`revisionMarks`），**没有任何盖住正文的东西**：
+ *   - 新增 / 改后的文字：只画一条修订色细下划线（canvas 上的字改不了颜色）—— 不要底色、不要框；最近一次写入的下划线加粗；
+ *   - 删除 / 被替换的原文：正文里删除点只画一根细竖插入符（真实 x 位置）；原文写进**页面右侧批注列**里的批注框「已删除：…」，
+ *     细虚线从删除点连过去；批注框按 y 往下摞、互不重叠，一列放不下时最后一格是「还有 N 处 ▸」（`layoutCommentColumn`）；
+ *   - 页面窄到放不下批注列（`commentColumn` 的 bubbles）：折成页边小气泡「◂ 数字」，点开列出这一页的每一处；
+ *   - 简单标记：只在改过的行左边画修订线，点它切到所有标记并定位；无标记 / 原始版本：什么都不画。
+ * 标记本身不接鼠标（下面的文字层要能选字写批注），只有批注框 / 气泡 / 修订线能点。
  */
 const PdfMarksLayer: React.FC<{ rev: PageRev; pageW: number; pageH: number }> = ({ rev, pageW, pageH }) => {
   const t = useT();
@@ -77,73 +74,74 @@ const PdfMarksLayer: React.FC<{ rev: PageRev; pageW: number; pageH: number }> = 
     );
   }
   if (!draw.marks.length) return null;
-  const withOld = draw.labels;
-  const margin = rev.balloon === 'margin';
-  /* 页边批注框：按行高往下摞，不重叠、不出页底 */
-  const balloonYs = margin ? stackBalloons(withOld.map((m) => ({ y: m.label!.y * pageH - 2, h: BALLOON_H })), pageH) : [];
-  const bx = (1 - rev.margin) * pageW + 4;
-  const bw = Math.max(40, rev.margin * pageW - 8);
-  /* 行内：同一行的标签一起排 */
-  const lines = new Map<string, RevMark[]>();
-  if (!margin) for (const m of withOld) lines.set(m.label!.lineKey, [...(lines.get(m.label!.lineKey) || []), m]);
+  /* 批注框：删除点的真实位置（像素） */
+  const labels = draw.labels.map((m) => ({ id: m.id, x: m.label!.x * pageW, y: (m.label!.y + Math.max(m.h, 0.008) / 2) * pageH }));
+  /* 批注列：放得下全摆（互不重叠）；放不下最后一格是「还有 N 处 ▸」（layoutCommentColumn） */
+  const colLay = rev.col.mode === 'column' ? layoutCommentColumn(labels, { pageW, pageH, colW: rev.col.colW, h: BALLOON_H }) : { boxes: [], more: null };
+  const boxes = colLay.boxes;
+  /* 页边小气泡 / 「还有 N 处」：点开，或者逐处跳转 / 审阅窗格跳到了里面的某一处 → 自动展开（commentPopOpen） */
+  const bubbleKey = `page-bubble:${labels[0]?.id}`;
+  const bubbleOpen = commentPopOpen(rev.openId, bubbleKey, labels.map((l) => l.id));
+  const setBubbleOpen = (v: boolean) => rev.setOpenId(v ? bubbleKey : null);
+  const moreKey = `page-more:${labels[0]?.id}`;
+  const moreOpen = !!colLay.more && commentPopOpen(rev.openId, moreKey, colLay.more.ids);
+  /** 列出几处（原文 + 现文 + 接受 / 拒绝）；跳到的那一处高亮并滚进视野 */
+  const listPop = (ids: string[], extra: string) => (
+    <span className={`pv-rev-pop ${extra}`} onClick={(e) => e.stopPropagation()}>
+      {ids.map((id) => {
+        const it = rev.items[id];
+        const hit = id === rev.openId || id === rev.current;
+        return (
+          <span key={id} className={`pv-rev-pop-row${hit ? ' current' : ''}`} data-rev-row={id}
+            ref={hit ? (el) => { const box = el?.parentElement; if (el && box) box.scrollTop = Math.max(0, el.offsetTop - box.clientHeight / 3); } : undefined}>
+            <span className="pv-rev-balloon-head">{t('Deleted:')}</span> <del className="rev-del">{it.old}</del>
+            {it.new && <ins className="rev-ins">{it.new}</ins>}
+            {rev.actions && (
+              <span className="pv-rev-pop-acts">
+                <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => rev.actions!.accept([it])}>✓ {t('Accept')}</button>
+                <button type="button" className="pv-change-btn pv-rev-reject" onClick={() => rev.actions!.reject([it])}>↶ {t('Reject')}</button>
+              </span>
+            )}
+          </span>
+        );
+      })}
+    </span>
+  );
   return (
     <div className="pv-pdf-marks">
       {draw.marks.map((m, i) => {
         const it = rev.items[m.id];
         if (!it) return null;
-        const style: React.CSSProperties = { left: pct(m.x), top: pct(m.y), width: pct(m.w), height: pct(m.h) };
-        const cls = `pv-pdf-mark pv-${m.kind}${it.recent ? ' recent' : ''}${rev.current === m.id ? ' current' : ''}`;
-        return <div key={`${m.id}:${i}`} className={cls} style={style} data-rev-id={m.anchor ? m.id : undefined} />;
+        const caret = m.kind === 'del' || m.kind === 'delblock';
+        const style: React.CSSProperties = caret
+          ? { left: pct(m.x), top: m.kind === 'delblock' ? `calc(${pct(m.y)} - 7px)` : pct(m.y), height: m.kind === 'delblock' ? 14 : pct(m.h) }
+          : { left: pct(m.x), top: pct(m.y), width: pct(m.w), height: pct(m.h) };
+        const cls = `pv-pdf-mark ${caret ? 'pv-rev-caret' : 'pv-rev-under'}${it.recent ? ' recent' : ''}`;
+        return <div key={`${m.id}:${i}`} className={cls} style={style} data-rev-id={m.id} />;
       })}
-      {margin && withOld.length > 0 && (
-        <svg className="pv-rev-links" width={pageW} height={pageH} aria-hidden="true">
-          {withOld.map((m, i) => (
-            <line key={m.id} x1={m.label!.x * pageW} y1={m.label!.y * pageH} x2={bx} y2={balloonYs[i] + BALLOON_H / 2} />
-          ))}
+      {boxes.length > 0 && (
+        <svg className="pv-rev-links" width={pageW + rev.col.colW} height={pageH} aria-hidden="true">
+          {boxes.map((b) => <line key={b.id} x1={b.line.x1} y1={b.line.y1} x2={b.line.x2} y2={b.line.y2} />)}
         </svg>
       )}
-      {margin && withOld.map((m, i) => (
-        <RevOldLabel key={`b:${m.id}`} item={rev.items[m.id]} open={rev.openId === m.id} setOpen={(v) => rev.setOpenId(v ? m.id : null)}
-          actions={rev.actions} className={`pv-rev-balloon${rev.current === m.id ? ' current' : ''}`}
-          style={{ left: bx, top: balloonYs[i], width: bw }} />
+      {boxes.map((b) => (
+        <RevBalloon key={`b:${b.id}`} item={rev.items[b.id]} open={rev.openId === b.id} setOpen={(v: boolean) => rev.setOpenId(v ? b.id : null)}
+          actions={rev.actions} current={rev.current === b.id} style={{ left: b.left, top: b.top, width: b.width }} />
       ))}
-      {!margin && [...lines].map(([lineKey, ms]) => {
-        const right = pageW - 4;
-        const lay = layoutLineLabels(ms.map((m) => ({ id: m.id, x: m.label!.x * pageW, w: labelWidthPx(truncateLabel(rev.items[m.id].old, rev.items[m.id].whole && rev.items[m.id].kind === 'del' ? 12 : undefined).text) + (rev.items[m.id].whole && rev.items[m.id].kind === 'del' ? 70 : 0) })), right);
-        const top = Math.max(0, ms[0].label!.y * pageH - LABEL_H - 1);
-        if (lay.collapsed) {
-          /* 挤不下：收成一个小按钮，点开列出这一行的每一处 */
-          const allDel = ms.every((m) => rev.items[m.id].kind === 'del');
-          const open = rev.openId === lineKey || ms.some((m) => m.id === rev.openId);
-          return (
-            <span key={lineKey} className={`pv-rev-label pv-rev-label-many${open ? ' open' : ''}`} style={{ left: Math.min(ms[0].label!.x * pageW, right - 80), top }}
-              onClick={(e) => { e.stopPropagation(); rev.setOpenId(open ? null : lineKey); }}>
-              <span className="pv-rev-label-btn">{allDel ? t('−{n} deletions', { n: ms.length }) : t('Original ▸ ({n})', { n: ms.length })}</span>
-              {open && (
-                <span className="pv-rev-pop" onClick={(e) => e.stopPropagation()}>
-                  {ms.map((m) => (
-                    <span key={m.id} className={`pv-rev-pop-row${m.id === rev.current ? ' current' : ''}`}>
-                      <del className="pv-rev-pop-old">{rev.items[m.id].old}</del>
-                      {rev.items[m.id].new && <ins className="pv-rev-pop-new">{rev.items[m.id].new}</ins>}
-                      {rev.actions && (
-                        <span className="pv-rev-pop-acts">
-                          <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => rev.actions!.accept([rev.items[m.id]])}>✓ {t('Accept')}</button>
-                          <button type="button" className="pv-change-btn pv-rev-reject" onClick={() => rev.actions!.reject([rev.items[m.id]])}>↶ {t('Reject')}</button>
-                        </span>
-                      )}
-                    </span>
-                  ))}
-                </span>
-              )}
-            </span>
-          );
-        }
-        return lay.placed.map((p) => (
-          <RevOldLabel key={`l:${p.id}`} item={rev.items[p.id]} open={rev.openId === p.id} setOpen={(v) => rev.setOpenId(v ? p.id : null)}
-            actions={rev.actions} className={`pv-rev-inline${rev.current === p.id ? ' current' : ''}${p.x > pageW * 0.6 ? ' flip' : ''}`}
-            style={{ left: p.x, top }} />
-        ));
-      })}
+      {colLay.more && (
+        <span className={`pv-rev-balloon pv-rev-more${moreOpen ? ' open' : ''}`} style={{ left: colLay.more.left, top: colLay.more.top, width: colLay.more.width }}
+          onClick={(e) => { e.stopPropagation(); rev.setOpenId(moreOpen ? null : moreKey); }}>
+          {t('{n} more ▸', { n: colLay.more.ids.length })}
+          {moreOpen && listPop(colLay.more.ids, 'pv-rev-more-pop')}
+        </span>
+      )}
+      {rev.col.mode === 'bubbles' && labels.length > 0 && (
+        <span className={`pv-rev-bubble${bubbleOpen ? ' open' : ''}`} style={{ left: pageW + 1, top: Math.max(0, labels[0].y - 9) }}
+          onClick={(e) => { e.stopPropagation(); setBubbleOpen(!bubbleOpen); }} title={t('{n} deletions on this page', { n: labels.length })}>
+          ◂ {labels.length}
+          {bubbleOpen && listPop(labels.map((l) => l.id), 'pv-rev-bubble-pop')}
+        </span>
+      )}
     </div>
   );
 };
@@ -164,6 +162,8 @@ export interface PdfRevisionApi {
   renderOriginal?: (version?: string) => React.ReactNode;
   /** 「🕘 历史 → 与当前比较」：那一版的 PDF 字节 */
   loadVersionPdf?: (id: string) => Promise<Uint8Array | null>;
+  /** Word 类文件：当前版本的 docx 字节（修订视图用 docx-preview 渲染成可重排的流式视图）。不给 = 没有修订视图 */
+  loadDocx?: () => Promise<Uint8Array | null>;
 }
 
 /** 页上的一条批注高亮：哪一条（键）、哪一种、这一页文字里的 [start, end)。 */
@@ -235,6 +235,23 @@ function selectionInLayer(root: HTMLElement | null): QuoteSelection | null {
   const r = range.getBoundingClientRect();
   return { page: Number(a.dataset.quotePage), start, end, text, rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
 }
+/**
+ * **修订视图（Word 流式）里选中了一段字** → 和页面视图同一个形状的选区（第几页、那一页文字里的 [start, end)、那一页的文字、屏幕位置）：
+ * 只算当前版本的字（插进去的被删原文不算），按选中的字 + 前后上下文在整份文档每页的文字里找回（`locateText`）。找不到给 null。
+ */
+function flowQuoteSelection(root: HTMLElement | null, texts: string[] | null): QuoteSelection | null {
+  const box = root?.querySelector('.kx-docx-host');
+  const sel = window.getSelection();
+  if (!box || !texts || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  const picked = flowSelection(box, range);
+  if (!picked) return null;
+  const loc = locateText(texts, picked.text, picked.before, picked.after);
+  if (!loc) return null;
+  const r = range.getBoundingClientRect();
+  return { page: loc.page, start: loc.start, end: loc.end, text: texts[loc.page - 1], rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom } };
+}
+
 /** 一段 [start, end) 在文字层上占的那几块（占文字层宽高的比例）。 */
 function quoteRects(root: HTMLElement, start: number, end: number): Array<{ x: number; y: number; w: number; h: number }> {
   const box = root.getBoundingClientRect();
@@ -293,6 +310,18 @@ const QuoteFloat: React.FC<{ boxes: Array<{ x: number; y: number; w: number; h: 
       className={`pv-quote-float${at?.above ? ' above' : ''} nopan nodrag`}
       style={{ left: at?.left ?? 0, top: at?.top ?? 0, visibility: at ? undefined : 'hidden' }}
     >{children}</div>
+  );
+};
+
+/** 修订视图（Word 流式）里的批注状态标记：接在那段字后面（行内），悬停或点一下展开同样的小浮层 */
+const QuoteInlineBadge: React.FC<{ spec: QuoteBadgeSpec }> = ({ spec }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className={`rev-quote-status pv-quote-status-${spec.tone}${open ? ' open' : ''}`}>
+      <button type="button" className="pv-quote-badge nopan nodrag" title={spec.label} aria-label={spec.label} aria-expanded={open}
+        onClick={(e) => { e.stopPropagation(); setOpen((v) => !v); }}>{spec.icon}</button>
+      <span className="pv-quote-pop">{spec.pop}</span>
+    </span>
   );
 };
 
@@ -789,7 +818,13 @@ export const PdfView: React.FC<{
   /** 展开着全文的那一处原文标签（逐处跳到删除 / 修改处时自动展开） */
   const [openId, setOpenId] = useState<string | null>(null);
   const [display, setDisplayState] = useState<RevDisplay>(() => (revision ? getDisplay(revision.path) : 'all'));
-  const [balloonPref, setBalloonPref] = useState<RevBalloon>(getBalloon);
+  /** Word 类文件：用户选的视图（null = 自动：有未定稿修订就修订视图，否则页面视图）；修订视图渲染不了时的原因 */
+  const [viewPref, setViewPref] = useState<'page' | 'flow' | null>(null);
+  /** 整份文档每一页的文字（和文字层同一个口径）—— 修订视图里选字时按它找回位置 */
+  const quoteTextsRef = useRef<string[] | null>(null);
+  /** 修订视图此刻开着没有（选区回调里读） */
+  const flowActiveRef = useRef(false);
+  const [flowWhy, setFlowWhy] = useState<string | null>(null);
   /** 拒绝所有修订没成的原因 / 单处拒绝不可用时的说明 */
   const [revNote, setRevNote] = useState<string | null>(null);
   /** 新一次写入落地（记录的写入序号往前走了）—— 自动跳到本次第一处 */
@@ -952,6 +987,7 @@ export const PdfView: React.FC<{
         } catch { texts.push(''); }
         if (n % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
       }
+      if (!cancelled) quoteTextsRef.current = texts;
       if (!cancelled && src) quoteRef.current?.onTexts(texts, src);
     })();
     return () => { cancelled = true; };
@@ -965,7 +1001,8 @@ export const PdfView: React.FC<{
     const report = () => {
       const api = quoteRef.current;
       if (!api) return;
-      api.onSelect(selectionInLayer(rootRef.current));
+      /* 页面视图：文字层；修订视图（Word 流式）：选中的字按上下文找回第几页、那一页文字里的哪几个字（flowQuoteSelection） */
+      api.onSelect(selectionInLayer(rootRef.current) ?? (flowActiveRef.current ? flowQuoteSelection(rootRef.current, quoteTextsRef.current) : null));
     };
     const onUp = () => { window.setTimeout(report, 0); };
     const onChange = () => {
@@ -1030,9 +1067,9 @@ export const PdfView: React.FC<{
     const host = hostRef.current;
     const item = nav[i];
     if (!item || !host) return;
-    const el = (item.id === null
-      ? host.children[item.page - 1]
-      : host.querySelector(`[data-rev-id="${CSS.escape(item.id)}"]`) || host.children[item.page - 1]) as HTMLElement | null;
+    const hit = item.id === null ? null : host.querySelector(`[data-rev-id="${CSS.escape(item.id)}"]`);
+    /* 修订视图的简单标记：删除藏着（0×0）—— 按它所在的那一段定位 */
+    const el = (hit ? revAnchor(hit, host) : host.children[item.page - 1]) as HTMLElement | null;
     if (!el) return;
     const hostRect = host.getBoundingClientRect();
     const r = el.getBoundingClientRect();
@@ -1050,6 +1087,7 @@ export const PdfView: React.FC<{
     const id = nav[i]?.id;
     setOpenId(id && byId[id]?.old ? id : null);
     jumpToChange(i, onlyIfHidden);
+    if (id) window.setTimeout(() => flashRevision(hostRef.current, id), 350);
   };
   const go = (dir: 1 | -1) => {
     const next = stepIndex(changeIdx, nav.length, dir);
@@ -1128,13 +1166,41 @@ export const PdfView: React.FC<{
   /** 每页的修订标记（比例坐标）—— 页上标记和审阅窗格是同一份 `items` */
   const cur = curRef.current;
   const marksByPage = revView && cur ? revisionMarks(items, cur.flat, cur.size) : {};
+  /*
+    **修订视图**（Word 类文件）：有未定稿修订时默认它（可在顶部条切回页面视图）；无标记 / 原始版本、页级退回（没有文字层基准）、
+    渲染不了 docx 时用页面视图。
+  */
+  const wordFlow = revOn && !!revision?.loadDocx && !!revView && !revView.pageLevel && !flowWhy;
+  const flowMode = viewPref ?? (items.length > 0 ? 'flow' : 'page');
+  const flowActive = wordFlow && flowMode === 'flow' && (display === 'all' || display === 'simple');
+  flowActiveRef.current = flowActive;
+  /*
+    **修订视图里照样能看 / 提批注**：已有的批注按原文 + 上下文在流式正文里标出来、状态标记接在后面；正在写的那一条（带 box 的）
+    停靠在修订视图顶上（选中的字下面那个浮框在流式视图里没有页可贴）。
+  */
+  const flowQuotes: FlowQuote[] = [];
+  let flowOpenBox: React.ReactNode = null;
+  if (flowActive && quoteLayer && quoteTextsRef.current) {
+    const texts = quoteTextsRef.current;
+    for (let p = 1; p <= pages; p += 1) {
+      for (const m of quoteLayer.marksFor(p)) {
+        const t0 = texts[p - 1] || '';
+        flowQuotes.push({
+          key: m.key, kind: m.kind, quote: t0.slice(m.start, m.end), before: t0.slice(Math.max(0, m.start - 40), m.start), after: t0.slice(m.end, m.end + 40),
+          active: m.active, ...(m.badge ? { badge: <QuoteInlineBadge spec={m.badge} /> } : {}),
+        });
+        if (m.box) flowOpenBox = m.box;
+      }
+    }
+  }
+  /* 页面视图：有要写进批注框的删除 / 原文时，页面缩小、右侧让出批注列（窄到页面 < 240px 才折成页边小气泡） */
+  const hasComments = !flowActive && display === 'all' && Object.values(marksByPage).some((ms) => ms.some((m) => !!m.label && !!byId[m.id]?.old));
+  const col = commentColumn(width, hasComments);
   const pageRev = (p: number): PageRev | undefined => {
     const marks = marksByPage[p];
-    if (!marks?.length || !cur) return undefined;
-    const margin = cur.byPage[p] && cur.size[p] ? rightMargin(cur.byPage[p], cur.size[p].width) : 0;
+    if (!marks?.length || !cur || flowActive) return undefined;
     return {
-      marks, items: byId, display, margin,
-      balloon: balloonPlace(balloonPref, margin * (width || 240)),
+      marks, items: byId, display, col: { mode: col.mode, colW: col.colW },
       current: currentItem?.id ?? null, openId, setOpenId,
       actions: readOnly ? null : actions,
       onBar: (id) => { setDisplay('all'); const i = nav.findIndex((n) => n.id === id); if (i >= 0) window.requestAnimationFrame(() => focusChange(i)); },
@@ -1189,14 +1255,17 @@ export const PdfView: React.FC<{
           recentPages={(revView!.record?.stored || []).filter((x) => (x.id.startsWith('page:') || x.id.startsWith('gone:')) && x.seq > 0 && x.seq === revView!.record?.seq).length}
           gonePages={gonePageCount(revView!.record?.stored || [])}
           display={display} setDisplay={setDisplay}
-          balloon={balloonPref} setBalloon={(b) => { setBalloonPref(b); saveBalloon(b); }}
+          view={revision!.loadDocx && !revView!.pageLevel ? {
+            mode: flowActive ? 'flow' : 'page', set: (m) => { setViewPref(m); setFlowWhy(null); },
+            disabled: display === 'none' || display === 'original',
+          } : null}
           panelOpen={panelOpen} togglePanel={() => setPanelOpen((v) => !v)}
           rejectWhy={revision!.reject ? null : (revision!.rejectWhy || t('Undoing one change needs the chat that opened this file'))}
           rejectAllWhy={!snap ? t('Reject all is unavailable: the baseline snapshot of this file could not be kept (see the log)')
             : snap.missing ? t('Reject all is unavailable: the baseline snapshot of this file is no longer in 🕘 History') : null}
           acceptedBefore={!!revView!.record?.pristine}
           compare={revView!.compare ? { when: revView!.compare.when, close: () => stopCompare(revision!.sessionId, revision!.path) } : null}
-          busyNote={revNote || revision!.note || null}
+          busyNote={revNote || revision!.note || flowWhy || null}
           onHide={() => setBarOpen(false)}
         />
       )}
@@ -1224,13 +1293,20 @@ export const PdfView: React.FC<{
         /* 宽度用 CSS 变量下发 —— 一行一个把手，改的是同一个值（见 `sideW`） */
         style={sideW ? ({ ['--rv-side-w' as any]: `${sideW}px` }) : undefined}
       >
-        {doc && Array.from({ length: pages }, (_, i) => (
+        {flowActive && flowOpenBox && <div className="rev-flow-quote-dock nopan nodrag">{flowOpenBox}</div>}
+        {flowActive && cur && (
+          <RevisionFlowView load={revision!.loadDocx!} reloadKey={bytes} items={items} cur={cur.doc} quotes={flowQuotes}
+            display={display === 'simple' ? 'simple' : 'all'} actions={readOnly ? null : actions}
+            onBar={(id) => { const i = nav.findIndex((n) => n.id === id); if (i >= 0) focusChange(i); }}
+            onUnavailable={(why) => setFlowWhy(why)} />
+        )}
+        {doc && !flowActive && Array.from({ length: pages }, (_, i) => (
           <div className="rv-pdf-row" key={i}>
             <div
               /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
               className={`rv-pdf-cell${fallbackSet.has(i + 1) && plan.marks ? ` pv-page-flash pv-flash-${(revView?.record?.seq || 0) % 2}` : ''}`}
             >
-              <PdfPage doc={doc} index={i + 1} width={width} rev={pageRev(i + 1)}
+              <PdfPage doc={doc} index={i + 1} width={col.pageW} rev={pageRev(i + 1)}
                 quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
                 quotePins={quoteLayer?.pinsFor?.(i + 1)} />
               {fallbackSet.has(i + 1) && (plan.marks || plan.bars) && <span className="pv-page-badge" title={t('Changed since the baseline (page level: the text of this page could not be compared)')}>{t('Changed')}</span>}

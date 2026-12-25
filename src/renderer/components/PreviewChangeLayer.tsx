@@ -2,31 +2,31 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import { useT } from '../hooks/useLang';
 import { previewChangeDecision, shouldAutoJump, stepIndex, type PreviewSeen } from '../previewChanges';
-import { attributeChanges, markShown, relocateIndex, diffRevisions, displayAfterSettle, displayPlan, revisionBarShown, labelWidthPx, layoutLineLabels, rejectChanges, truncateLabel, type RevBase, type RevDisplay, type RevItem } from '../revisionModel';
+import { attributeChanges, markShown, relocateIndex, diffRevisions, displayAfterSettle, displayPlan, revisionBarShown, rejectChanges, type RevBase, type RevDisplay, type RevItem } from '../revisionModel';
+import { applyFlow, revAnchor, transplantFlow } from '../revisionFlow';
 import {
   acceptRevisions, compareFor, finalizeRevision, getDisplay, rejectAllRevisions, setDisplay as saveDisplay, stopCompare,
   syncRevision, useRevisionVersion, type RevisionRecord,
 } from '../revisionClient';
 import { historyWhen } from '../fileHistoryView';
 import { MarkdownView } from './ChatArea';
-import { RevisionBar, RevisionPanel, RevOldLabel, useRevisionKeys, type RevActions } from './RevisionUi';
+import { RevFlowBars, RevisionBar, RevisionPanel, barsFromPlaced, flashRevision, toggleRevBlocks, useRevHoverPop, useRevisionKeys, type RevActions, type RevBar } from './RevisionUi';
 
 /**
  * **右侧预览：修订模式（照 Word「审阅 → 修订」）** —— 包在 Markdown / 代码 / 纯文本预览外面的一层。
  *
  * 以**基准版本**（这条会话第一次在预览栏打开这份文件时的那一版，`~/.kirolex/revisions/` 落盘）为起点，标出「基准 → 当前」的
  * **全部**差别（revisionModel.ts）—— 不是只标上一次写入：
- *   - 新增 / 修改后的新文字：绿底 + 左边绿色细条；修改的那一处常显一个红色删除线的原文小标签（不用悬停就能看到「原来是 A」）；
- *   - 删除：原位一个红色插入符 + 常显的删除线原文标签；整段删掉的是一条细的红色虚线 +「删了一段：…」；
- *   - 最近一次写入（「本次」）先亮一下、颜色更深、带左侧细条，之前累计的更淡；原文标签都留着，直到「定稿」；
+ *   - 照 Word「所有标记」：修订**插进文字流**（revisionFlow.ts）—— 删除 / 被替换的原文是原位置的 `<del>`（修订色删除线，占正常宽度），
+ *     新文字是 `<ins>`（修订色下划线，无底色无框），修改 = 先 del 后 ins；有改动的段落左边距一条修订线（最近一次写入的加粗）；
+ *     没有任何盖在正文上的东西；悬停 / 点中一处出「✓ 接受 / ↶ 拒绝」小浮层；简单标记只显示当前版本，点修订线展开那一段；
  *   - 顶部条「累计 M 处改动（未定稿）· 本次 N 处 · ↑ ↓ · 接受 / 拒绝 · 定稿 · 全部撤销 · 修订列表 · 显示模式」；
  *   - 新一次写入落地时先跳到本次第一处 —— 用户正在滚 / 选字 / 写字时不跳，只在顶部条上说一声。
  * 「拒绝」一处 = KiroLex 直接把这一处改回原文写回文件（不经模型，`reviewWriteFile` 写前备份）。
  * 系统开了「减少动态效果」时只高亮不做动画（CSS 的 `prefers-reduced-motion`，滚动也不平滑）。
  * 大文件不比（>2MB / >20000 行 / 截断了又没有整份正文），顶部条只说「已更新」。
  *
- * 位置靠 DOM 量：Markdown 按块上的源文件行号（`data-sl` / `data-el`，`mdSourceLines.ts`），代码 / 纯文本按 `<pre>` 里的文字行。
- * 标记是叠上去的绝对定位层，不改正文的 DOM（Markdown 的块、代码高亮的 span 都是 React 管的）。
+ * 正文照常由 React 渲染（藏起来），修订插在它的一份拷贝里 —— 不动 React 管着的 DOM；位置直接量插进去的元素。
  */
 
 /** 每个标签上次看到的正文（只给大文件的「已更新」用：大文件不做修订比对）。 */
@@ -40,102 +40,11 @@ function remember(tabId: string, v: PreviewSeen): void {
 
 /** 正文是在这么久之内从盘上读进来的才标 —— 退出批注、切回原文这类"看到的正文变了"不是这次的改动。 */
 const FRESH_MS = 4000;
-/** 原文标签多高（px）—— 放在那一行上方 */
-const LABEL_H = 15;
 
 interface Box { top: number; height: number }
 interface Mark { item: RevItem; box: Box }
 
 const reducedMotion = () => typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-/** `<pre>` 里每一行文字的位置（代码高亮把文字切成很多 span，按文字偏移在文本节点里找）。 */
-function textLineBoxes(root: HTMLElement, wrapTop: number) {
-  const pre = (root.querySelector('pre') as HTMLElement | null) || root;
-  const nodes: Text[] = [];
-  const starts: number[] = [];
-  let total = 0;
-  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    nodes.push(n as Text);
-    starts.push(total);
-    total += (n as Text).data.length;
-  }
-  const lineStarts = [0];
-  nodes.forEach((n, i) => {
-    for (let k = n.data.indexOf('\n'); k !== -1; k = n.data.indexOf('\n', k + 1)) lineStarts.push(starts[i] + k + 1);
-  });
-  const locate = (off: number): [Text, number] | null => {
-    if (!nodes.length) return null;
-    let lo = 0;
-    let hi = nodes.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (starts[mid] <= off) lo = mid; else hi = mid - 1;
-    }
-    return [nodes[lo], Math.min(off - starts[lo], nodes[lo].data.length)];
-  };
-  const rectOf = (a: number, b: number): Box | null => {
-    const s = locate(a);
-    const e = locate(b);
-    if (!s || !e) return null;
-    const r = document.createRange();
-    r.setStart(s[0], s[1]);
-    r.setEnd(e[0], e[1]);
-    const rect = r.getBoundingClientRect();
-    if (!rect.height) return null;
-    return { top: rect.top - wrapTop, height: rect.height };
-  };
-  const lineCount = lineStarts.length;
-  /** 第 from–to 行（从 1 起）占的框；不含最后一行的换行（否则框会多出下一行的开头） */
-  const lines = (from: number, to: number): Box | null => {
-    if (from > lineCount) return null;
-    const a = lineStarts[from - 1];
-    const lastEnd = to < lineCount ? lineStarts[to] - 1 : total;
-    const b = lastEnd > a ? lastEnd : Math.min(a + 1, total);
-    return rectOf(a, b);
-  };
-  /** 第 L 行之前那条缝（删除的位置） */
-  const gap = (line: number): Box | null => {
-    if (line <= lineCount) { const b = lines(line, line); if (b) return { top: b.top, height: 0 }; }
-    const last = lines(lineCount, lineCount);
-    return last ? { top: last.top + last.height, height: 0 } : null;
-  };
-  return { lines, gap };
-}
-
-/** Markdown：按块上的源文件行号找元素（只取最里层那几个），框是它们合起来的范围。 */
-function mdLineBoxes(root: HTMLElement, wrapTop: number) {
-  const items = [...root.querySelectorAll<HTMLElement>('[data-sl]')].map((el) => ({
-    el, sl: Number(el.dataset.sl), el2: Number(el.dataset.el),
-  })).filter((x) => Number.isFinite(x.sl) && Number.isFinite(x.el2));
-  const boxOf = (els: HTMLElement[]): Box | null => {
-    let top = Infinity;
-    let bottom = -Infinity;
-    for (const el of els) {
-      const r = el.getBoundingClientRect();
-      if (!r.height && !r.width) continue;
-      top = Math.min(top, r.top);
-      bottom = Math.max(bottom, r.bottom);
-    }
-    return Number.isFinite(top) ? { top: top - wrapTop, height: Math.max(2, bottom - top) } : null;
-  };
-  const gap = (line: number): Box | null => {
-    const next = items.find((x) => x.sl >= line);
-    if (next) { const b = boxOf([next.el]); if (b) return { top: b.top - 3, height: 0 }; }
-    const r = root.getBoundingClientRect();
-    return { top: r.bottom - wrapTop, height: 0 };
-  };
-  const lines = (from: number, to: number): Box | null => {
-    const hits = items.filter((x) => x.sl <= to && x.el2 >= from);
-    const leaf = hits.filter((x) => !hits.some((y) => y !== x && x.el.contains(y.el)));
-    const b = boxOf(leaf.map((x) => x.el));
-    if (b) return b;
-    /* 改的只是块和块之间的空行：在下一块前面标一小截 */
-    const g = gap(from);
-    return g ? { top: g.top, height: 4 } : null;
-  };
-  return { lines, gap };
-}
 
 /** 文件正文 → 修订比对用的行（行尾的 `\r` 不算改动） */
 const linesOf = (s: string): RevBase => ({ lines: String(s ?? '').replace(/\r\n/g, '\n').split('\n') });
@@ -261,36 +170,136 @@ export const PreviewChangeLayer: React.FC<{
   const items = live?.items || [];
   /** 显示出来的就是文件原文（美化过的 JSON 不是 —— 那时行号对不上，只给列表 / 计数，不在正文上画） */
   const drawable = variant !== 'pretty';
-  /* 量位置：每次改动列表变了量一次，之后容器宽度 / 内容高度变了（图片加载、拖面板）再量 */
-  const measure = useCallback(() => {
+  /*
+    **修订插进文字流**（照 Word「所有标记」）：正文照常渲染在一个藏起来的容器里（React 管它），渲染好之后**拷一份**到修订容器里，
+    再把修订插进去（`applyFlow`：原文 `<del>`、新文字 `<ins>`，修改 = 先 del 后 ins）—— 不改 React 管着的那份 DOM。
+    截断的预览只插显示出来的那部分（`markShown`），之后的只在列表 / 计数里。位置（逐处跳转、自动跳）直接量插进去的元素；
+    左边距修订线按段落量。图片加载、面板拖宽之后重新量。
+  */
+  const plan0 = displayPlan(display);
+  const flowOn = !!live && drawable && items.length > 0 && (plan0.marks || plan0.bars);
+  /*
+    批注模式（variant="review"，正文是 ReviewPane 的逐块列表，每块带 💬 / ＋ / ✕ / ✎ / 撤销这些 React 按钮）：**不拷整份**（拷出来的按钮
+    没有 React 事件，点了没用）—— 插好修订的那份只把每块的**正文部分**搬回真的 DOM（transplantFlow），按钮、正在写的框都还是真的。
+  */
+  const inPlace = variant === 'review';
+  const flowOnCopy = flowOn && !inPlace;
+  const undoRef = useRef<(() => void) | null>(null);
+  const srcRef = useRef<HTMLDivElement | null>(null);
+  /** 拷贝 / 搬进去的正文没有 React 的事件：链接自己接（外链交给系统浏览器，别的不跳走） */
+  const onFlowLink = (e: Event) => {
+    const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+    if (!a) return;
+    e.preventDefault();
+    const href = a.getAttribute('href') || '';
+    if (/^https?:\/\//i.test(href)) void window.kiroApi.openExternal?.(href, sessionId);
+  };
+  const flowRef = useRef<HTMLDivElement | null>(null);
+  const [bars, setBars] = useState<RevBar[]>([]);
+  const blocksRef = useRef<Map<string, Element>>(new Map());
+  const remeasureRef = useRef<() => void>(() => {});
+  const flowSig = items.map((x) => `${x.id}${x.recent ? '*' : ''}`).join('|');
+  useLayoutEffect(() => {
     const wrap = wrapRef.current;
-    if (!wrap || !live || !drawable) { setMarks([]); return; }
-    const wrapTop = wrap.getBoundingClientRect().top;
-    const geo = mode === 'md' ? mdLineBoxes(wrap, wrapTop) : textLineBoxes(wrap, wrapTop);
+    const src = srcRef.current;
+    const flow = flowRef.current;
+    /* 上一次搬进真 DOM 的那几块先拿掉（重新插之前、关掉修订视图时） */
+    undoRef.current?.();
+    undoRef.current = null;
+    if (!flowOn || !wrap || !src || (!inPlace && !flow)) { setMarks([]); setBars([]); return; }
     const shown = String(text ?? '').split('\n').length;
-    const out: Mark[] = [];
-    /* 只标显示出来的那部分；截断之后的那几处只在列表 / 计数里 */
-    for (const it of items) {
-      if (!markShown(it, shown, curRef.current.lines.length)) continue;
-      const box = it.whole && it.kind === 'del' ? geo.gap(it.from) : geo.lines(it.from, Math.max(it.from, it.to));
-      if (box) out.push({ item: it, box });
+    const visible = items.filter((it) => markShown(it, shown, curRef.current.lines.length));
+    const recent = new Set(items.filter((x) => x.recent).map((x) => x.id));
+    const remeasure = () => {
+      const top0 = wrap.getBoundingClientRect().top;
+      const out: Mark[] = [];
+      for (const it of visible) {
+        const box = inPlace ? src : flow!;
+        const el = box.querySelector(`[data-rev-id="${CSS.escape(it.id)}"]`);
+        if (!el) continue;
+        const r = revAnchor(el, box).getBoundingClientRect();
+        out.push({ item: it, box: { top: r.top - top0, height: r.height } });
+      }
+      setMarks(out);
+      /* 批注模式：修订线按真 DOM 里那一块（li）量（插修订的那份拷贝没挂在页面上） */
+      const live = inPlace
+        ? placed.map((p) => ({ id: p.id, block: src.querySelector(`[data-rev-id="${CSS.escape(p.id)}"]`)?.closest('li[data-sl]') ?? null }))
+        : placed;
+      setBars(barsFromPlaced(live, wrap, (id) => recent.has(id)));
+    };
+    remeasureRef.current = remeasure;
+    /*
+      插修订：批注模式是一份不挂在页面上的拷贝（插好之后只把每块的正文部分搬回真 DOM，transplantFlow），其余是修订容器本身。
+      对齐用**显示出来的那份正文**（`text`）：修订的行号按整份文件算，但显示的那部分行号和整份一样；截断时整份比显示的多出一大截，
+      拿整份去对会对不上。Markdown 渲染出来的字（没有 # / - / ** 这些标记）按字对齐过去。
+    */
+    let placed: ReturnType<typeof applyFlow>['placed'] = [];
+    /** 批注模式：自己动 DOM 的那一会儿（MutationObserver 不把它当成 React 改了正文） */
+    let applying = false;
+    const annotate = () => {
+      if (inPlace) {
+        applying = true;
+        undoRef.current?.();
+        undoRef.current = null;
+        const target = src.cloneNode(true) as HTMLElement;
+        placed = applyFlow(target, visible, linesOf(text), { recent: (id) => recent.has(id) }).placed;
+        undoRef.current = transplantFlow(src, target, 'li[data-sl]', '.rv-review-md, pre.rv-review-text');
+        /* 搬进去的正文里的链接没有 React 事件：自己接（外链交给系统浏览器，别的不跳走） */
+        for (const part of Array.from(src.querySelectorAll('.rev-flow-part'))) part.addEventListener('click', onFlowLink);
+        mo?.takeRecords();
+        applying = false;
+      } else {
+        flow!.replaceChildren(...Array.from((src.cloneNode(true) as HTMLElement).childNodes));
+        placed = applyFlow(flow!, visible, linesOf(text), { recent: (id) => recent.has(id) }).placed;
+      }
+      blocksRef.current = new Map(placed.filter((p) => p.block).map((p) => [p.id, p.block!]));
+      remeasure();
+    };
+    /*
+      **批注模式：React 改了真正文就重新搬一遍**——例如点 ✎ 时 ReviewPane 把同一个 div 从正文换成编辑框（class 变成 rv-edit-slot）、
+      正文重新渲染：先把搬进去的拿掉、藏起来的放出来，下一帧按此刻的 DOM 重新插（正在编辑的那一块正文部分已经不是正文，不搬、不藏，
+      编辑框照常看得见）。只看会影响正文的变化（增删节点、文字、正文那一块或藏起来那一块的 class），li 的悬停 class 不算；自己动的不算。
+    */
+    let mo: MutationObserver | null = null;
+    let again = 0;
+    if (inPlace) {
+      mo = new MutationObserver((recs) => {
+        if (applying) return;
+        const relevant = recs.some((r) => {
+          if (r.type !== 'attributes') return !(r.target as Element)?.closest?.('.rev-flow-part, .pv-rev-hover');
+          const el = r.target as Element;
+          return el.hasAttribute?.('data-rev-hidden') || !!el.matches?.('.rv-review-md, pre.rv-review-text, .rv-edit-slot');
+        });
+        if (!relevant || again) return;
+        /* 先马上放出来（编辑框不能有一帧是藏着的），下一帧再插 */
+        applying = true;
+        undoRef.current?.();
+        undoRef.current = null;
+        mo?.takeRecords();
+        applying = false;
+        again = requestAnimationFrame(() => { again = 0; annotate(); });
+      });
     }
-    setMarks(out);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [live, mode, text, drawable]);
-  useLayoutEffect(() => { measure(); }, [measure]);
-  useEffect(() => {
-    const wrap = wrapRef.current;
-    if (!wrap || !live) return;
+    annotate();
+    mo?.observe(src, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class'] });
     let frame = 0;
-    const ro = new ResizeObserver(() => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => { frame = 0; measure(); });
-    });
-    ro.observe(wrap);
-    return () => { ro.disconnect(); if (frame) cancelAnimationFrame(frame); };
-  }, [live, measure]);
-
+    const ro = new ResizeObserver(() => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; remeasure(); }); });
+    ro.observe(inPlace ? src : flow!);
+    return () => { ro.disconnect(); mo?.disconnect(); if (frame) cancelAnimationFrame(frame); if (again) cancelAnimationFrame(again); remeasureRef.current = () => {}; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowOn, flowSig, text, mode, variant]);
+  /* 换显示模式（所有标记 ↔ 简单标记）：删除藏起来 / 露出来，修订线和跳转位置重新量 */
+  useLayoutEffect(() => { remeasureRef.current(); }, [display]);
+  /* 卸载时把搬进真 DOM 的拿掉 */
+  useEffect(() => () => { undoRef.current?.(); undoRef.current = null; }, []);
+  /* 拷出来的那份没有 React 的事件：链接自己接（外链交给系统浏览器，别的不跳走） */
+  useEffect(() => {
+    const flow = flowRef.current;
+    if (!flow) return;
+    flow.addEventListener('click', onFlowLink);
+    return () => flow.removeEventListener('click', onFlowLink);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowOnCopy, sessionId]);
   const scrollToMark = useCallback((m: Mark | undefined, smooth: boolean) => {
     const wrap = wrapRef.current;
     const host = wrap?.closest('.workspace-file-modal-body') as HTMLElement | null;
@@ -337,13 +346,23 @@ export const PreviewChangeLayer: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpGen, marks, scrollToMark, beforeJump]);
 
+  /** 跳之前当场量这一处（显示模式刚换过、量好的位置可能是旧的）；简单标记下藏着的删除按它所在的那一段量（revAnchor） */
+  const markNow = (it: RevItem): Mark | undefined => {
+    const wrap = wrapRef.current;
+    const box = inPlace ? srcRef.current : flowRef.current;
+    const el = box?.querySelector(`[data-rev-id="${CSS.escape(it.id)}"]`);
+    if (!wrap || !box || !el) return marksRef.current.find((m) => m.item.id === it.id);
+    const r = revAnchor(el, box).getBoundingClientRect();
+    return { item: it, box: { top: r.top - wrap.getBoundingClientRect().top, height: r.height } };
+  };
   const focusAt = (i: number) => {
     const it = items[i];
     if (!it) return;
     setIdx(i);
     setOpenId(it.old ? it.id : null);
     beforeJump?.();
-    scrollToMark(marksRef.current.find((m) => m.item.id === it.id), true);
+    scrollToMark(markNow(it), true);
+    window.setTimeout(() => flashRevision(inPlace ? srcRef.current : flowRef.current, it.id), 350);
   };
   const go = (dir: 1 | -1) => {
     const next = stepIndex(idx, items.length, dir);
@@ -444,85 +463,32 @@ export const PreviewChangeLayer: React.FC<{
     <button type="button" className="pv-change-btn pv-rev-reopen" onClick={() => setBarOpen(true)}>{t('Tracked changes ({n})', { n: items.length })}</button>
   ) : null;
   const curId = idx >= 0 ? items[idx]?.id : null;
-  /* 原文标签：同一行（同一个框）上的几个依次排开（从这一行 40% 宽处往右），放不下收成一个按钮 */
-  const wrapW = wrapRef.current?.clientWidth || 600;
-  /* 靠近正文末尾的标签（例如删到末尾的那一段）：展开的全文往上开，不然下面没有正文、浮层露在外面被切掉 */
-  const wrapH = wrapRef.current?.clientHeight || 0;
-  const upAt = (y: number) => (wrapH > 0 && y > wrapH - 260 ? ' up' : '');
-  const labelRows = new Map<number, Mark[]>();
-  for (const m of marks) if (m.item.old) labelRows.set(Math.round(m.box.top), [...(labelRows.get(Math.round(m.box.top)) || []), m]);
+  const byIdMap: Record<string, RevItem> = Object.fromEntries(items.map((x) => [x.id, x]));
+  const hoverPop = useRevHoverPop(() => (inPlace ? srcRef.current : flowRef.current), byIdMap, readOnly ? null : actions);
 
   return (
-    <div className="pv-change-host" ref={wrapRef} tabIndex={-1}>
+    <div className={`pv-change-host${flowOn && inPlace ? ' pv-rev-inplace' : ''}`} ref={wrapRef} tabIndex={-1}>
       {bar && (barSlot ? createPortal(bar, barSlot) : bar)}
       {live && panelOpen && (
         <RevisionPanel items={items} currentId={curId} ownerSid={sessionId} actions={actions} readOnly={readOnly} onClose={() => setPanelOpen(false)}
           onJump={(id) => { if (display !== 'all') setDisplay('all'); const i = items.findIndex((x) => x.id === id); if (i >= 0) window.requestAnimationFrame(() => focusAt(i)); }} />
       )}
-      {plan.showBase ? <RevisionBaseText key={snap?.id || 'none'} sessionId={sessionId} path={path} markdown={mode === 'md'} /> : children}
-      {live && marks.length > 0 && plan.bars && (
-        <div className="pv-marks">
-          {marks.map((m) => (
-            <button key={`b${m.item.id}`} type="button" className={`pv-rev-change-bar${m.item.recent ? ' recent' : ''}`} data-rev-id={m.item.id}
-              style={{ top: m.box.top, height: Math.max(4, m.box.height) }} title={t('Changed here (click to show all markup)')}
-              onClick={() => { setDisplay('all'); const i = items.findIndex((x) => x.id === m.item.id); window.requestAnimationFrame(() => focusAt(i)); }} />
-          ))}
-        </div>
+      {plan.showBase ? <RevisionBaseText key={snap?.id || 'none'} sessionId={sessionId} path={path} markdown={mode === 'md'} /> : (
+        <>
+          {/* 正文照常渲染（React 管）；修订视图开着时藏起来，显示的是插了修订的那一份拷贝 */}
+          <div ref={srcRef} className={`pv-rev-src${flowOn && inPlace ? ` rev-flow${plan.bars ? ' rev-simple' : ''}` : ''}`} hidden={flowOnCopy}>{children}</div>
+          {flowOnCopy && <div ref={flowRef} className={`rev-flow pv-rev-flow${plan.bars ? ' rev-simple' : ''}`} />}
+        </>
       )}
-      {live && marks.length > 0 && plan.marks && (
-        <div className="pv-marks">
-          {marks.map((m) => {
-            const it = m.item;
-            const cls = `${it.recent ? ' recent' : ''}${curId === it.id ? ' current' : ''}`;
-            if (it.kind === 'del') {
-              /* 整段删掉：原位置一条细的红色虚线；行内删字：这一行左边一个红色插入符 —— 被删的原文在常显的标签里 */
-              return it.whole
-                ? <div key={`d${it.id}`} className={`pv-del-sep${cls}`} data-rev-id={it.id} style={{ top: m.box.top }} />
-                : <div key={`d${it.id}`} className={`pv-del-caret${cls}`} data-rev-id={it.id} style={{ top: m.box.top, height: Math.max(8, m.box.height) }} />;
-            }
-            return (
-              <div key={`m${it.id}`} className={`pv-mark pv-rev-${it.kind}${cls}`} data-rev-id={it.id} style={{ top: m.box.top, height: m.box.height }} />
-            );
-          })}
-          {[...labelRows].map(([top, ms]) => {
-            const lay = layoutLineLabels(ms.map((m) => ({ id: m.item.id, x: wrapW * 0.4, w: labelWidthPx(truncateLabel(m.item.old, m.item.whole && m.item.kind === 'del' ? 12 : undefined).text) + (m.item.whole && m.item.kind === 'del' ? 70 : 0) })), wrapW);
-            const y = Math.max(0, top - LABEL_H);
-            if (lay.collapsed) {
-              const open = ms.some((m) => m.item.id === openId) || openId === `row:${top}`;
-              return (
-                <span key={`r${top}`} className={`pv-rev-label pv-rev-label-many${open ? ' open' : ''}${upAt(y)}`} style={{ right: 4, top: y }}
-                  onClick={(e) => { e.stopPropagation(); setOpenId(open ? null : `row:${top}`); }}>
-                  <span className="pv-rev-label-btn">{ms.every((m) => m.item.kind === 'del') ? t('−{n} deletions', { n: ms.length }) : t('Original ▸ ({n})', { n: ms.length })}</span>
-                  {open && (
-                    <span className="pv-rev-pop" onClick={(e) => e.stopPropagation()}>
-                      {ms.map((m) => (
-                        <span key={m.item.id} className="pv-rev-pop-row">
-                          <del className="pv-rev-pop-old">{m.item.old}</del>
-                          {m.item.new && <ins className="pv-rev-pop-new">{m.item.new}</ins>}
-                          {!readOnly && (
-                            <span className="pv-rev-pop-acts">
-                              <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => actions.accept([m.item])}>✓ {t('Accept')}</button>
-                              <button type="button" className="pv-change-btn pv-rev-reject" onClick={() => actions.reject([m.item])}>↶ {t('Reject')}</button>
-                            </span>
-                          )}
-                        </span>
-                      ))}
-                    </span>
-                  )}
-                </span>
-              );
-            }
-            return lay.placed.map((p) => {
-              const m = ms.find((x) => x.item.id === p.id)!;
-              return (
-                <RevOldLabel key={`l${p.id}`} item={m.item} open={openId === p.id} setOpen={(v) => setOpenId(v ? p.id : null)}
-                  actions={readOnly ? null : actions} className={`pv-rev-inline flip${curId === p.id ? ' current' : ''}${upAt(y)}`}
-                  style={{ left: p.x, top: y }} />
-              );
-            });
-          })}
-        </div>
+      {flowOn && !plan.showBase && (
+        <RevFlowBars bars={bars} onBar={(id, ids) => {
+          /* 简单标记：点修订线展开 / 收起这一段的修订（展开的整段删除露出来，重新量线）；所有标记：跳到这一处 */
+          if (plan.bars) { toggleRevBlocks(blocksRef.current, ids); remeasureRef.current(); return; }
+          const i = items.findIndex((x) => x.id === id);
+          if (i >= 0) focusAt(i);
+        }} />
       )}
+      {hoverPop}
     </div>
   );
 };

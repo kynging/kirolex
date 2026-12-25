@@ -305,4 +305,18 @@ export const ZH_REVIEW: Record<string, string> = {
   'Deletion': '删除',
   'Modification': '修改',
   'Baseline for tracked changes (kept until you finalize)': '修订模式的基准（定稿前一直留着）',
+  // ── 修订视图（Word 样式，第 9 轮） ──
+  '{n} deletions on this page': '这一页有 {n} 处删除',
+  'Deleted:': '已删除：',
+  'The document could not be read for the revision view': '读不到这份文档，修订视图打不开（已退回页面视图）',
+  'The revision view could not render this document: {err}': '修订视图渲染不了这份文档（已退回页面视图）：{err}',
+  'Preparing the revision view…': '正在准备修订视图…',
+  'Page view keeps the layout; revision view reflows the text and shows the changes in the text, like Word': '页面视图保留版式；修订视图让正文可重排，把修订直接显示在文字里（和 Word 一样）',
+  'Revision view': '修订视图',
+  'Page view': '页面视图',
+  'Inserted': '新增',
+  'Change bar': '修订线',
+  'Latest': '最新',
+  'Changed here (click to go to it)': '这里改过（点一下跳过去）',
+  '{n} more ▸': '还有 {n} 处 ▸',
 };

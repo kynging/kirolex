@@ -782,6 +782,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
   /** PDF 的字节（base64）—— 渲染层取不到 `file://`。只给预览缓存里的，或这条会话读过的 `.pdf`。 */
   previewPdfBytes: (sessionId: string | null | undefined, pdfPath: string) =>
     ipcRenderer.invoke('preview:pdf-bytes', sessionId, pdfPath),
+  /** 修订视图要的 docx 字节（Word 类文件；.doc / .odt / .rtf 先经 soffice 转成 docx）。只给这条会话的预览读过的文件。 */
+  previewDocxBytes: (sessionId: string | null | undefined, filePath: string) =>
+    ipcRenderer.invoke('preview:docx-bytes', sessionId, filePath),
   /** 改**一页**的演讲者备注（一页一个 XML part，不重导整份）—— 写前备份。 */
   deckWriteNote: (sessionId: string | null | undefined, filePath: string, page: number, text: string, expect?: string) =>
     ipcRenderer.invoke('deck:write-note', sessionId, filePath, page, text, expect),

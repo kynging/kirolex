@@ -63,6 +63,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@xyflow/react": "^12.11.3",
+    "docx-preview": "^0.4.1",
     "highlight.js": "^11.11.1",
     "pdfjs-dist": "^4.10.38",
     "react": "^18.3.1",

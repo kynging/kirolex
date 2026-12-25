@@ -199,7 +199,8 @@ describe('页内逐字标注（2026-12-24）', () => {
   });
 
   test('标记层叠在页 canvas 上，不动 canvas（放大视图去掉了，只有页列表这一处）', () => {
-    assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{width\} rev=\{pageRev\(i \+ 1\)\}/);
+    /* 页面按批注列让出宽度（commentColumn），标记层照旧叠在 canvas 上 */
+    assert.match(PDF, /<PdfPage doc=\{doc\} index=\{i \+ 1\} width=\{col\.pageW\} rev=\{pageRev\(i \+ 1\)\}/);
     assert.doesNotMatch(PDF, /zoomAt/);
     assert.equal(PDF.split('<PdfMarksLayer ').length - 1, 1);
   });
@@ -210,7 +211,8 @@ describe('页内逐字标注（2026-12-24）', () => {
   });
 
   test('减少动态效果：只高亮不动画', () => {
-    assert.match(CSS, /@media \(prefers-reduced-motion: reduce\) \{\n\s*\.pv-pdf-mark\.pv-add, \.pv-pdf-mark\.pv-mod \{ animation: none; \}/);
+    /* 修订不再有底色动画；跳过去时那一下闪底色在「减少动态效果」下也不做 */
+    assert.match(CSS, /@media \(prefers-reduced-motion: reduce\) \{\n\s*\.rev-flash \{ animation: none; \}/);
   });
 });
 
@@ -291,7 +293,7 @@ describe('512KB～2MB 的文件：真正读进来、真正拿去比的那一条�
     assert.match(layer, /curRef\.current = linesOf\(basis\);/);
     assert.match(layer, /const v = await syncRevision\(\{ sid: sessionId, path, cur \}\);/);
     /* 只标显示出来的那部分；截断之后的那几处只在列表 / 计数里，顶部条上说有几处 */
-    assert.match(layer, /if \(!markShown\(it, shown, curRef\.current\.lines\.length\)\) continue;/);
+    assert.match(layer, /const visible = items\.filter\(\(it\) => markShown\(it, shown, curRef\.current\.lines\.length\)\);/);
     assert.match(layer, /beyond > 0 \? t\('\{n\} of them are past the truncated preview \(open the file to see them\)', \{ n: beyond \}\)/);
   });
 });

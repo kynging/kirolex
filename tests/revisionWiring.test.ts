@@ -87,17 +87,17 @@ describe('删除 / 修改的画法', () => {
     assert.doesNotMatch(CSS, /\.pv-del \{[^}]*left: -8px; right: -4px/);
     assert.doesNotMatch(CSS, /\.pv-del-line/);
     assert.doesNotMatch(LAYER, /className=\{`pv-del\$\{/);
-    /* 换成：插入符（细竖线 + 小三角）、整段删除的细虚线 */
-    assert.match(CSS, /\.pv-del-caret::after \{/);
-    assert.match(CSS, /\.pv-pdf-mark\.pv-del::after \{/);
-    assert.match(CSS, /\.pv-pdf-mark\.pv-delblock \{ height: 0 !important; border-top: 1\.5px dashed var\(--error\); \}/);
+    /* 换成：文字流里的 del（Word / 文本 / Markdown）；PDF / PPT 上删除点一根细竖插入符 */
+    assert.match(CSS, /del\.rev-del \{ text-decoration: line-through;/);
+    assert.match(CSS, /\.pv-pdf-mark\.pv-rev-caret \{ width: 1\.5px !important;/);
   });
 
   test('修改项渲染了原文删除线标签（不只是悬停 title）', () => {
-    assert.match(UI, /: <del>\{short\.text\}<\/del>\}/);
-    assert.match(PDF, /<RevOldLabel key=\{`l:\$\{p\.id\}`\} item=\{rev\.items\[p\.id\]\}/);
-    assert.match(PDF, /<RevOldLabel key=\{`b:\$\{m\.id\}`\} item=\{rev\.items\[m\.id\]\}/);
-    assert.match(LAYER, /<RevOldLabel key=\{`l\$\{p\.id\}`\} item=\{m\.item\}/);
+    /* 修改 = 原文的 del 插在新文字前面（文字流里，Word / 文本 / Markdown）；PDF / PPT 的原文进页边批注框 */
+    const FLOW = read('src', 'renderer', 'revisionFlow.ts');
+    assert.match(FLOW, /if \(op\.del && first\) \{\n\s*const d = delEl\(op\.id, op\.del, op\.recent\);\n\s*first\.parentNode!\.insertBefore\(d, first\);/);
+    assert.match(PDF, /<RevBalloon key=\{`b:\$\{b\.id\}`\} item=\{rev\.items\[b\.id\]\}/);
+    assert.match(UI, /<span className="pv-rev-balloon-head">\{t\('Deleted:'\)\}<\/span>/);
     /* 修改那一处的标记带原文标签锚点 */
     const flat: FlatLine[] = [{ page: 1, line: line('价格是两百元。', 100) }];
     const items = diffRevisions({ lines: ['价格是一百元。'] }, { lines: ['价格是两百元。'], pageOf: [1] });
@@ -168,14 +168,15 @@ describe('显示模式：所有标记 / 简单标记 / 无标记 / 原始版本'
     /* 原始版本按钉住的那一版快照重新加载（定稿换了基准就换） */
     assert.match(PDF, /\{showOriginal && <div className="pv-rev-original">\{revision!\.renderOriginal!\(revView\?\.record\?\.snapshot\?\.id\)\}<\/div>\}/);
     assert.match(RV, /renderOriginal: \(version\) => <RevisionOriginal key=\{version \|\| 'none'\} sessionId=\{sessionId\} path=\{path\} \/>,/);
-    assert.match(LAYER, /\{plan\.showBase \? <RevisionBaseText key=\{snap\?\.id \|\| 'none'\} sessionId=\{sessionId\} path=\{path\} markdown=\{mode === 'md'\} \/> : children\}/);
+    assert.match(LAYER, /\{plan\.showBase \? <RevisionBaseText key=\{snap\?\.id \|\| 'none'\} sessionId=\{sessionId\} path=\{path\} markdown=\{mode === 'md'\} \/> : \(/);
     /* 没有改动时显示模式入口不消失；定稿 / 全部撤销后原始版本切回当前版本 */
     assert.match(PDF, /revisionBarShown\(\{ total: nav\.length \+ gonePageCount\(revView\.record\?\.stored \|\| \[\]\), removed: revView\.removed, compare: !!revView\.compare, display \}\)/);
     assert.match(LAYER, /revisionBarShown\(\{ total: items\.length, compare: !!live\.compare, display \}\)/);
     assert.equal(PDF.split('setDisplay(displayAfterSettle(display))').length - 1, 2, '定稿、全部撤销');
     assert.equal(LAYER.split('setDisplay(displayAfterSettle(display))').length - 1, 2, '定稿、全部撤销（只走快照那一条）');
-    assert.match(LAYER, /live && marks\.length > 0 && plan\.bars &&/);
-    assert.match(LAYER, /live && marks\.length > 0 && plan\.marks &&/);
+    /* 文本 / Markdown：所有标记、简单标记都是插了修订的那份拷贝；简单标记只显示当前版本（rev-simple），点修订线展开 */
+    assert.match(LAYER, /const flowOn = !!live && drawable && items\.length > 0 && \(plan0\.marks \|\| plan0\.bars\);/);
+    assert.match(LAYER, /className=\{`rev-flow pv-rev-flow\$\{plan\.bars \? ' rev-simple' : ''\}`\}/);
     /* 选择按文件记住 */
     assert.match(CLIENT, /const DISPLAY_KEY = 'kirolex-rev-display';/);
   });
@@ -287,8 +288,14 @@ describe('页级整页删除 / 文本末尾删除的接线', () => {
   });
 
   test('文本预览：能不能画按 markShown（末尾整段删除放行，用 gap 定位）', () => {
-    assert.match(LAYER, /if \(!markShown\(it, shown, curRef\.current\.lines\.length\)\) continue;/);
-    assert.match(LAYER, /const box = it\.whole && it\.kind === 'del' \? geo\.gap\(it\.from\)/);
+    assert.match(LAYER, /const visible = items\.filter\(\(it\) => markShown\(it, shown, curRef\.current\.lines\.length\)\);/);
+    /* 末尾整段删除由 applyFlow 接在最后一段后面（tests/revisionFlow.test.ts「删到文末」） */
+    assert.match(LAYER, /placed = applyFlow\(target, visible, linesOf\(text\), \{ recent: \(id\) => recent\.has\(id\) \}\)\.placed;/);
+    assert.match(LAYER, /placed = applyFlow\(flow!, visible, linesOf\(text\), \{ recent: \(id\) => recent\.has\(id\) \}\)\.placed;/);
+    /* 批注模式：React 改了真正文（例如 ✎ 换成编辑框）就先放出来、下一帧重新插（tests/revisionReviewMode.test.ts） */
+    assert.match(LAYER, /mo\?\.observe\(src, \{ subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: \['class'\] \}\);/);
+    /* 批注模式：插好修订的拷贝只把每块的正文部分搬回真 DOM（按钮还是真的，tests/revisionReviewMode.test.ts） */
+    assert.match(LAYER, /undoRef\.current = transplantFlow\(src, target, 'li\[data-sl\]', '\.rv-review-md, pre\.rv-review-text'\);/);
   });
 });
 

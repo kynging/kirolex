@@ -21,7 +21,7 @@ export const THEME_COLOR_VARS = [
   '--text-primary', '--text-secondary', '--text-muted', '--text-tertiary', '--text',
   '--accent', '--accent-hover', '--accent-soft',
   '--border', '--border-strong',
-  '--success', '--error', '--warning', '--info', '--input-bg',
+  '--success', '--error', '--rev-color', '--warning', '--info', '--input-bg',
   '--perm-danger', '--perm-danger-border', '--perm-danger-bg',
   '--perm-caution', '--perm-caution-border', '--perm-caution-bg',
   '--perm-safe', '--perm-safe-border', '--perm-safe-bg',
@@ -243,6 +243,8 @@ function presetVars(base: EffectiveTheme, p: Palette): Record<ThemeColorVar, str
     '--accent': acc['--accent'], '--accent-hover': p.accentHover || acc['--accent-hover'], '--accent-soft': acc['--accent-soft'],
     '--border': p.border[0], '--border-strong': p.border[1],
     '--success': p.success, '--error': p.error, '--warning': p.warning, '--info': p.info,
+    /* 修订色（预览栏修订模式）：跟着深 / 浅底走，和 global.css 里的一样 */
+    '--rev-color': base === 'dark' ? '#ff6b6b' : '#c00000',
     ...PERM_VARS[base],
   };
 }

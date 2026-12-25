@@ -1867,6 +1867,15 @@ export const ReviewPane: React.FC<{
     rejectWhy: !sessionId ? t('Undoing one change needs the chat that opened this file') : t('This file cannot be changed by its chat right now'),
     note: revJobs.length ? t('Undoing {n} change(s) in the chat that opened this file…', { n: revJobs.length }) : revFail ? t('Could not undo: {why} (click Reject again to retry)', { why: revFail }) : null,
     renderOriginal: (version) => <RevisionOriginal key={version || 'none'} sessionId={sessionId} path={path} />,
+    /* Word 类文件：修订视图用的 docx 字节（.doc / .odt / .rtf 主进程先转成 docx） */
+    ...(WORD_LIVE_RE.test(path) ? { loadDocx: async () => {
+      const r = await window.kiroApi.previewDocxBytes?.(sessionId, path).catch(() => null);
+      if (!r?.ok || !r.base64) return null;
+      const bin = atob(r.base64);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) buf[i] = bin.charCodeAt(i);
+      return buf;
+    } } : {}),
     loadVersionPdf: async (id) => {
       const r = await window.kiroApi.historyRead?.(sessionId, path, id).catch(() => null);
       return r?.ok && r.blob ? deckPdfBytes(r.blob) : null;

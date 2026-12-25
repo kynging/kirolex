@@ -2,7 +2,8 @@
  * **预览栏修订模式的界面零件**（照 Word「审阅 → 修订」）—— PdfView（Word / PPT / PDF）和 PreviewChangeLayer（文本 / Markdown）共用：
  *   - `RevisionBar`：顶部条「累计 M 处改动（未定稿）· 本次 N 处 · ↑ ↓ · 接受 / 拒绝（并移到下一处）· 定稿 · 全部撤销 · 修订列表 · 显示模式 · 图例」；
  *   - `RevisionPanel`：审阅窗格，逐条列出每处改动（种类、页、原文 → 现文、来源、时间），按种类 / 来源筛选，「接受 / 拒绝所有显示的」；
- *   - `RevOldLabel`：常显的红色删除线原文小标签（超长截断，点开看全文 + 接受 / 拒绝）。
+ *   - `RevBalloon`：PPT / PDF 页面右侧批注列里的批注框「已删除：原文」（超长截断，点开看全文 + 接受 / 拒绝）；
+ *   - `useRevHoverPop` / `RevFlowBars`：修订视图（文字流里的 del / ins）悬停时的「✓ 接受 / ↶ 拒绝」小浮层、左边距修订线。
  * 数据都是同一份 `RevItem[]`（revisionModel.ts）—— 页上标记和列表不会对不上。
  */
 import React, { useEffect, useState } from 'react';
@@ -12,9 +13,10 @@ import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
 import { historyWhen } from '../fileHistoryView';
 import {
   filterChanges, nextTargetId, reviewRows, revisionSummary, sourceKey, truncateLabel,
-  type RevDisplay, type RevBalloon, type RevFilter, type RevItem, type RevKind, type RevSource,
+  type RevDisplay, type RevFilter, type RevItem, type RevKind, type RevSource,
 } from '../revisionModel';
 import { getLegendCollapsed, setLegendCollapsed } from '../revisionClient';
+import { revAnchor } from '../revisionFlow';
 
 export interface RevActions {
   accept: (items: RevItem[]) => void;
@@ -60,8 +62,8 @@ export const RevisionBar: React.FC<{
   gonePages?: number;
   display: RevDisplay;
   setDisplay: (m: RevDisplay) => void;
-  balloon?: RevBalloon;
-  setBalloon?: (b: RevBalloon) => void;
+  /** Word 类文件：页面视图（PDF 版式）/ 修订视图（可重排的流式视图，修订插进文字流）。不给 = 没有这个切换 */
+  view?: { mode: 'page' | 'flow'; set: (m: 'page' | 'flow') => void; disabled?: boolean } | null;
   panelOpen: boolean;
   togglePanel: () => void;
   /** 「全部撤销」不可用的原因（基准快照没留住）；null = 可用 */
@@ -73,7 +75,7 @@ export const RevisionBar: React.FC<{
   busyNote?: string | null;
   onHide: () => void;
   className?: string;
-}> = ({ items, pos, current: cur, go, focusId, rejectWhy, actions, name, held, fallbackPages = [], removedPages = 0, recentPages = 0, gonePages = 0, display, setDisplay, balloon, setBalloon, panelOpen, togglePanel, rejectAllWhy, acceptedBefore, compare, busyNote, onHide, className }) => {
+}> = ({ items, pos, current: cur, go, focusId, rejectWhy, actions, name, held, fallbackPages = [], removedPages = 0, recentPages = 0, gonePages = 0, display, setDisplay, view, panelOpen, togglePanel, rejectAllWhy, acceptedBefore, compare, busyNote, onHide, className }) => {
   const t = useT();
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [legendClosed, setLegendClosed] = useState(getLegendCollapsed);
@@ -125,18 +127,18 @@ export const RevisionBar: React.FC<{
         <option value="none">{t('No markup')}</option>
         <option value="original">{t('Original')}</option>
       </select>
-      {balloon && setBalloon && display === 'all' && (
-        <select className="pv-rev-select" value={balloon} title={t('Where to show the original text')} onChange={(e) => setBalloon(e.target.value as RevBalloon)}>
-          <option value="margin">{t('Originals: in balloons')}</option>
-          <option value="inline">{t('Originals: inline')}</option>
+      {view && (
+        <select className="pv-rev-select" value={view.mode} disabled={view.disabled} title={t('Page view keeps the layout; revision view reflows the text and shows the changes in the text, like Word')}
+          onChange={(e) => view.set(e.target.value as 'page' | 'flow')}>
+          <option value="flow">{t('Revision view')}</option>
+          <option value="page">{t('Page view')}</option>
         </select>
       )}
       <button type="button" className="pv-change-btn pv-rev-legend-btn" aria-expanded={!legendClosed} title={t('Legend')}
         onClick={() => { const v = !legendClosed; setLegendClosed(v); setLegendCollapsed(v); }}>{legendClosed ? t('Legend ▸') : t('Legend ▾')}</button>
       {!legendClosed && (
         <span className="pv-rev-legend">
-          <span className="pv-rev-legend-add">{t('Green = added / new text')}</span>
-          <del className="pv-rev-legend-del">{t('Red strikethrough = original text')}</del>
+          <del className="rev-del">{t('Deleted')}</del> <ins className="rev-ins">{t('Inserted')}</ins> | <span className="pv-rev-legend-bar" />{t('Change bar')}
         </span>
       )}
       {compare && <button type="button" className="pv-change-btn" onClick={compare.close}>{t('Close comparison')}</button>}
@@ -197,6 +199,7 @@ export const RevisionPanel: React.FC<{
             <button type="button" className="pv-rev-row-main" onClick={() => onJump(r.id)}>
               <span className="pv-rev-row-kind">{t(KIND_KEY[r.kind])}</span>
               <span className="pv-rev-row-page">{t('page {n}', { n: r.page })}</span>
+              {r.recent && <span className="pv-rev-row-new">{t('Latest')}</span>}
               <span className="pv-rev-row-text">
                 {r.old && <del>{r.old}</del>}
                 {r.old && r.new && ' → '}
@@ -218,33 +221,27 @@ export const RevisionPanel: React.FC<{
 };
 
 /**
- * **常显的原文标签**（删除 / 被替换的原文，红色删除线）：最多一行约 40 字，超出省略；点开（或逐处跳到它时 `open`）看全文 +
- * 接受 / 拒绝。整段删除写「删了一段：开头几个字…」。`compact` = 这一行挤不下，只画「原文 ▸」小按钮。
+ * **页边批注框**（PPT / PDF 和 Word 的页面视图，照 Word「在批注框中显示修订」）：放在页面右侧的批注列里，绝不压在正文上。
+ * 写「已删除：原文」（超长截断，点开看全文 + 接受 / 拒绝）；细虚线由调用方从正文里的删除点连过来。
  */
-export const RevOldLabel: React.FC<{
+export const RevBalloon: React.FC<{
   item: RevItem;
   open: boolean;
   setOpen: (v: boolean) => void;
   actions?: RevActions | null;
-  compact?: boolean;
+  current?: boolean;
   style?: React.CSSProperties;
-  className?: string;
-}> = ({ item, open, setOpen, actions, compact, style, className }) => {
+}> = ({ item, open, setOpen, actions, current, style }) => {
   const t = useT();
-  const para = item.whole && item.kind === 'del';
-  const short = truncateLabel(item.old, para ? 12 : undefined);
+  const short = truncateLabel(item.old, 28);
   return (
-    <span className={`pv-rev-label${item.recent ? ' recent' : ''}${open ? ' open' : ''}${className ? ` ${className}` : ''}`} style={style}
-      onClick={(e) => { e.stopPropagation(); setOpen(!open); }}
-      title={item.kind === 'del' ? t('Deleted here: {text}', { text: item.old }) : t('Was: {text}', { text: item.old })}>
-      {compact ? <span className="pv-rev-label-btn">{t('Original ▸')}</span>
-        : para ? <span>{t('Deleted a paragraph:')} <del>{short.text}</del></span>
-          : <del>{short.text}</del>}
+    <span className={`pv-rev-balloon${item.recent ? ' recent' : ''}${current ? ' current' : ''}${open ? ' open' : ''}`} style={style}
+      data-rev-id={item.id} onClick={(e) => { e.stopPropagation(); setOpen(!open); }} title={item.old}>
+      <span className="pv-rev-balloon-head">{t('Deleted:')}</span> <span className="pv-rev-balloon-text">{short.text}</span>
       {open && (
         <span className="pv-rev-pop" onClick={(e) => e.stopPropagation()}>
-          <span className="pv-del-head">{item.kind === 'del' ? t('Deleted text') : t('Original text')}</span>
-          <del className="pv-rev-pop-old">{item.old}</del>
-          {item.new && <ins className="pv-rev-pop-new">{item.new}</ins>}
+          <del className="rev-del">{item.old}</del>
+          {item.new && <ins className="rev-ins">{item.new}</ins>}
           {actions && (
             <span className="pv-rev-pop-acts">
               <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => { actions.accept([item]); setOpen(false); }}>✓ {t('Accept')}</button>
@@ -256,6 +253,98 @@ export const RevOldLabel: React.FC<{
     </span>
   );
 };
+
+/**
+ * **悬停 / 点中一处修订时的小浮层「✓ 接受 / ↶ 拒绝」**（照 Word 的右键菜单 / 悬停卡片）—— 修订视图（Word / 文本 / Markdown）里
+ * 正文的 `<ins>` / `<del>` 上用：浮层挂到 body、贴在那几个字下面，不常驻（移开 300ms 后收起），不挡别的字。
+ */
+export function useRevHoverPop(container: () => HTMLElement | null, byId: Record<string, RevItem>, actions: RevActions | null): React.ReactNode {
+  const t = useT();
+  const [pop, setPop] = useState<{ id: string; x: number; y: number } | null>(null);
+  const hideTimer = React.useRef<number | null>(null);
+  const cancelHide = () => { if (hideTimer.current) { window.clearTimeout(hideTimer.current); hideTimer.current = null; } };
+  const hideSoon = () => { cancelHide(); hideTimer.current = window.setTimeout(() => setPop(null), 300); };
+  useEffect(() => {
+    const el = container();
+    if (!el || !actions) return;
+    const target = (e: Event) => (e.target as HTMLElement | null)?.closest?.('ins.rev-ins[data-rev-id], del.rev-del[data-rev-id]') as HTMLElement | null;
+    const show = (e: Event) => {
+      const hit = target(e);
+      if (!hit) return;
+      cancelHide();
+      const r = hit.getBoundingClientRect();
+      setPop({ id: hit.dataset.revId!, x: Math.min(r.left, window.innerWidth - 200), y: r.bottom + 2 });
+    };
+    const out = (e: Event) => { if (target(e)) hideSoon(); };
+    el.addEventListener('mouseover', show);
+    el.addEventListener('click', show);
+    el.addEventListener('mouseout', out);
+    return () => { el.removeEventListener('mouseover', show); el.removeEventListener('click', show); el.removeEventListener('mouseout', out); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [container, actions]);
+  const it = pop ? byId[pop.id] : undefined;
+  if (!pop || !it || !actions) return null;
+  return createPortal(
+    <span className="pv-rev-hover" style={{ left: pop.x, top: pop.y }} onMouseEnter={cancelHide} onMouseLeave={hideSoon}>
+      <button type="button" className="pv-change-btn pv-rev-accept" onClick={() => { actions.accept([it]); setPop(null); }}>✓ {t('Accept')}</button>
+      <button type="button" className="pv-change-btn pv-rev-reject" onClick={() => { actions.reject([it]); setPop(null); }}>↶ {t('Reject')}</button>
+    </span>,
+    document.body,
+  );
+}
+
+/** 修订线（左边距的细竖线）：按块量出来的位置；最近一次写入的加粗；点它跳到这一处（简单标记下展开这一段的修订） */
+export interface RevBar { id: string; /** 这条线代表的几处（同一块里的几处；简单标记下藏着的整段删除和它后面那一段共用一条） */ ids: string[]; top: number; height: number; recent: boolean }
+export const RevFlowBars: React.FC<{ bars: RevBar[]; onBar: (id: string, ids: string[]) => void }> = ({ bars, onBar }) => {
+  const t = useT();
+  return (
+    <div className="rev-flow-bars" aria-hidden="false">
+      {bars.map((b) => (
+        <button key={b.id} type="button" className={`rev-bar${b.recent ? ' recent' : ''}`} data-rev-bar={b.id}
+          style={{ top: b.top, height: Math.max(8, b.height) }} title={t('Changed here (click to go to it)')} onClick={() => onBar(b.id, b.ids)} />
+      ))}
+    </div>
+  );
+};
+
+/**
+ * 修订线：每一块一条（同一块里几处只画一条，有「最近一次」的那块加粗）；位置相对 `host`。
+ * 按块**看得见的位置**量（revAnchor）：简单标记下整段删除的块是 display:none（0×0、在顶上），线画在它后面那一段旁边、和那一段共用一条。
+ */
+export function barsFromPlaced(placed: Array<{ id: string; block: Element | null }>, host: Element, recent: (id: string) => boolean): RevBar[] {
+  const top0 = host.getBoundingClientRect().top;
+  const byBlock = new Map<Element, RevBar>();
+  for (const p of placed) {
+    if (!p.block) continue;
+    const at = revAnchor(p.block, host);
+    const r = at.getBoundingClientRect();
+    /* 借后面那一段的位置时只画一小截（删除的地方在那一段的上沿），不顺着整段 / 整张表画下去 */
+    const height = at === p.block ? r.height : Math.min(r.height, 16);
+    const cur = byBlock.get(at);
+    if (cur) { cur.ids.push(p.id); cur.height = Math.max(cur.height, height); if (recent(p.id)) cur.recent = true; continue; }
+    byBlock.set(at, { id: p.id, ids: [p.id], top: r.top - top0, height, recent: recent(p.id) });
+  }
+  return [...byBlock.values()];
+}
+
+/** 简单标记：点修订线展开 / 收起它代表的那几块（藏着的整段删除和后面那一段一起） */
+export function toggleRevBlocks(blocks: Map<string, Element>, ids: string[]): void {
+  const els = [...new Set(ids.map((id) => blocks.get(id)).filter((x): x is Element => !!x))];
+  const open = !els.every((el) => el.classList.contains('rev-open'));
+  for (const el of els) el.classList.toggle('rev-open', open);
+}
+
+/** 跳到一处时那几个字短暂闪一下底色（不留描边） */
+export function flashRevision(host: Element | null, id: string): void {
+  if (!host) return;
+  const els = Array.from(host.querySelectorAll(`[data-rev-id="${CSS.escape(id)}"]`));
+  for (const el of els) {
+    el.classList.remove('rev-flash');
+    void (el as HTMLElement).offsetWidth;
+    el.classList.add('rev-flash');
+    window.setTimeout(() => el.classList.remove('rev-flash'), 1400);
+  }
+}
 
 /** Alt+↑ / Alt+↓（Mac ⌥↑ / ⌥↓）：只在预览栏有焦点时生效 */
 export function useRevisionKeys(host: () => HTMLElement | null, go: (dir: 1 | -1) => void, on: boolean): void {

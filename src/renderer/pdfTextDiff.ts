@@ -354,3 +354,71 @@ export function revisionDraw(
   if (display !== 'all') return { marks: [], labels: [], bars: [] };
   return { marks, labels: marks.filter((m) => !!m.label && hasOld(m.id)), bars: [] };
 }
+
+/* ── PPT / PDF / Word 页面视图：页面右侧的批注列（照 Word「在批注框中显示修订」） ─────────────────────────── */
+
+/** 页面最窄多宽（再窄就把批注列折成页边小气泡） */
+export const PAGE_MIN_W = 240;
+/** 折起来时页边小气泡那一条多宽 */
+export const BUBBLE_W = 22;
+
+/**
+ * 这一格（页 + 批注列）怎么分：有要写进批注框的修订时，页面按比例缩小、让出右侧一栏（占格宽约 30%，150–240px）；
+ * 让出之后页面窄于 `PAGE_MIN_W` 才折成页边小气泡（`bubbles`）。没有批注 = 页面占满（`none`）。
+ */
+export function commentColumn(cellW: number, hasComments: boolean): { mode: 'none' | 'column' | 'bubbles'; pageW: number; colW: number } {
+  if (!hasComments || !(cellW > 0)) return { mode: 'none', pageW: cellW, colW: 0 };
+  const colW = Math.max(150, Math.min(240, Math.round(cellW * 0.3)));
+  if (cellW - colW >= PAGE_MIN_W) return { mode: 'column', pageW: cellW - colW, colW };
+  return { mode: 'bubbles', pageW: Math.max(1, cellW - BUBBLE_W), colW: BUBBLE_W };
+}
+
+/**
+ * 批注框摆在哪：每个框想放在它那处修订所在的高度（删除点的 y），按 y 往下摞、互不重叠、不出页底（`stackBalloons` 的规则）；
+ * 连线从删除点的**真实 x / y** 连到框的左边中点。坐标都是像素（页面左上角为原点；批注列从 `pageW` 开始）。
+ */
+export function layoutComments(
+  labels: Array<{ id: string; x: number; y: number }>, o: { pageW: number; pageH: number; colW: number; h: number; gap?: number },
+): Array<{ id: string; top: number; left: number; width: number; line: { x1: number; y1: number; x2: number; y2: number } }> {
+  const gap = o.gap ?? 4;
+  const order = labels.map((l, i) => ({ ...l, i })).sort((a, b) => a.y - b.y || a.x - b.x);
+  const tops = new Array<number>(labels.length);
+  let edge = -Infinity;
+  for (const l of order) { const top = Math.max(l.y - o.h / 2, edge + gap, 0); tops[l.i] = top; edge = top + o.h; }
+  let limit = o.pageH;
+  for (let k = order.length - 1; k >= 0; k -= 1) {
+    const l = order[k];
+    if (tops[l.i] + o.h > limit) tops[l.i] = Math.max(0, limit - o.h);
+    limit = tops[l.i] - gap;
+  }
+  const left = o.pageW + 6;
+  const width = Math.max(40, o.colW - 18);
+  return labels.map((l, i) => ({ id: l.id, top: tops[i], left, width, line: { x1: l.x, y1: l.y, x2: left, y2: tops[i] + o.h / 2 } }));
+}
+
+/**
+ * **批注列放不下时**：一列最多放 `floor((pageH + gap) / (h + gap))` 个框。放得下就全摆（`layoutComments`，互不重叠）；
+ * 放不下就按 y 留前面 `容量 - 1` 个，最后一格放一个「还有 N 处 ▸」入口（`more`），点开列出剩下的那几处 —— 绝不把框压在一起。
+ */
+export function layoutCommentColumn(
+  labels: Array<{ id: string; x: number; y: number }>, o: { pageW: number; pageH: number; colW: number; h: number; gap?: number },
+): { boxes: ReturnType<typeof layoutComments>; more: { top: number; left: number; width: number; ids: string[] } | null } {
+  const gap = o.gap ?? 4;
+  const cap = Math.max(1, Math.floor((o.pageH + gap) / (o.h + gap)));
+  if (labels.length <= cap) return { boxes: layoutComments(labels, o), more: null };
+  const order = [...labels].sort((a, b) => a.y - b.y || a.x - b.x);
+  const shown = order.slice(0, cap - 1);
+  const rest = order.slice(cap - 1);
+  /* 摆好的那几个只用到最后一格之上；「还有 N 处」占最后一格 */
+  const moreTop = (cap - 1) * (o.h + gap);
+  const boxes = layoutComments(shown, { ...o, pageH: Math.max(o.h, moreTop - gap) });
+  return { boxes, more: { top: moreTop, left: o.pageW + 6, width: Math.max(40, o.colW - 18), ids: rest.map((l) => l.id) } };
+}
+
+/**
+ * 页边小气泡 / 「还有 N 处」列表要不要开着：点它开着（`key`），**或者逐处跳转 / 审阅窗格跳到了它里面的某一处**（`openId` 是那几处之一）——
+ * 跳过去时自动展开那一处的原文。
+ */
+export function commentPopOpen(openId: string | null, key: string, ids: string[]): boolean {
+  return !!openId && (openId === key || ids.includes(openId));
+}

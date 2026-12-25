@@ -500,6 +500,9 @@ declare global {
       /** PDF 的字节（base64）—— 渲染层取不到 `file://`。 */
       previewPdfBytes?: (sessionId: string | null | undefined, pdfPath: string)
         => Promise<{ ok: boolean; base64?: string; bytes?: number; why?: string }>;
+      /** 修订视图要的 docx 字节（Word 类文件）。 */
+      previewDocxBytes?: (sessionId: string | null | undefined, filePath: string)
+        => Promise<{ ok: boolean; base64?: string; bytes?: number; why?: string }>;
       /** 改**一页**的演讲者备注（只动那一页的 XML part）—— 写前备份，返回重抽的全部备注。 */
       /** `expect`：这条意见是对着哪一份讲稿提的 —— 盘上这一页已经不是它就不写（`conflict`） */
       deckWriteNote?: (sessionId: string | null | undefined, filePath: string, page: number, text: string, expect?: string)
