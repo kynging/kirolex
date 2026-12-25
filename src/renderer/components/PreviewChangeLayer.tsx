@@ -99,7 +99,9 @@ export const PreviewChangeLayer: React.FC<{
   const [held, setHeld] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [note, setNote] = useState<string | null>(null);
-  const [display, setDisplayState] = useState<RevDisplay>(() => getDisplay(path));
+  const [display, setDisplayState] = useState<RevDisplay>(() => getDisplay(sessionId, path));
+  /* 显示模式按（会话, 文件）记住：换了会话 / 文件就读那一份的 */
+  useEffect(() => { setDisplayState(getDisplay(sessionId, path)); }, [sessionId, path]);
   const [jumpGen, setJumpGen] = useState(0);
   const lastSeqRef = useRef<{ tabId: string; seq: number } | null>(null);
   const lastInputRef = useRef(0);
@@ -395,7 +397,7 @@ export const PreviewChangeLayer: React.FC<{
     } else if (i !== idx) setIdx(i);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marks]);
-  const setDisplay = (m: RevDisplay) => { setDisplayState(m); saveDisplay(path, m); };
+  const setDisplay = (m: RevDisplay) => { setDisplayState(m); saveDisplay(sessionId, path, m); };
 
   /** 写回文件（拒绝 / 拒绝所有修订）：KiroLex 直接写（不经模型，写前备份、写入前核对盘上还是这一版） */
   const writeBack = async (next: string): Promise<string | null> => {

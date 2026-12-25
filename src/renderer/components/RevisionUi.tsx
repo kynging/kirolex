@@ -6,7 +6,7 @@
  *   - `useRevHoverPop` / `RevFlowBars`：修订视图（文字流里的 del / ins）悬停时的「✓ 接受 / ↶ 拒绝」小浮层、左边距修订线。
  * 数据都是同一份 `RevItem[]`（revisionModel.ts）—— 页上标记和列表不会对不上。
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../hooks/useLang';
 import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
@@ -96,8 +96,89 @@ export const RevisionBar: React.FC<{
     destructive: true,
     onConfirm: actions.rejectAll,
   });
-  return (
-    <div className={`pv-change-bar pv-rev-bar${className ? ` ${className}` : ''}`} role="status">
+  /*
+    **「修订 | 最终效果」**（照 Word「审阅 → 显示以供审阅」）：修订 = 所有标记（简单标记也算修订这一边），最终效果 = 无标记；
+    简单标记 / 原始版本在旁边的「▾」里（Word 的完整下拉）。最终效果下条上只留切换、「N 处修订已隐藏」和 ⋯（接受 / 拒绝不显示）。
+  */
+  const final = display === 'none';
+  const review = display === 'all' || display === 'simple';
+  const barRef = useRef<HTMLDivElement | null>(null);
+  /* Alt+Shift+M（Mac ⌥⇧M）：修订 ↔ 最终效果。只在这个预览栏有焦点时生效（同 Alt+↑ / ↓） */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!isToggleMarkupKey(e)) return;
+      const bar = barRef.current;
+      const panel = bar?.closest('.workspace-file-panel') || bar?.parentElement;
+      const active = document.activeElement;
+      if (!panel || !active || !panel.contains(active)) return;
+      e.preventDefault();
+      setDisplay(display === 'none' ? 'all' : 'none');
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [display, setDisplay]);
+  /*
+    **窄了不换行**：整条排一行；排不下（scrollWidth > clientWidth）就收起来 —— ↑ ↓ / 接受 / 拒绝留着，其余进「⋯」；
+    记下平铺时要多宽，宽度又够了再平铺回去。
+  */
+  const [compact, setCompact] = useState(false);
+  const fullW = useRef(0);
+  useLayoutEffect(() => {
+    const el = barRef.current;
+    if (!el) return;
+    const check = () => {
+      if (!compact) {
+        if (el.scrollWidth > el.clientWidth + 1) { fullW.current = el.scrollWidth; setCompact(true); }
+      } else if (el.clientWidth >= fullW.current) setCompact(false);
+    };
+    check();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+  const legendBtn = (
+    <button key="legend" type="button" className="pv-change-btn pv-rev-legend-btn" aria-expanded={!legendClosed} title={t('Legend')}
+      onClick={() => { const v = !legendClosed; setLegendClosed(v); setLegendCollapsed(v); }}>{legendClosed ? t('Legend ▸') : t('Legend ▾')}</button>
+  );
+  const legend = !legendClosed && (
+    <span key="legend-body" className="pv-rev-legend">
+      <del className="rev-del">{t('Deleted')}</del> <ins className="rev-ins">{t('Inserted')}</ins> | <span className="pv-rev-legend-bar" />{t('Change bar')}
+    </span>
+  );
+  /* 宽度够时平铺、窄了 / 最终效果下进「⋯」的那几个 */
+  const extras = (
+    <>
+      {!readOnly && !final && (
+        <>
+          <button type="button" className="pv-change-btn" disabled={!cur} title={t('Accept and move to next')} onClick={() => { if (cur) { const next = nextTargetId(items.map((x) => x.id), cur.id); actions.accept([cur]); focusId(next); } }}>✓→</button>
+          <button type="button" className="pv-change-btn" disabled={!cur || !!rejectWhy} title={rejectWhy || t('Reject and move to next')} onClick={() => { if (cur) { const next = nextTargetId(items.map((x) => x.id), cur.id); actions.reject([cur]); focusId(next); } }}>↶→</button>
+        </>
+      )}
+      {!readOnly && (
+        <>
+          <button type="button" className="pv-change-btn pv-rev-final" disabled={!total} title={t('Accept all changes: the current version becomes the new baseline and all marks are cleared')} onClick={askFinalize}>{t('Finalize')}</button>
+          <button type="button" className="pv-change-btn" disabled={!total || !!rejectAllWhy} title={rejectAllWhy || t('Reject all changes: overwrite the file with the baseline snapshot (the current content is kept in 🕘 History first)')} onClick={askRejectAll}>{t('Reject all')}</button>
+        </>
+      )}
+      <button type="button" className={`pv-change-btn${panelOpen ? ' on' : ''}`} aria-pressed={panelOpen} title={t('List every change (type, page, original → new, source)')} onClick={togglePanel}>{t('Changes list')}</button>
+      {view && !final && (
+        <select className="pv-rev-select" value={view.mode} disabled={view.disabled} title={t('Page view keeps the layout; revision view reflows the text and shows the changes in the text, like Word')}
+          onChange={(e) => view.set(e.target.value as 'page' | 'flow')}>
+          <option value="flow">{t('Revision view')}</option>
+          <option value="page">{t('Page view')}</option>
+        </select>
+      )}
+      {!final && legendBtn}
+      {!final && legend}
+      {compare && <button type="button" className="pv-change-btn" onClick={compare.close}>{t('Close comparison')}</button>}
+    </>
+  );
+  /* 计数那一段：条上一份；收起来时「⋯」里第一行再放一份（窄到说明文字缩没了也看得到） */
+  const info = final ? (
+    <span className="pv-rev-info"><span className="pv-change-text">{t('{n} changes hidden', { n: total })}</span></span>
+  ) : (
+    <span className="pv-rev-info">
       {compare ? (
         <span className="pv-change-text">{t('Comparing with the version from {when}', { when: compare.when })}: {t('{n} differences', { n: sum.total })}</span>
       ) : (
@@ -108,45 +189,86 @@ export const RevisionBar: React.FC<{
       {pos.i >= 0 && pos.n > 1 && <span className="pv-change-pos">{pos.i + 1}/{pos.n}</span>}
       {removedPages > 0 && <span className="pv-change-held">{t('{n} pages fewer', { n: removedPages })}</span>}
       {held && <span className="pv-change-held">{t('You were reading, so the view did not jump')}</span>}
-      <button type="button" className="pv-change-btn" title={t('Previous change (Alt+↑)')} onClick={() => go(-1)} disabled={!pos.n}>↑</button>
-      <button type="button" className="pv-change-btn" title={t('Next change (Alt+↓)')} onClick={() => go(1)} disabled={!pos.n}>↓</button>
-      {!readOnly && (
+    </span>
+  );
+  const hideBtn = <button type="button" className="pv-change-btn" title={t('Hide this bar (the marks stay)')} onClick={onHide}>✕</button>;
+  return (
+    <div ref={barRef} className={`pv-change-bar pv-rev-bar${compact ? ' compact' : ''}${final ? ' final' : ''}${className ? ` ${className}` : ''}`} role="status">
+      <span className="pv-rev-seg" role="group" aria-label={t('Display for review')}>
+        <button type="button" className={`pv-rev-seg-btn${review ? ' on' : ''}`} aria-pressed={review} title={t('Show tracked changes (Alt+Shift+M / ⌥⇧M switches)')} onClick={() => setDisplay('all')}>{t('Markup')}</button>
+        <button type="button" className={`pv-rev-seg-btn${final ? ' on' : ''}`} aria-pressed={final} title={t('Show the final version with no marks (Alt+Shift+M / ⌥⇧M switches)')} onClick={() => setDisplay('none')}>{t('Final')}</button>
+      </span>
+      {/* ▾：完整的显示方式（简单标记、原始版本也在这里） */}
+      <select className="pv-rev-select pv-rev-modes" value={display} title={t('Display for review')} aria-label={t('Display for review')} onChange={(e) => setDisplay(e.target.value as RevDisplay)}>
+        <option value="all">{t('All markup')}</option>
+        <option value="simple">{t('Simple markup')}</option>
+        <option value="none">{t('Final (no markup)')}</option>
+        <option value="original">{t('Original')}</option>
+      </select>
+      {info}
+      {!final && (
+        <>
+          <button type="button" className="pv-change-btn" title={t('Previous change (Alt+↑)')} onClick={() => go(-1)} disabled={!pos.n}>↑</button>
+          <button type="button" className="pv-change-btn" title={t('Next change (Alt+↓)')} onClick={() => go(1)} disabled={!pos.n}>↓</button>
+        </>
+      )}
+      {!readOnly && !final && (
         <>
           <button type="button" className="pv-change-btn pv-rev-accept" disabled={!cur} title={t('Accept this change (keep it; only its mark goes away)')} onClick={() => cur && actions.accept([cur])}>✓ {t('Accept')}</button>
           <button type="button" className="pv-change-btn pv-rev-reject" disabled={!cur || !!rejectWhy} title={rejectWhy || t('Reject this change (change it back to the original)')} onClick={() => cur && actions.reject([cur])}>↶ {t('Reject')}</button>
-          <button type="button" className="pv-change-btn" disabled={!cur} title={t('Accept and move to next')} onClick={() => { if (cur) { const next = nextTargetId(items.map((x) => x.id), cur.id); actions.accept([cur]); focusId(next); } }}>✓→</button>
-          <button type="button" className="pv-change-btn" disabled={!cur || !!rejectWhy} title={rejectWhy || t('Reject and move to next')} onClick={() => { if (cur) { const next = nextTargetId(items.map((x) => x.id), cur.id); actions.reject([cur]); focusId(next); } }}>↶→</button>
-          <button type="button" className="pv-change-btn pv-rev-final" disabled={!total} title={t('Accept all changes: the current version becomes the new baseline and all marks are cleared')} onClick={askFinalize}>{t('Finalize')}</button>
-          <button type="button" className="pv-change-btn" disabled={!total || !!rejectAllWhy} title={rejectAllWhy || t('Reject all changes: overwrite the file with the baseline snapshot (the current content is kept in 🕘 History first)')} onClick={askRejectAll}>{t('Reject all')}</button>
         </>
       )}
-      <button type="button" className={`pv-change-btn${panelOpen ? ' on' : ''}`} aria-pressed={panelOpen} title={t('List every change (type, page, original → new, source)')} onClick={togglePanel}>{t('Changes list')}</button>
-      <select className="pv-rev-select" value={display} title={t('Display for review')} onChange={(e) => setDisplay(e.target.value as RevDisplay)}>
-        <option value="all">{t('All markup')}</option>
-        <option value="simple">{t('Simple markup')}</option>
-        <option value="none">{t('No markup')}</option>
-        <option value="original">{t('Original')}</option>
-      </select>
-      {view && (
-        <select className="pv-rev-select" value={view.mode} disabled={view.disabled} title={t('Page view keeps the layout; revision view reflows the text and shows the changes in the text, like Word')}
-          onChange={(e) => view.set(e.target.value as 'page' | 'flow')}>
-          <option value="flow">{t('Revision view')}</option>
-          <option value="page">{t('Page view')}</option>
-        </select>
-      )}
-      <button type="button" className="pv-change-btn pv-rev-legend-btn" aria-expanded={!legendClosed} title={t('Legend')}
-        onClick={() => { const v = !legendClosed; setLegendClosed(v); setLegendCollapsed(v); }}>{legendClosed ? t('Legend ▸') : t('Legend ▾')}</button>
-      {!legendClosed && (
-        <span className="pv-rev-legend">
-          <del className="rev-del">{t('Deleted')}</del> <ins className="rev-ins">{t('Inserted')}</ins> | <span className="pv-rev-legend-bar" />{t('Change bar')}
-        </span>
-      )}
-      {compare && <button type="button" className="pv-change-btn" onClick={compare.close}>{t('Close comparison')}</button>}
-      {busyNote && <span className="pv-change-held pv-rev-note">{busyNote}</span>}
-      <button type="button" className="pv-change-btn" title={t('Hide this bar (the marks stay)')} onClick={onHide}>✕</button>
+      {compact || final ? <RevBarMenu>{compact && !final && <span className="pv-rev-menu-info">{info}</span>}{extras}{final && hideBtn}</RevBarMenu> : extras}
+      {busyNote && !final && <span className="pv-change-held pv-rev-note">{busyNote}</span>}
+      {!final && hideBtn}
       {/* 确认框挂到 body 上：顶部条在预览栏里，预览栏的层级会让折叠箭头压在框上 */}
       {createPortal(<ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />, document.body)}
     </div>
+  );
+};
+
+/** Alt+Shift+M（Mac ⌥⇧M，Option 会把 key 变成别的字，所以按 code 认） */
+export function isToggleMarkupKey(e: Pick<KeyboardEvent, 'altKey' | 'shiftKey' | 'ctrlKey' | 'metaKey' | 'code'>): boolean {
+  return e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyM';
+}
+
+/**
+ * 修订条的「⋯」：收起来的按钮竖着列在一个浮层里。浮层挂到 body 上（修订条本身 overflow: hidden，挂在里面会被裁掉），
+ * 按「⋯」的位置摆在它下面、右对齐；点了里面的按钮、点外面、按 Esc 都关上。
+ */
+const RevBarMenu: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const t = useT();
+  const [at, setAt] = useState<{ top: number; right: number } | null>(null);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!at) return;
+    const away = (e: Event) => {
+      const n = e.target as Node | null;
+      if (n && (popRef.current?.contains(n) || btnRef.current?.contains(n))) return;
+      setAt(null);
+    };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setAt(null); };
+    document.addEventListener('pointerdown', away, true);
+    document.addEventListener('keydown', esc);
+    return () => { document.removeEventListener('pointerdown', away, true); document.removeEventListener('keydown', esc); };
+  }, [at]);
+  const toggle = () => {
+    if (at) { setAt(null); return; }
+    const r = btnRef.current!.getBoundingClientRect();
+    setAt({ top: r.bottom + 3, right: Math.max(4, window.innerWidth - r.right) });
+  };
+  return (
+    <>
+      <button ref={btnRef} type="button" className={`pv-change-btn pv-rev-more-btn${at ? ' on' : ''}`} aria-haspopup="menu" aria-expanded={!!at} title={t('More actions')} onClick={toggle}>⋯</button>
+      {at && createPortal(
+        <div ref={popRef} className="pv-rev-menu" role="menu" style={{ top: at.top, right: at.right }}
+          onClick={(e) => { if ((e.target as HTMLElement).closest('button')) setAt(null); }}>
+          {children}
+        </div>,
+        document.body,
+      )}
+    </>
   );
 };
 

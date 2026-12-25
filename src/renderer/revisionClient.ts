@@ -255,19 +255,20 @@ export function pendingKey(sid: string | null | undefined, path: string): string
   return keyOf(sid, path);
 }
 
-/* ── 偏好：显示模式（按文件）/ 批注框（全局）/ 图例收起（全局） ─────────────────────────── */
+/* ── 偏好：显示模式（按（会话, 文件）；没选过 = 所有标记，有未定稿修订的文件第一次打开就是「修订」）/ 批注框（全局）/ 图例收起（全局） ─────────────────────────── */
 
 const DISPLAY_KEY = 'kirolex-rev-display';
 const BALLOON_KEY = 'kirolex-rev-balloon';
 const LEGEND_KEY = 'kirolex-rev-legend-collapsed';
 const readJson = (k: string): Record<string, string> => { try { return JSON.parse(uiGet(k) || '{}') || {}; } catch { return {}; } };
 
-export function getDisplay(path: string): RevDisplay {
-  return normalizeDisplay(readJson(DISPLAY_KEY)[path]);
+export function getDisplay(sid: string | null | undefined, path: string): RevDisplay {
+  return normalizeDisplay(readJson(DISPLAY_KEY)[keyOf(sid, path)]);
 }
-export function setDisplay(path: string, mode: RevDisplay): void {
+export function setDisplay(sid: string | null | undefined, path: string, mode: RevDisplay): void {
   const all = readJson(DISPLAY_KEY);
-  if (mode === 'all') delete all[path]; else all[path] = mode;
+  const k = keyOf(sid, path);
+  if (mode === 'all') delete all[k]; else all[k] = mode;
   uiSet(DISPLAY_KEY, JSON.stringify(all));
   emit();
 }

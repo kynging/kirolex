@@ -11939,7 +11939,41 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
   不要底色、不要圆角框、不要描边；有改动的段落左边距一条修订线（最近一次写入的那几处加粗）。没有任何盖在正文上的东西：
   Word / 文本 / Markdown 的修订插进文字流；PPT / PDF（不能重排）的原文写进页面右侧的批注列。
 */
-.pv-rev-bar { flex-wrap: wrap; row-gap: 3px; }
+/*
+  修订条**排一行、不换行**：排不下时 RevisionBar 收成 compact（↑ ↓ / 接受 / 拒绝留着，其余进「⋯」），说明文字可以缩成省略号；
+  最左边的「修订 | 最终效果」两段切换永远在。修订条在预览栏顶上那一行（pv-change-slot）时独占一整行。
+*/
+.pv-rev-bar { flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
+.pv-rev-bar > * { flex: none; }
+.pv-change-slot:has(> .pv-rev-bar) { flex: 1 0 100%; margin-left: 0; }
+.pv-change-slot > .pv-rev-bar { flex: 1 1 auto; }
+.pv-rev-info { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.pv-rev-bar.compact > .pv-rev-info, .pv-rev-bar.final > .pv-rev-info { flex: 0 1 auto; overflow: hidden; }
+.pv-rev-bar.compact .pv-rev-info > *, .pv-rev-bar.final .pv-rev-info > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pv-rev-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+.pv-rev-seg-btn {
+  font: inherit; font-size: 11px; line-height: 1; padding: 3px 8px; border: 0; cursor: pointer;
+  background: var(--bg-secondary); color: var(--text-secondary);
+}
+.pv-rev-seg-btn + .pv-rev-seg-btn { border-left: 1px solid var(--border); }
+.pv-rev-seg-btn:hover:not(.on) { color: var(--accent); }
+.pv-rev-seg-btn.on { background: var(--accent); color: var(--bg-primary); font-weight: 600; cursor: default; }
+/* 「▾」：完整的显示方式下拉（原生 select，弹出的列表不会被修订条裁掉）；收起来时只露一个箭头 */
+.pv-rev-select.pv-rev-modes {
+  width: 20px; padding: 1px 0; appearance: none; -webkit-appearance: none; text-align: center; color: transparent;
+  background: var(--bg-secondary) no-repeat center / 8px 5px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 5'%3E%3Cpath d='M0 0h8L4 5z' fill='%23888'/%3E%3C/svg%3E");
+}
+.pv-rev-select.pv-rev-modes option { color: var(--text-primary); background: var(--bg-primary); }
+.pv-rev-menu {
+  position: fixed; z-index: 1000; display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 6px; min-width: 120px;
+  font-size: 11px; color: var(--text-secondary); white-space: nowrap;
+  background: var(--bg-primary); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+}
+.pv-rev-menu > .pv-change-btn { text-align: left; padding: 4px 8px; }
+.pv-rev-menu > .pv-rev-legend { padding: 2px 4px; }
+.pv-rev-menu-info { padding: 2px 4px 6px; border-bottom: 1px solid var(--border); }
+.pv-rev-menu-info > .pv-rev-info { flex-wrap: wrap; max-width: 240px; white-space: normal; }
 .pv-rev-recent { color: var(--rev-color); font-weight: 600; white-space: nowrap; }
 .pv-rev-select {
   font: inherit; font-size: 11px; padding: 1px 2px; border-radius: 4px; cursor: pointer;

@@ -817,7 +817,9 @@ export const PdfView: React.FC<{
   const [panelOpen, setPanelOpen] = useState(false);
   /** 展开着全文的那一处原文标签（逐处跳到删除 / 修改处时自动展开） */
   const [openId, setOpenId] = useState<string | null>(null);
-  const [display, setDisplayState] = useState<RevDisplay>(() => (revision ? getDisplay(revision.path) : 'all'));
+  const [display, setDisplayState] = useState<RevDisplay>(() => (revision ? getDisplay(revision.sessionId, revision.path) : 'all'));
+  /* 显示模式按（会话, 文件）记住：换了会话 / 文件就读那一份的 */
+  useEffect(() => { if (revision) setDisplayState(getDisplay(revision.sessionId, revision.path)); }, [revision?.sessionId, revision?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Word 类文件：用户选的视图（null = 自动：有未定稿修订就修订视图，否则页面视图）；修订视图渲染不了时的原因 */
   const [viewPref, setViewPref] = useState<'page' | 'flow' | null>(null);
   /** 整份文档每一页的文字（和文字层同一个口径）—— 修订视图里选字时按它找回位置 */
@@ -1124,7 +1126,7 @@ export const PdfView: React.FC<{
   }, [revView]);
   const setDisplay = (m: RevDisplay) => {
     setDisplayState(m);
-    if (revision) saveDisplay(revision.path, m);
+    if (revision) saveDisplay(revision.sessionId, revision.path, m);
   };
   /** 接受 / 拒绝 / 定稿 / 拒绝所有修订 —— 比较版本时是只读的（不给操作） */
   const actions: RevActions = {

@@ -52,7 +52,8 @@ describe('简单标记：跳到文档后部的纯删除', async () => {
     onWorkspaceFileChanged: () => () => {},
     openExternal: async () => {},
   };
-  (win as any).kiroUiState = { initial: { 'kirolex-rev-display': JSON.stringify({ [file]: 'simple' }) }, set: () => {} };
+  /* 显示模式按（会话, 文件）记：键是「会话\n路径」 */
+  (win as any).kiroUiState = { initial: { 'kirolex-rev-display': JSON.stringify({ [`s1\n${file}`]: 'simple' }) }, set: () => {} };
   const g = globalThis as any;
   for (const key of ['window', 'document', 'navigator', 'location', 'localStorage', 'HTMLElement', 'Element', 'Node', 'Text', 'Event', 'KeyboardEvent', 'MouseEvent', 'FocusEvent', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver', 'ResizeObserver', 'matchMedia', 'NodeFilter']) {
     const value = key === 'window' ? win : (win as any)[key];
