@@ -193,9 +193,10 @@ describe('跨电脑同步', () => {
   test('合并 / 恢复时 outputs.json 取并集，不整份覆盖', () => {
     const at = MAIN.indexOf('async function mergeBucketSession(');
     assert.match(MAIN.slice(at, at + 6000), /await mergeBucketOutputs\(creds, prefix, sessionId, sdir, round\);/);
-    assert.match(MAIN, /const both = mergeOutputs\(mine, parseOutputs\(ob\.toString\('utf-8'\)\)\);/);
+    /* 取并集；第 18 轮起合完去掉会话路径以外的条目 */
+    assert.match(MAIN, /const both = mergeOutputs\(mine, parseOutputs\(ob\.toString\('utf-8'\)\), outputsCtxFor\(sessionId\)\);/);
     const restore = MAIN.indexOf("ipcMain.handle('s3:restore'");
     assert.match(MAIN.slice(restore, restore + 6000), /if \(existed && abs === path\.join\(localDir, OUTPUTS_FILE\)\) \{ restoreMergeOutputs\(localDir, body\); restored \+= 1; continue; \}/);
-    assert.match(MAIN, /writeOutputs\(localDir, mergeOutputs\(readOutputs\(localDir\), parseOutputs\(body\.toString\('utf-8'\)\)\)\);/);
+    assert.match(MAIN, /writeOutputs\(localDir, mergeOutputs\(readOutputs\(localDir\), parseOutputs\(body\.toString\('utf-8'\)\), outputsCtxFor\(path\.basename\(localDir\)\)\)\);/);
   });
 });

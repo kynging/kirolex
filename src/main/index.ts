@@ -99,7 +99,7 @@ import {
 import { envsDirFor, remoteEnvsDir, envRuleText, envTrashDirFor, scanEnvFiles, moveEnvEntries, queueRemoteEnvTrash, flushRemoteEnvTrash, listEnvEntries, pickMoveRels } from './envFiles';
 import { HISTORY_DIR, sessionFileOf, snapshotFile, recordCurrentVersions, snapshotFileAsync, listVersions, findVersion, currentHashFor, restoreVersion, pruneAllHistory, waitForRecording, ViewerHistory, pinVersion, versionByHash, hashFileAsync, type HistoryReason, type SessionFile } from './fileHistory';
 import { REVISIONS_DIR, takeBaseSnapshot, emptyWriteRefused, pinHolder, readRecord as readRevision, writeRecord as writeRevision, normalizeRecord as normalizeRevision, pinPlan as revisionPinPlan, afterRejectAll as revisionAfterRejectAll, pendingCounts as revisionPendingCounts } from './revisionStore';
-import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, dismissOutputs, purgeDismissed, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
+import { OUTPUTS_FILE, readOutputs, writeOutputs, parseOutputs, mergeOutputs, recordWrite, markOutput, markOutputKey, outputRows, dismissOutputs, purgeDismissed, inSessionPath, pruneOutsideSession, writtenPaths, outputsFromTranscript, relInFiles, parseMarkArgs, outputsNote, editInPlaceNote, type OutputsCtx, type OutputsDoc } from './sessionOutputs';
 import { AgentProfile, DEFAULT_MODEL, MODEL_FALLBACK_ORDER, deriveProjectId, canAssignProjectId, keepRecordPlacement, sessionCwd, resolveRemoteWorkdir, remoteHomeDir, type ExecutorBins, type RemoteTarget } from './config';
 import * as loopVerify from './loopVerify';
 import * as eventLog from './eventLog';
@@ -7998,10 +7998,17 @@ const sessionMcpTools = {
 */
 /** 恢复（s3:restore）时本机已有这条会话：outputs.json 和桶里那份合并（两边的产出和标记都留着） */
 function restoreMergeOutputs(localDir: string, body: Buffer): void {
-  writeOutputs(localDir, mergeOutputs(readOutputs(localDir), parseOutputs(body.toString('utf-8'))));
+  writeOutputs(localDir, mergeOutputs(readOutputs(localDir), parseOutputs(body.toString('utf-8')), outputsCtxFor(path.basename(localDir))));
 }
 function outputsCtxFor(sessionId: string): OutputsCtx {
-  return { filesDir: path.join(sessionsBaseDir, sessionId, SESSION_FILES_DIR), kirolexHome: KIROLEX_HOME };
+  const filesDir = path.join(sessionsBaseDir, sessionId, SESSION_FILES_DIR);
+  /* 会话另选了本机工作目录（record.localDir 不是 files/）：那里面的文件也算会话自己的 */
+  let workDir: string | undefined;
+  try {
+    const ld = store.readRecord(sessionId)?.localDir;
+    if (typeof ld === 'string' && ld && path.resolve(ld) !== path.resolve(filesDir)) workDir = ld;
+  } catch { /* 读不到记录就只认 files/ */ }
+  return { filesDir, kirolexHome: KIROLEX_HOME, ...(workDir ? { workDir } : {}) };
 }
 /** 会话目录（不在 = 删了 / 还没建：不写，免得把删掉的会话建回来） */
 function outputsDirOf(sessionId: string): string | null {
@@ -8067,6 +8074,8 @@ const outputsMcpTools = {
     const abs = path.isAbsolute(a.path) ? path.resolve(a.path) : path.resolve(workdir || ctx.filesDir, a.path);
     if (!fs.existsSync(abs)) return { text: `没有这个文件：${abs}（先写好再标）`, isError: true };
     if (relInFiles(abs, KIROLEX_HOME) && !relInFiles(abs, ctx.filesDir)) return { text: `${abs} 是 KiroLex 自己的文件，不收进产出列表`, isError: true };
+    /* 只收会话自己路径里的：复制到 ~/Downloads 等处的副本明确报错，不静默成功 */
+    if (!inSessionPath(abs, ctx)) return { text: `没有标：${abs} 不在这条会话的路径里。只有本会话 files/（或会话工作目录）里的文件能标为产出；复制到别处的副本不用标，请标 files/ 里的原件。`, isError: true };
     const ok = updateOutputs(sid, (doc) => markOutput(doc, 'model', abs, { key: a.key, at: Date.now(), ...(a.note ? { note: a.note } : {}) }, ctx, usageSelfId()));
     logger.info('outputs', `outputs_mark sessionId=${sid} key=${a.key} ${abs}${ok ? '' : ' (没变)'}`);
     return { text: a.key
@@ -9395,7 +9404,8 @@ async function mergeBucketOutputs(creds: S3Creds, prefix: string | undefined, se
     const ob = await getObjectIfExists(creds, keyFor(prefix, path.join('sessions', sessionId, OUTPUTS_FILE)));
     if (!ob || round?.abandoned || sessionDeleted(sessionId) || !fs.existsSync(sdir)) return;
     const mine = readOutputs(sdir);
-    const both = mergeOutputs(mine, parseOutputs(ob.toString('utf-8')));
+    /* 合完去掉会话路径以外的条目：别的电脑上的旧版本传来的外部条目不复活 */
+    const both = mergeOutputs(mine, parseOutputs(ob.toString('utf-8')), outputsCtxFor(sessionId));
     if (JSON.stringify(both) === JSON.stringify(mine)) return;
     writeOutputs(sdir, both);
     mainWindow?.webContents.send('outputs:changed', { sessionId });
@@ -24110,8 +24120,8 @@ ${hint}` : ''}` };
     const dir = outputsDirOf(sessionId);
     if (!dir) return { rows: [], shown: 0, hidden: 0 };
     if (!readOutputs(dir).scanned) await backfillOutputs(sessionId);
-    /* 「清空已删除」的墓碑超过 30 天：连条目一起真删掉（没有过期的就不写盘） */
-    updateOutputs(sessionId, (doc) => purgeDismissed(doc, Date.now()));
+    /* 「清空已删除」的墓碑超过 30 天：连条目一起真删掉；会话路径以外的旧条目顺手删掉（只改记录，不碰文件；都没有就不写盘） */
+    updateOutputs(sessionId, (doc) => pruneOutsideSession(purgeDismissed(doc, Date.now()), outputsCtxFor(sessionId)));
     return outputRows(readOutputs(dir), outputsViewCtx(sessionId));
   });
   /*

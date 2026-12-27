@@ -89,7 +89,8 @@ describe('接线（源码）', () => {
     assert.match(seg, /\.rows\.filter\(\(r\) => r\.state === 'deleted'\)\.map\(\(r\) => r\.key\)/);
     assert.match(seg, /dismissOutputs\(doc, keys, Date\.now\(\)\)/);
     assert.doesNotMatch(seg, /unlink|rmSync|file-history/, '不碰文件、不碰历史版本');
-    assert.match(MAIN, /updateOutputs\(sessionId, \(doc\) => purgeDismissed\(doc, Date\.now\(\)\)\);/);
+    /* 列表时清过期墓碑（第 18 轮起同一处还顺手删掉会话路径以外的条目） */
+    assert.match(MAIN, /updateOutputs\(sessionId, \(doc\) => pruneOutsideSession\(purgeDismissed\(doc, Date\.now\(\)\), outputsCtxFor\(sessionId\)\)\);/);
   });
   test('浮层顶上：有「已删除」才显示「清空已删除（N）」，点了不弹确认；清完马上重取列表', () => {
     assert.match(POP, /const deleted = deletedCount\(list\);/);

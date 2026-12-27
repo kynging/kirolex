@@ -60,6 +60,8 @@ export interface OutputsCtx {
   filesDir: string;
   /** `~/.kirolex` —— 里面除了这条会话的 files/ 都是 KiroLex 自己的东西，不收 */
   kirolexHome?: string;
+  /** 会话另选的本机工作目录（record.localDir，和 files/ 不同时才给）—— 这里面的文件也算会话自己的 */
+  workDir?: string;
 }
 
 const MAX_CALL_IDS = 20;
@@ -91,6 +93,49 @@ function within(abs: string, dir: string): string | null {
 export function relInFiles(abs: string, filesDir: string): string | null {
   const rel = within(abs, filesDir);
   return rel ? rel : null;
+}
+
+/**
+ * 规范化一个路径再比：先按字面消掉 `..` / `.`（path.resolve），再把**最近一个存在的上级**换成真实路径（跟着符号链接走），
+ * 剩下还不存在的那几段原样接回去 —— 已经删掉的文件也能比，`files/../x`、指到别处的符号链接都绕不过去。
+ */
+export function canonPath(p: string): string {
+  const abs = path.resolve(String(p || ''));
+  const rest: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(cur);
+      return rest.length ? path.join(real, ...rest.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * **会话自己的路径**：这台电脑上这条会话的 files/，以及会话另选的本机工作目录（`workDir`）里的文件 ——「以后确保只有在会话自己路径下的
+ * 东西才算生成物」（2026-12-27）。复制到 ~/Downloads、~/Desktop、/tmp、~/work、别的会话目录、远程机器路径的一律不算。
+ * 两边都先 `canonPath` 再用 `within` 比（Windows 不分大小写）；目录本身不算（得是里面的文件）。
+ */
+export function inSessionPath(abs: string, ctx: OutputsCtx): boolean {
+  if (!abs) return false;
+  const a = canonPath(abs);
+  for (const dir of [ctx.filesDir, ctx.workDir]) {
+    if (!dir) continue;
+    const rel = within(a, canonPath(dir));
+    if (rel) return true;
+  }
+  return false;
+}
+
+/** 会话路径以外的条目整条去掉（加载时 / 合并时；只改记录，不碰文件）。没有就回原对象 */
+export function pruneOutsideSession(doc: OutputsDoc, ctx: OutputsCtx): OutputsDoc {
+  const entries = doc.entries.filter((e) => inSessionPath(resolveOutputPath(e, ctx.filesDir), ctx));
+  return entries.length === doc.entries.length ? doc : { ...doc, entries };
 }
 
 /** KiroLex 自己的目录（`~/.kirolex` 里、这条会话 files/ 以外）：记忆、环境目录、别的会话…… */
@@ -158,7 +203,8 @@ function findIndex(doc: OutputsDoc, key: string): number {
  * KiroLex 自己目录里的不记。
  */
 export function recordWrite(doc: OutputsDoc, w: { path: string; at: number; callId?: string; device?: string }, ctx: OutputsCtx): OutputsDoc {
-  if (!w.path || isInternal(w.path, ctx)) return doc;
+  /* 只记会话自己路径里的写入（files/ 或会话工作目录）；KiroLex 自己的目录也不记 */
+  if (!w.path || !inSessionPath(w.path, ctx) || isInternal(w.path, ctx)) return doc;
   const rel = relInFiles(w.path, ctx.filesDir);
   const i = findIndex(doc, keyOf(w.path, rel));
   if (i < 0) {
@@ -199,6 +245,8 @@ function live(m?: OutputMark): OutputMark | undefined {
  * 还没记过的文件也收进来（模型可能是用命令生成的），写入次数 0，记下是哪台电脑（`device`，别的电脑上没有时标「本机没有」）。
  */
 export function markOutput(doc: OutputsDoc, who: 'model' | 'user', abs: string, mark: OutputMark | null, ctx: OutputsCtx, device?: string): OutputsDoc {
+  /* 会话路径以外的（复制到 ~/Downloads 的副本等）不建条目、不标 —— 模型那一路在 index.ts 里先报错 */
+  if (!inSessionPath(abs, ctx)) return doc;
   const rel = relInFiles(abs, ctx.filesDir);
   const i = findIndex(doc, keyOf(abs, rel));
   if (i < 0) {
@@ -289,8 +337,8 @@ export function outputRows(
   doc: OutputsDoc,
   ctx: OutputsCtx & { device: string; home?: string; stat: (p: string) => { mtimeMs: number } | null },
 ): { rows: OutputRow[]; shown: number; hidden: number } {
-  /* 被「清空已删除」移除的不列（之后又写出来的照常列） */
-  const rows: OutputRow[] = doc.entries.filter((e) => !isDismissed(e)).map((e) => {
+  /* 被「清空已删除」移除的不列（之后又写出来的照常列）；会话路径以外的不列（不论谁标过） */
+  const rows: OutputRow[] = doc.entries.filter((e) => !isDismissed(e) && inSessionPath(resolveOutputPath(e, ctx.filesDir), ctx)).map((e) => {
     const abs = resolveOutputPath(e, ctx.filesDir);
     const st = ctx.stat(abs);
     const { shown, by } = shownBy(e, ctx);
@@ -374,8 +422,15 @@ function newerMark(a?: OutputMark, b?: OutputMark): OutputMark | undefined {
   return b.at > a.at ? b : a;
 }
 
-/** 并集：次数取大、时间取两头，标记各级谁后标听谁（一样新用 a 的）。再合一次不变。 */
-export function mergeOutputs(a: OutputsDoc, b: OutputsDoc): OutputsDoc {
+/**
+ * 并集：次数取大、时间取两头，标记各级谁后标听谁（一样新用 a 的）。再合一次不变。
+ * 给了 `ctx`：合完去掉会话路径以外的条目（别的电脑上的旧版本传来的外部条目不复活）。
+ */
+export function mergeOutputs(a: OutputsDoc, b: OutputsDoc, ctx?: OutputsCtx): OutputsDoc {
+  const out = mergeOutputsRaw(a, b);
+  return ctx ? pruneOutsideSession(out, ctx) : out;
+}
+function mergeOutputsRaw(a: OutputsDoc, b: OutputsDoc): OutputsDoc {
   const entries = a.entries.slice();
   for (const e of b.entries) {
     const i = findIndex({ v: 1, entries }, entryKey(e));
@@ -479,8 +534,8 @@ export function parseMarkArgs(args: any): { ok: true; path: string; key: boolean
 
 /** 每轮拼在 prompt 前面的那一句（本机 / 远程会话都拼，index.ts `sendPromptOnce`） */
 export function outputsNote(): string {
-  return '[产出] 交付给用户的文件（方案、报告、文档、最终脚本等）写好后，调用 kirolex-local 的 outputs_mark {path, key: true, note: "一句话说明"} 标为关键，'
-    + '用户在右侧「📦 产出」里就能直接打开，不用在回复里重复打印路径；中间文件不用管。';
+  return '[产出] 交付给用户的文件（方案、报告、文档、最终脚本等）写在这条会话的 files/ 目录（或会话工作目录）里，写好后调用 kirolex-local 的 outputs_mark {path, key: true, note: "一句话说明"} 标为关键，'
+    + '用户在「📦 产出」里就能直接打开，不用在回复里重复打印路径；中间文件不用管。只标 files/ 里的原件 —— 复制到别处（~/Downloads、/tmp 等）的副本不用标，标了也不收。';
 }
 
 /**
