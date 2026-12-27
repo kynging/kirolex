@@ -69,9 +69,10 @@ describe('✎ 的框：预填原文，Enter / 保存当场写进文件（不经�
     assert.ok(save.includes("res?.code !== 'changed'"));
     assert.ok(box.includes("onClick={handDirectEdit}>{t('Hand it to the session')}</button>"));
   });
-  test('✎ 的框和 💬 / ＋ 一样贴在选中的字旁边（marksFor 里带 box）；找不到位置时退到那一页底下', () => {
-    assert.ok(RV.includes('key: directEdit.key, kind: \'revise\' as const, start: directHit.start, end: directHit.end, active: true, box: directEditBox(page),'));
-    assert.ok(RV.includes('{directEdit && !directHit && directEdit.anchor.page === page && directEditBox(page)}'));
+  test('✎ 的框和 💬 / ＋ 一样贴在选中的字旁边（第 21 轮：同一个 pv-open-layer 上的框）；找不到位置时留在原处，不再退到页底下', () => {
+    assert.ok(RV.includes('key: directEdit.key, kind: \'revise\' as const, start: directHit.start, end: directHit.end, active: true,'));
+    assert.ok(RV.includes('{openSel.dx ? directEditBox(openPage) : quoteBox(openSel.key, openPage)}'));
+    assert.ok(!RV.includes('{directEdit && !directHit && directEdit.anchor.page === page && directEditBox(page)}'));
   });
 });
 
@@ -100,13 +101,14 @@ describe('主进程：精确替换、写前备份 + file-history、写后核对'
 
 describe('输入框都贴在选区下方（页面视图、修订视图）；修订视图不再停靠在顶上', () => {
   test('修订视图：按流式正文里那段字（mark）的 getClientRects 贴框；源码里不再有 rev-flow-quote-dock', () => {
-    assert.ok(FLOW.includes("Array.from(box.querySelectorAll(`mark[data-quote-key=\"${CSS.escape(boxQ.key)}\"]`))"));
-    assert.ok(FLOW.includes('.flatMap((m) => Array.from(m.getClientRects()))'));
+    const OB = read('src/renderer/components/OpenBoxLayer.tsx');
+    assert.ok(OB.includes("const marks = Array.from(flow.querySelectorAll('mark[data-quote-key]')).filter((m) => (m as HTMLElement).dataset.quoteKey === t.key);"));
+    assert.ok(OB.includes('const rects = marks.flatMap((m) => Array.from(m.getClientRects()));'));
     for (const src of [RV, PV, FLOW, CSS]) assert.ok(!src.includes('rev-flow-quote-dock'));
   });
   test('上下都放不下时限高、框内部滚动', () => {
     const FB = read('src/renderer/components/FloatBox.tsx');
-    assert.ok(FB.includes("...(at?.maxH ? { maxHeight: at.maxH, overflowY: 'auto' as const } : {})"));
+    assert.ok(FB.includes("...(shown.at?.maxH ? { maxHeight: shown.at.maxH, overflowY: 'auto' as const } : {})"));
     /* 按预览栏可见区（滚动容器）判断上下 */
     assert.ok(FB.includes("const host = el?.closest('.rv-pdf-pages') as HTMLElement | null;"));
   });

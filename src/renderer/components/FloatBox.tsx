@@ -7,7 +7,14 @@ import { placeQuoteFloat, floatMaxWidth, type FloatRect } from '../quoteFloat';
  * 位置按 `placeQuoteFloat` 算，**按预览栏可见区**判断上下（滚动容器 `.rv-pdf-pages`）：打开 / 选区换了 / 版面变了（缩放、栏宽）时定一次
  * 上下，滚动时不来回翻（框跟着选区滚走）；横向夹在看得见的那一段里，横着滚时跟着收。上下都放不下时限高、框内部滚动。
  */
-export const FloatBox: React.FC<{ rects: FloatRect[]; area: { w: number; h: number }; containerSel: string; children: React.ReactNode }> = ({ rects, area, containerSel, children }) => {
+export const FloatBox: React.FC<{
+  rects: FloatRect[]; area: { w: number; h: number }; containerSel: string; children: React.ReactNode;
+  /**
+   * 冻住（第 21 轮：用户正在输入法组字）：框**实际**的位置、上下、限宽限高都停在冻住那一刻 —— 这期间框自己变高（字多了一行）、
+   * 栏宽变了、可见区变了都不重摆，组字结束（解冻）再按最新的摆。
+   */
+  frozen?: boolean;
+}> = ({ rects, area, containerSel, children, frozen }) => {
   const ref = useRef<HTMLDivElement | null>(null);
   /*
     先按一个常见大小摆（还没量到）；**第一遍只放一个空壳**、量出可见区之后才把框里的东西挂上 ——
@@ -56,11 +63,15 @@ export const FloatBox: React.FC<{ rects: FloatRect[]; area: { w: number; h: numb
   /* 最宽 = 看得见的那一块（窄栏里页放大后 CSS 的 100% 是放大后的页宽，会超出栏）；变窄后字折行、ResizeObserver 量出新高度再判上下 */
   const maxW = floatMaxWidth({ view, area, margin: 4 });
   const at = placeQuoteFloat({ rects, box: { w: Math.min(size.w, maxW), h: size.h }, area, view, gap: 6, margin: 4 });
+  /* 冻住期间用冻住那一刻的摆法（没冻住时每次都记下最新的） */
+  const shownRef = useRef<{ at: typeof at; maxW: number } | null>(null);
+  if (!frozen || !shownRef.current) shownRef.current = { at, maxW };
+  const shown = shownRef.current;
   return (
     <div
       ref={ref}
-      className={`pv-quote-float${at?.above ? ' above' : ''}${at?.maxH ? ' capped' : ''} nopan nodrag`}
-      style={{ left: at?.left ?? 0, top: at?.top ?? 0, maxWidth: maxW, visibility: at ? undefined : 'hidden', ...(at?.maxH ? { maxHeight: at.maxH, overflowY: 'auto' as const } : {}) }}
+      className={`pv-quote-float${shown.at?.above ? ' above' : ''}${shown.at?.maxH ? ' capped' : ''} nopan nodrag`}
+      style={{ left: shown.at?.left ?? 0, top: shown.at?.top ?? 0, maxWidth: shown.maxW, visibility: shown.at ? undefined : 'hidden', ...(shown.at?.maxH ? { maxHeight: shown.at.maxH, overflowY: 'auto' as const } : {}) }}
     >{ready ? children : null}</div>
   );
 };

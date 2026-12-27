@@ -1,5 +1,7 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { CommentBox, CommentOpener } from './CommentBox';
+import { OpenBoxLayer } from './OpenBoxLayer';
 import { placeQuoteFloat, floatMaxWidth } from '../quoteFloat';
 import { checkHandResult, handInstruction, parseHandInstruction } from '../directEditHand';
 import { PdfView, quoteSpot, type QuoteSelection, type QuoteBadgeSpec, type PdfRevisionApi } from './PdfView';
@@ -373,7 +375,8 @@ export const ReviewPane: React.FC<{
   /** 这份 deck 能不能当场改（只有 `.pptx`）—— 主进程说了算 */
   const [editable, setEditable] = useState(false);
   /** 转不出来的原因 + 装什么（没有 LibreOffice 时那条命令单独给，配一个复制按钮） */
-  const [why, setWhy] = useState<string | null>(null);
+  /** 这一次加载 / 重载失败的原因（已经有一版在显示时只在最下面一行说，见 `why` 和 `rv-reload-why`） */
+  const [loadWhy, setWhy] = useState<string | null>(null);
   const [install, setInstall] = useState('');
   const [copied, setCopied] = useState(false);
   /** 上一次拿到的那份 PDF 的路径 / 内容指纹 —— 判断"这次要不要重画十四页"（改讲稿不改 PDF） */
@@ -460,6 +463,12 @@ export const ReviewPane: React.FC<{
   const [directEdit, setDirectEdit] = useState<{ key: string; anchor: QuoteAnchor; text: string; busy?: boolean; why?: string; fallback?: boolean } | null>(null);
   /** 哪一条对着原文的框开着（💬 / ＋）。 */
   const [quoteOpen, setQuoteOpen] = useState<string | null>(null);
+  /** PdfView 滚动容器里那个不随视图重画的层（正在写的选区框 portal 进去，第 21 轮） */
+  const [openLayerEl, setOpenLayerEl] = useState<HTMLElement | null>(null);
+  /** 原文已被改动之后点了「对新内容重新选择」的那个框（下一次选中的那段字就是它的新位置） */
+  const [reattach, setReattach] = useState<string | null>(null);
+  /** 要 PdfView 回到页面视图（每加一回一次） */
+  const [pageViewSeq, setPageViewSeq] = useState(0);
   /** 此刻选中的那一段字（出浮动工具条）。 */
   const [quoteSel, setQuoteSel] = useState<QuoteSelection | null>(null);
   /** 工具条自己量出来的大小（贴在选区下方 / 上方、右边往回收都按它算；没量到之前按一个常见宽度） */
@@ -604,6 +613,29 @@ export const ReviewPane: React.FC<{
   /* 页文字、选区、开着的框都属于上一份文件 */
   useEffect(() => { setPageTexts(null); setQuoteSel(null); setQuoteOpen(null); setDirectEdit(null); }, [path]);
 
+  /**
+   * **用户正在这个预览栏里输入法组字**（第 21 轮：选区框、页级 💬 / ＋、讲稿框，哪一种都算）。这期间取回来的新一版文档**先不换上** ——
+   * 一换上，页数 / 页高 / 讲稿 / 修订标记都会变，排在后面的框（页级框、讲稿框是正常排版里的内容）就跟着在屏幕上挪了；
+   * 组字结束（compositionend）再换上，之后该挪的再挪。
+   */
+  const composingRef = useRef(false);
+  const composeWaitersRef = useRef<Array<() => void>>([]);
+  useEffect(() => {
+    const inside = (e: Event) => !!rootRef.current && rootRef.current.contains(e.target as Node);
+    const start = (e: Event) => { if (inside(e)) composingRef.current = true; };
+    const end = (e: Event) => {
+      if (!inside(e) && !composingRef.current) return;
+      composingRef.current = false;
+      const ws = composeWaitersRef.current.splice(0);
+      for (const w of ws) w();
+    };
+    document.addEventListener('compositionstart', start, true);
+    document.addEventListener('compositionend', end, true);
+    return () => { document.removeEventListener('compositionstart', start, true); document.removeEventListener('compositionend', end, true); };
+  }, []);
+  /** 组字中就等到组字结束（没在组字马上过） */
+  const afterComposing = () => (composingRef.current ? new Promise<void>((resolve) => { composeWaitersRef.current.push(resolve); }) : Promise.resolve());
+
   useEffect(() => {
     if (!isDeck) return;
     let cancelled = false;
@@ -626,6 +658,9 @@ export const ReviewPane: React.FC<{
       };
       let got: any = await fetchDeck();
       if (!cancelled && !got.base64 && !got.final) got = await fetchDeck(true);
+      if (cancelled) return;
+      /* 用户正在组字：新一版等组字结束再换上（换上会让页 / 讲稿 / 标记重新排版，正在写的框跟着挪） */
+      await afterComposing();
       if (cancelled) return;
       if (!got.base64 || !got.deck) { setWhy(got.why || t('Failed to convert to PDF')); setInstall(got.install || ''); return; }
       const res = got.deck;
@@ -2227,11 +2262,8 @@ export const ReviewPane: React.FC<{
           const m = quotes[k];
           const glyph = QUOTE_GLYPH[m.kind];
           const short = shortQuote(m.anchor.quote);
-          if (quoteOpen === k) {
-            return (
-              <React.Fragment key={k}>{quoteBox(k, page)}</React.Fragment>
-            );
-          }
+          /* 开着的那条的框不在这里（在 pv-open-layer 上，第 21 轮）—— 页文字还在核对时也不挪过来 */
+          if (quoteOpen === k) return null;
           if (!quoteAlive(m, draftLive[k])) return null;
           const status = quoteStatus(k);
           const stale = status === 'gone';
@@ -2278,7 +2310,93 @@ export const ReviewPane: React.FC<{
    * 选中一段字时，选区旁边的**浮动小工具条**：💬 改这里、✕ 删掉这段、＋ 在这后面加。`position: fixed` 贴着选区
    * （下面放不下就放上面）；按下时 `preventDefault` —— 不然一按下选区就没了，点到的时候已经不知道选的是哪段。
    */
-  const quoteBar = quotable && quoteSel ? (() => {
+  /**
+   * **正在写的那个选区框**（💬 / ＋ / ✎，第 21 轮：「修改过程中会打断正在写的 comment」）—— 不挂在页上，挂在 PdfView 滚动容器里那个
+   * 不随页 / 修订视图重画的层上（`onOpenLayer` → portal → `OpenBoxLayer`）：前一条意见改完文档、预览重取 PDF、页文字先清空再取回、
+   * 切到修订视图，这个框都是**同一个组件、同一个 DOM 节点** —— 焦点、光标、输入法组字、框内滚动、写好的字都在。
+   * 位置：页文字取回后按原文 + 上下文重新找（`located` / `directHit`），找到了挪过去；还在核对时沿用上一次的位置；
+   * 原文被改掉、找不到了：框留在原处照样能写，框顶一行「这段原文已被改动」+「对新内容重新选择」/「改成对这一页的意见」—— 不自动丢、不自动发。
+   */
+  const openSel = quoteOpen && quotes[quoteOpen]
+    ? { id: `q:${quoteOpen}`, key: quoteOpen, anchor: quotes[quoteOpen].anchor, kind: quotes[quoteOpen].kind, hit: located[quoteOpen] ?? null, dx: false }
+    : directEdit ? { id: directEdit.key, key: directEdit.key, anchor: directEdit.anchor, kind: 'revise' as QuoteKind, hit: directHit, dx: true } : null;
+  /** 页文字取到了、按原文 + 上下文找不到 = 原文已被改动（还没取到 = 核对中，不算） */
+  const openGone = !!openSel && !!pageTexts && !openSel.hit;
+  /* 换了一个框 / 框关了：「重新选择」那一步跟着取消 */
+  useEffect(() => { setReattach((cur) => (cur && cur !== openSel?.id ? null : cur)); }, [openSel?.id]);
+  /* 「对新内容重新选择」之后选中的那一段：框里写好的字不动，挂到新选区上（框挪过去） */
+  useEffect(() => {
+    if (!reattach || !quoteSel) return;
+    const anchor = anchorFromRange(quoteSel.text, quoteSel.start, quoteSel.end, quoteSel.page);
+    window.getSelection()?.removeAllRanges();
+    setQuoteSel(null);
+    setReattach(null);
+    if (!anchor) return;
+    if (quoteOpen && reattach === `q:${quoteOpen}`) {
+      const k = quoteOpen;
+      setQuotes((cur) => (cur[k] ? { ...cur, [k]: { ...cur[k], anchor } } : cur));
+      setApplyNote((cur) => { if (!(k in cur)) return cur; const n = { ...cur }; delete n[k]; return n; });
+    } else if (directEdit && reattach === directEdit.key) {
+      setDirectEdit((cur) => (cur ? { ...cur, anchor, why: undefined, fallback: false } : cur));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reattach, quoteSel]);
+  /** 「改成对这一页的意见」：写好的字带上原来那段原文，并进这一页的 💬（页级）草稿，打开那个框；这条选区意见摘掉 */
+  const openToPage = () => {
+    const s = openSel;
+    if (!s) return;
+    const page = Math.max(1, Math.min(s.anchor.page, pageCount || s.anchor.page));
+    const quote = shortQuote(s.anchor.quote, 60);
+    const said = (s.dx ? directEdit?.text ?? '' : draftOf(s.key)).trim();
+    const line = s.dx ? t('Change the original "{quote}" to "{text}"', { quote, text: said })
+      : s.kind === 'insert' ? t('Add after the original "{quote}": {text}', { quote, text: said })
+      : t('About the original "{quote}": {text}', { quote, text: said });
+    const key = String(page);
+    const prev = draftOf(key).trim();
+    typeDraft(key, prev ? `${prev}\n${line}` : line);
+    if (s.dx) setDirectEdit(null); else removeQuote(s.key);
+    openBox('comment', page);
+    /* 页级的框在页底下 —— 修订视图里没有，回到页面视图 */
+    setPageViewSeq((n) => n + 1);
+  };
+  const openNotice = openSel && openGone ? (
+    <div className="rv-box-gone" role="status">
+      <span className="rv-box-gone-what">
+        {reattach === openSel.id ? t('Select the passage in the document again; what you wrote moves there') : t('This original text has been changed')}
+      </span>
+      <span className="rv-box-gone-actions">
+        {reattach === openSel.id ? (
+          <button type="button" className="rt-hist-btn nopan nodrag" onClick={() => setReattach(null)}>{t('Cancel')}</button>
+        ) : (
+          <>
+            <button type="button" className="rt-hist-btn nopan nodrag" title={t('Keep what you wrote and attach it to a passage you select in the new version')}
+              onClick={() => setReattach(openSel.id)}>{t('Select again in the new text')}</button>
+            <button type="button" className="rt-hist-btn nopan nodrag" title={t('Keep what you wrote and turn it into a comment on this page')}
+              onClick={openToPage}>{t('Make it a comment on this page')}</button>
+          </>
+        )}
+      </span>
+    </div>
+  ) : null;
+  const openPage = openSel ? (openSel.hit?.page ?? openSel.anchor.page) : 0;
+  const openBoxPortal = openLayerEl && openSel ? createPortal(
+    <OpenBoxLayer
+      key={openSel.id}
+      target={openSel.hit && pageTexts ? { key: openSel.key, page: openSel.hit.page, start: openSel.hit.start, end: openSel.hit.end, quote: (pageTexts[openSel.hit.page - 1] || '').slice(openSel.hit.start, openSel.hit.end) } : null}
+      page={openPage}
+      notice={openNotice}
+    >
+      {openSel.dx ? directEditBox(openPage) : quoteBox(openSel.key, openPage)}
+    </OpenBoxLayer>,
+    openLayerEl,
+  ) : null;
+  /** 页底下 / 讲稿那一格里有框开着的那一页：文档变短、这一页没了也留着那一行（框不卸载） */
+  const keepPage = openAt ?? insertAt ?? noteOpenAt ?? noteEdit?.page ?? 0;
+  /** 有框开着（任何一种）：PdfView 不自动换视图（换视图会卸掉页底下 / 讲稿里的框） */
+  const editingBox = openAt !== null || insertAt !== null || editAt !== null || noteOpenAt !== null || quoteOpen !== null || !!directEdit || !!noteEdit;
+
+  /* 「对新内容重新选择」时选中的那段字是给开着的那个框的新位置 —— 不出工具条 */
+  const quoteBar = quotable && quoteSel && !reattach ? (() => {
     const r = quoteSel.rect;
     /*
       和输入框同一套规则（`placeQuoteFloat`）：正好贴在选区下方，下方放不下就正好上方 —— 按**预览栏可见区**判断，不按窗口高度；
@@ -2368,8 +2486,6 @@ export const ReviewPane: React.FC<{
           </div>
         )}
         {quoteRows(page)}
-        {/* ✎ 那一处在页上找不到位置（页文字还没取到 / 文档刚变过）：框退到这一页底下，不丢 */}
-        {directEdit && !directHit && directEdit.anchor.page === page && directEditBox(page)}
         {submitHerePage(page, false) && submitRow}
         {open && (wordLive ? liveBox(String(page), t('💬 Change page {page}', { page }), t('How should this page change? (sent to the session to do)'), () => sendPage(page), () => setOpenAt(null))
           : markBox(String(page), t('💬 Revise the layout of page {page}', { page }), live ? t('How should the text / boxes on this page change?') : t('How should this page change? (sent to the session to do)'), '💬', () => setOpenAt(null)))}
@@ -2618,7 +2734,12 @@ export const ReviewPane: React.FC<{
     ? <p className="rv-review-hint">{t('This tab doesn\'t belong to a session (it wasn\'t opened from one), so it\'s read-only. Open the file link from a session to edit it passage by passage.')}</p>
     : null;
 
-  /* ── deck 的早返回：**必须在所有 hook 之后**（转换失败那支不走后面的 hook 会让 React 报 hooks 数量不一致） ── */
+  /*
+    ── deck 的早返回：**必须在所有 hook 之后**（转换失败那支不走后面的 hook 会让 React 报 hooks 数量不一致） ──
+    整页的错误界面只在**还没有能显示的东西**时出（第一次打开就转不出来）。已经有一版在显示时重载失败（第 21 轮）：
+    照旧显示上一版、开着的框都不动（整页换成错误界面会把正在写的框卸掉），失败原因在最下面一行说（`rv-reload-why`），下次重载成功就消失。
+  */
+  const why = bytes ? null : loadWhy;
   if (isDeck && why) {
     return (
       <div className="rv-review rv-review-blocked" ref={rootRef}>
@@ -2661,21 +2782,23 @@ export const ReviewPane: React.FC<{
             bytes={bytes!}
             onPages={setPageCount}
             revision={revisionApi}
+            editing={editingBox}
+            keepPage={keepPage}
+            pageViewSeq={pageViewSeq}
             /* **版面那条通道的入口在页底下** ——「ppt comment 的在 ppt 下面，note comment 的在 note 下面」 */
             belowFor={(page) => pageToolRow(page)}
             sideFor={showNotes ? (page) => noteCell(page) : undefined}
             /* Word / PDF：能选字，选中一段出工具条；对着原文的标记画在页上（💬 黄、✕ 红删除线、＋ 绿插入符） */
             quoteLayer={quotable ? {
               marksFor: (page) => [...(directEdit && directHit && directHit.page === page ? [{
-                /* ✎ 直接改：框贴在选中的那段字正下方（正上方），和 💬 / ＋ 一样 */
-                key: directEdit.key, kind: 'revise' as const, start: directHit.start, end: directHit.end, active: true, box: directEditBox(page),
+                /* ✎ 直接改：那段字照样高亮；框在 pv-open-layer 上（`openBoxPortal`），贴在它正下方（正上方） */
+                key: directEdit.key, kind: 'revise' as const, start: directHit.start, end: directHit.end, active: true,
               }] : []), ...Object.keys(quotes).flatMap((k) => {
                 const hit = located[k];
                 if (!hit || hit.page !== page || !(quoteAlive(quotes[k], draftLive[k]) || quoteOpen === k || jobs.some((j) => j.persist?.key === k))) return [];
                 return [{
                   key: k, kind: quotes[k].kind, start: hit.start, end: hit.end, active: quoteOpen === k,
-                  /* 开着的那条：框浮在选中的文字下面；别的：高亮末尾的状态标记 */
-                  box: quoteOpen === k ? quoteBox(k, hit.page) : undefined,
+                  /* 开着的那条：框在 pv-open-layer 上（`openBoxPortal`）；别的：高亮末尾的状态标记 */
                   badge: quoteOpen === k ? undefined : quoteBadge(k),
                 }];
               })],
@@ -2701,6 +2824,7 @@ export const ReviewPane: React.FC<{
               }),
               onSelect: setQuoteSel,
               onTexts: (texts, src) => { if (src === bytesRef.current) setPageTexts(texts); },
+              onOpenLayer: setOpenLayerEl,
             } : undefined}
             /* **在图上**留个痕迹 —— 有标记的页在图上角挂一个标记，点它直接展开那条 */
             overlayFor={(page) => {
@@ -2733,7 +2857,10 @@ export const ReviewPane: React.FC<{
           />
         </div>
         {quoteBar}
+        {openBoxPortal}
         {on && wholeBox}
+        {/* 重载失败（已经有一版在显示）：放在最下面 —— 放在预览上方会把整页往下推，正在写的框跟着挪 */}
+        {loadWhy && <p className="rv-review-warn rv-reload-why" role="status">{t('Couldn\'t load the latest version ({why}); still showing the previous one. It reloads again when the file changes.', { why: loadWhy })}</p>}
         {statusLine}
       </div>
     );

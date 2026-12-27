@@ -188,12 +188,14 @@ describe('Word 修订视图里照样能选字提意见（第 11 轮）', () => {
     assert.match(PDF, /if \(!cancelled\) quoteTextsRef\.current = texts;/);
   });
 
-  test('已有的批注在修订视图里标出来、状态标记接在后面；正在写的那一条的框贴在那段字正下方（第 14 轮：不再停靠在顶上）', () => {
+  test('已有的批注在修订视图里标出来、状态标记接在后面；正在写的那一条也标出来，框按它贴在那段字正下方（第 14 轮：不再停靠在顶上；第 21 轮：框在不随视图重画的层上）', () => {
     assert.match(PDF, /for \(const m of quoteLayer\.marksFor\(p\)\) \{/);
     assert.match(PDF, /badge: <QuoteInlineBadge spec=\{m\.badge\} \/>/);
-    assert.match(PDF, /\.\.\.\(m\.box \? \{ box: m\.box \} : \{\}\),/);
+    assert.match(PDF, /active: m\.active, \.\.\.\(m\.badge \? \{ badge: <QuoteInlineBadge spec=\{m\.badge\} \/> \} : \{\}\),/);
     assert.doesNotMatch(PDF, /rev-flow-quote-dock|flowOpenBox/);
-    assert.match(FLOWV, /return <FloatBox rects=\{rects\} area=\{boxAt\.area\} containerSel="\.rev-flow-wrap">\{q\.box\}<\/FloatBox>;/);
+    /* 框不在修订视图里（它重画时会被卸掉），在 PdfView 的 pv-open-layer 上，按这里标出来的 mark[data-quote-key] 量位置 */
+    assert.doesNotMatch(FLOWV, /<FloatBox|boxAt/);
+    assert.match(FLOWV, /m\.dataset\.quoteKey = q\.key;/);
     assert.match(PDF, /cur=\{cur\.doc\} quotes=\{flowQuotes\}/);
     assert.match(FLOWV, /const last = markFlowText\(box, q\.quote, q\.before, q\.after, \(\) => \{/);
     assert.match(FLOWV, /return q\?\.badge \? createPortal\(q\.badge, sl\.el, sl\.key\) : null;/);

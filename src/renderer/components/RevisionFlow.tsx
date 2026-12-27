@@ -16,8 +16,6 @@ import { applyFontFallbacks, cssLengthPx, docxBarLeft, docxPageWidthPx, docxScal
 import { signalPreviewReady } from '../zoomAnchor';
 import { applyFlow, markFlowText } from '../revisionFlow';
 import type { RevBase, RevItem } from '../revisionModel';
-import { FloatBox } from './FloatBox';
-import type { FloatRect } from '../quoteFloat';
 import { RevFlowBars, barsFromPlaced, toggleRevBlocks, useRevHoverPop, type RevActions, type RevBar } from './RevisionUi';
 
 /**
@@ -26,8 +24,6 @@ import { RevFlowBars, barsFromPlaced, toggleRevBlocks, useRevHoverPop, type RevA
  */
 export interface FlowQuote {
   key: string; kind: string; quote: string; before: string; after: string; active?: boolean; badge?: React.ReactNode;
-  /** 正在写的那一条的输入框：贴在流式正文里这段字的正下方（放不下正上方），和页面视图同一套规则（`FloatBox`） */
-  box?: React.ReactNode;
 }
 
 export const RevisionFlowView: React.FC<{
@@ -54,11 +50,6 @@ export const RevisionFlowView: React.FC<{
   const [html, setHtml] = useState<string | null>(null);
   const [bars, setBars] = useState<RevBar[]>([]);
   const blocksRef = useRef<Map<string, Element>>(new Map());
-  /**
-   * 正在写的那一条的框贴在哪：那段字（按原文 + 上下文在流式正文里找回来、标出来的 `<mark>`）此刻的矩形（`getClientRects`，
-   * 相对 `.rev-flow-wrap`；正文是 CSS zoom，量出来的就是缩放后的位置）—— 重新插修订、缩放、栏宽变了、换显示模式都重新量（`measure`）。
-   */
-  const [boxAt, setBoxAt] = useState<{ rects: FloatRect[]; area: { w: number; h: number } } | null>(null);
   const measureRef = useRef<() => void>(() => {});
   /** 批注状态标记挂在哪（每次重新插修订都会换一批节点） */
   const [slots, setSlots] = useState<Array<{ key: string; el: HTMLElement }>>([]);
@@ -141,20 +132,12 @@ export const RevisionFlowView: React.FC<{
     setSlots(nextSlots);
     blocksRef.current = new Map(res.placed.filter((p) => p.block).map((p) => [p.id, p.block!]));
     /* 修订线：竖向按段落量，横向放在那一页的左边距里（缩放之后的位置） */
-    const boxQ = quotes.find((q) => q.box);
     const measure = () => {
       const w0 = wrap.getBoundingClientRect().left;
       setBars(barsFromPlaced(res.placed, wrap, (id) => recent.has(id)).map((b) => {
         const page = blocksRef.current.get(b.id)?.closest('section.kx-docx') as HTMLElement | null | undefined;
         return page ? { ...b, left: docxBarLeft(page.getBoundingClientRect().left - w0, cssLengthPx(page.style.paddingLeft) ?? 0, scaleRef.current) } : b;
       }));
-      if (!boxQ) { setBoxAt(null); return; }
-      const w = wrap.getBoundingClientRect();
-      const rects: FloatRect[] = Array.from(box.querySelectorAll(`mark[data-quote-key="${CSS.escape(boxQ.key)}"]`))
-        .flatMap((m) => Array.from(m.getClientRects()))
-        .filter((rc) => rc.width > 0 && rc.height > 0)
-        .map((rc) => ({ x: rc.left - w.left, y: rc.top - w.top, w: rc.width, h: rc.height }));
-      setBoxAt({ rects, area: { w: w.width, h: w.height } });
     };
     measureRef.current = measure;
     measure();
@@ -189,17 +172,9 @@ export const RevisionFlowView: React.FC<{
       <div ref={boxRef} className={`rev-flow kx-docx-host${display === 'simple' ? ' rev-simple' : ''}`} style={{ zoom: scale }} />
       {pop}
       {/*
-        正在写的那一条的框：贴在那段字正下方（放不下正上方），和页面视图同一套（`FloatBox`）。在流式正文里**找不回**那段字
-        （文档刚被改过）时，贴在可见区最上面那一行 —— 不再停靠到修订视图顶部。
+        正在写的那一条的框不在这里：它在 PdfView 滚动容器里那个不随视图重画的层上（`OpenBoxLayer`，第 21 轮），
+        按这里标出来的 `mark[data-quote-key]` 量位置 —— 修订视图重新插修订、整个重画都不会把它卸掉。
       */}
-      {(() => {
-        const q = quotes.find((x) => x.box);
-        if (!q || !boxAt) return null;
-        const host = wrapRef.current?.closest('.rv-pdf-pages') as HTMLElement | null;
-        const topY = host && wrapRef.current ? host.getBoundingClientRect().top - wrapRef.current.getBoundingClientRect().top + 8 : 8;
-        const rects = boxAt.rects.length ? boxAt.rects : [{ x: 8, y: Math.max(0, topY), w: 0, h: 0 }];
-        return <FloatBox rects={rects} area={boxAt.area} containerSel=".rev-flow-wrap">{q.box}</FloatBox>;
-      })()}
       {slots.map((sl) => {
         const q = quotes.find((x) => x.key === sl.key);
         return q?.badge ? createPortal(q.badge, sl.el, sl.key) : null;

@@ -11930,6 +11930,30 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-quote-bar button:disabled { opacity: .45; cursor: not-allowed; }
 /* 输入框上下都放不下时限了高：框内部滚动 */
 .pv-quote-float.capped { overscroll-behavior: contain; }
+/*
+  正在写的那个选区框的落脚处（第 21 轮，OpenBoxLayer）：滚动容器里的第一个孩子，零高、不占地方（抵掉 flex 的 8px 间距），
+  跟着内容一起滚；叠在页 / 修订视图上面（页格子 z-index 3）—— 新一版的高亮动画、修订标记不盖住它、也不把它挤开。
+*/
+.pv-open-layer { position: relative; flex: 0 0 auto; height: 0; margin-bottom: -8px; z-index: 10; pointer-events: none; }
+/* 和层一样宽（= 滚动容器的内容宽）：框的 CSS 宽度 min(440px, 100% - 8px) 按它算 */
+.pv-open-box { position: absolute; left: 0; top: 0; width: 100%; height: 0; }
+/* 文档变短、这一页没了，但这一页上有框开着：页的位置留一行说明（框在下面原样不动） */
+.rv-pdf-gone-page {
+  /* 保持那一页原来的高度（见 PdfView pageHeightsRef），说明放在正中 */
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  box-sizing: border-box; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: 6px;
+  font-size: 12px; color: var(--text-secondary); background: var(--bg-secondary);
+}
+/* 原文已被改动：框顶上一行提示 + 两个选项 */
+.rv-box-gone {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 0 6px; padding: 4px 6px;
+  border-radius: 5px; font-size: 11px; line-height: 1.4;
+  background: color-mix(in srgb, var(--warning) 16%, transparent); color: var(--text-primary);
+}
+/* 提示占一整行，两个选项在下一行（按钮不折字） */
+.rv-box-gone-what { flex: 1 1 100%; font-weight: 600; }
+.rv-box-gone-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.rv-review .rv-box-gone-actions .rt-hist-btn { width: auto; height: 20px; padding: 0 6px; white-space: nowrap; opacity: 1; color: var(--accent); border-color: var(--border); }
 /* 每页底下列出的那几条对着原文的标记 */
 .rv-quote-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
 .rv-quote-orig { color: var(--text-secondary); margin-right: 4px; white-space: nowrap; }

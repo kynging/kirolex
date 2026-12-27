@@ -119,7 +119,8 @@ describe('接线', () => {
     assert.doesNotMatch(PV, /transform:\s*`?scale\(/);
   });
   test('文字层 --scale-factor 跟着排版宽度；只重画看得见及相邻的页', () => {
-    assert.ok(PV.includes("el.style.setProperty('--scale-factor', String(scale));\n    const box = el.getBoundingClientRect();"));
+    /* 排版比例一变当场改（第 21 轮：选区框不再挂在页上，这里不用再量页的大小） */
+    assert.ok(PV.includes("el.style.setProperty('--scale-factor', String(scale));\n  }, [scale]);"));
     assert.ok(PV.includes('<PdfTextLayer doc={doc} index={index} scale={width / baseW} renderScale={drawWidth / baseW} active={near}'));
     assert.ok(PV.includes('(entries) => { setNear(entries.some((e) => e.isIntersecting)); },'));
   });

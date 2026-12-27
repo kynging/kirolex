@@ -18,8 +18,7 @@ import { RevisionFlowView, type FlowQuote } from './RevisionFlow';
 import { flowSelection, locateText, revAnchor } from '../revisionFlow';
 import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
-import { quoteBadgeSpot, fracToPx, type FloatRect } from '../quoteFloat';
-import { FloatBox } from './FloatBox';
+import { quoteBadgeSpot } from '../quoteFloat';
 import { usePreviewZoom } from '../previewZoomContext';
 import { signalPreviewJump, signalPreviewReady } from '../zoomAnchor';
 // eslint-disable-next-line import/no-unresolved
@@ -172,8 +171,6 @@ export interface PdfRevisionApi {
 /** 页上的一条批注高亮：哪一条（键）、哪一种、这一页文字里的 [start, end)。 */
 export interface QuoteHl {
   key: string; kind: QuoteKind; start: number; end: number; title?: string; active?: boolean;
-  /** 开着的那条：写意见的框，浮在**选中的文字下面**（`QuoteFloat`，放不下就翻到上面） */
-  box?: React.ReactNode;
   /** 别的那几条：高亮末尾的小状态标记，悬停 / 点开看原文、意见、操作（`QuoteBadge`） */
   badge?: QuoteBadgeSpec;
 }
@@ -193,6 +190,11 @@ export interface QuoteLayerApi {
   onSelect: (sel: QuoteSelection | null) => void;
   /** `src` = 这些文字取自哪一份 PDF 字节（上层只认当前那一份 —— 重新转换期间旧那份取完的文字不算） */
   onTexts: (texts: string[], src: Uint8Array) => void;
+  /**
+   * 正在写的那个选区框（💬 / ＋ / ✎）的落脚处：滚动容器里一个**不随页 / 修订视图重画**的空层（第 21 轮）。挂上时给一次、卸掉时给 null；
+   * 上层用 portal 把框渲染进去（`OpenBoxLayer`）—— 文档重载、页文字清空再取回、切到修订视图，框都还是同一个节点。
+   */
+  onOpenLayer?: (el: HTMLElement | null) => void;
 }
 
 /**
@@ -285,11 +287,6 @@ export function quoteSpot(key: string): { page: number; x: number; y: number } |
   return lastQuoteSpot.get(key);
 }
 
-/** 页面视图：选区是这一页上的比例坐标（文字层量的）—— 按这一页此刻的大小换成像素（缩放、栏宽变了也对得上）再贴 */
-const QuoteFloat: React.FC<{ boxes: FloatRect[]; area: { w: number; h: number }; children: React.ReactNode }> = ({ boxes, area, children }) => (
-  <FloatBox rects={fracToPx(boxes, area)} area={area} containerSel=".pv-pdf-box">{children}</FloatBox>
-);
-
 /** 修订视图（Word 流式）里的批注状态标记：接在那段字后面（行内），悬停或点一下展开同样的小浮层 */
 const QuoteInlineBadge: React.FC<{ spec: QuoteBadgeSpec }> = ({ spec }) => {
   const [open, setOpen] = useState(false);
@@ -336,8 +333,6 @@ const PdfTextLayer: React.FC<{
   /** 文字层第几次排好（排好之后才量得出高亮的位置） */
   const [gen, setGen] = useState(0);
   const [rects, setRects] = useState<Array<{ key: string; kind: QuoteKind; active?: boolean; title?: string; boxes: Array<{ x: number; y: number; w: number; h: number }> }>>([]);
-  /** 这一页（文字层）此刻多大 —— 框按像素摆，比例坐标乘它 */
-  const [area, setArea] = useState({ w: 0, h: 0 });
   useEffect(() => {
     const el = ref.current;
     if (!el || !(renderScale > 0)) return;
@@ -367,15 +362,13 @@ const PdfTextLayer: React.FC<{
     return () => { cancelled = true; try { layer?.cancel?.(); } catch {} };
   }, [doc, index, renderScale, active]);
   /*
-    排版比例变了（预览栏缩放、栏宽变了）：**当场**改 --scale-factor —— 文字层的位置是百分比、字号按它乘，跟着就对齐了；
-    这一页多大也重新量一次（选区批注框按像素摆）。高清重排等停下来（`renderScale`）。
+    排版比例变了（预览栏缩放、栏宽变了）：**当场**改 --scale-factor —— 文字层的位置是百分比、字号按它乘，跟着就对齐了。
+    高清重排等停下来（`renderScale`）。
   */
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.style.setProperty('--scale-factor', String(scale));
-    const box = el.getBoundingClientRect();
-    setArea((cur) => (cur.w === box.width && cur.h === box.height ? cur : { w: box.width, h: box.height }));
   }, [scale]);
   /* 标记变了 / 文字层重排了才重新量（标记数组每次渲染都是新的，按内容比） */
   const sig = marks.map((m) => `${m.key}:${m.kind}:${m.start}:${m.end}:${m.active ? 1 : 0}`).join('|');
@@ -384,8 +377,6 @@ const PdfTextLayer: React.FC<{
     if (!el || !gen) { setRects([]); return; }
     const next = marks.map((m) => ({ key: m.key, kind: m.kind, active: m.active, title: m.title, boxes: quoteRects(el, m.start, m.end) }));
     for (const r of next) { const spot = quoteBadgeSpot(r.boxes); if (spot) lastQuoteSpot.set(r.key, { page: index, ...spot }); }
-    const box = el.getBoundingClientRect();
-    setArea((cur) => (cur.w === box.width && cur.h === box.height ? cur : { w: box.width, h: box.height }));
     setRects(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gen, sig]);
@@ -408,12 +399,11 @@ const PdfTextLayer: React.FC<{
         })}
       </div>
       <div className="textLayer" ref={ref} data-quote-page={index} />
-      {/* 框和状态标记压在文字层上面；这一层本身不接鼠标，只有它们接 */}
+      {/* 状态标记压在文字层上面；这一层本身不接鼠标，只有它们接（正在写的那个框不在这里，见 `onOpenLayer`） */}
       <div className="pv-quote-floats">
         {rects.map((r) => {
           const m = marks.find((x) => x.key === r.key);
           if (!m || !r.boxes.length) return null;
-          if (m.box) return <QuoteFloat key={`${r.key}:box`} boxes={r.boxes} area={area}>{m.box}</QuoteFloat>;
           const spot = m.badge ? quoteBadgeSpot(r.boxes) : null;
           return spot && m.badge ? <QuoteBadge key={`${r.key}:badge`} x={spot.x} y={spot.y} spec={m.badge} /> : null;
         })}
@@ -757,7 +747,19 @@ export const PdfView: React.FC<{
    * 逐处接受 / 拒绝、定稿、显示模式、审阅窗格（revisionModel.ts / revisionClient.ts）。不给（「🕘 历史」/ 原始版本那种只读预览）就不标。
    */
   revision?: PdfRevisionApi;
-}> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer, revision }) => {
+  /**
+   * 有框开着、正在写（第 21 轮）：页面视图 / 修订视图**不自动切换**（文档重载后出现了第一处改动，平时会自动切到修订视图 ——
+   * 那会把页底下的页级 💬 / ＋ 框、讲稿框整个卸掉）。用户自己点切换照常；框关上之后再按改动多少自动选。
+   */
+  editing?: boolean;
+  /** 每加一要求回到页面视图一次（「改成对这一页的意见」：页级的框在页底下，修订视图里没有） */
+  pageViewSeq?: number;
+  /**
+   * 这一页上有框开着（页底下的页级 💬 / ＋、讲稿那一格的框，第 21 轮）：文档重载后**页数变少、这一页没了**，这一行也留着 ——
+   * 页的位置换成一行「这一页已经没有了」，页底下 / 讲稿那一格原样不动，正在写的框还是同一个节点、字和位置都在。框关上之后这一行才去掉。
+   */
+  keepPage?: number;
+}> = ({ bytes, onPages, sideFor, overlayFor, belowFor, quoteLayer, revision, editing, pageViewSeq, keepPage }) => {
   const t = useT();
   /** 预览栏缩放（`previewZoom.ts`）：页宽 = 比例 × 适合宽度；`draw` 是停下来之后的比例（按它重画高清） */
   const zoom = usePreviewZoom();
@@ -766,6 +768,39 @@ export const PdfView: React.FC<{
   quoteRef.current = quoteLayer;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const quoteOn = !!quoteLayer;
+  const openLayerRef = useRef<HTMLDivElement | null>(null);
+  /**
+   * 用户正在预览里的框里输入法组字（第 21 轮）：组字事件从框里冒泡上来（框 portal 在 pv-open-layer 里，DOM 上就在这里面）。
+   * 这期间不让版面上方多出东西（顶部条第一次出现会把整个滚动容器往下推，正在拼字的框跟着在屏幕上动）。
+   */
+  const [composingIn, setComposingIn] = useState(false);
+  const composingRef = useRef(false);
+  const composeWaitersRef = useRef<Array<() => void>>([]);
+  /** 第几次修订重算（等组字结束的那几次里只换上最新的那一次） */
+  const recomputeGenRef = useRef(0);
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const on = () => { composingRef.current = true; setComposingIn(true); };
+    const off = () => {
+      composingRef.current = false;
+      setComposingIn(false);
+      for (const w of composeWaitersRef.current.splice(0)) w();
+    };
+    root.addEventListener('compositionstart', on, true);
+    root.addEventListener('compositionend', off, true);
+    return () => { root.removeEventListener('compositionstart', on, true); root.removeEventListener('compositionend', off, true); };
+  }, []);
+  /**
+   * 组字中就等到组字结束（没在组字马上过）—— 换上新解析好的文档、修订重算这几步**真正动版面**的时候用：
+   * ReviewPane 取字节之前等过一次，但解析 / 取文字 / 算修订都要一会儿，用户可能在这中间开始组字。
+   */
+  const afterComposing = () => (composingRef.current ? new Promise<void>((resolve) => { composeWaitersRef.current.push(resolve); }) : Promise.resolve());
+  useEffect(() => {
+    if (!quoteOn) return;
+    quoteRef.current?.onOpenLayer?.(openLayerRef.current);
+    return () => { quoteRef.current?.onOpenLayer?.(null); };
+  }, [quoteOn]);
   /** 此刻显示的那份文档是从哪一份字节解析出来的（换文档时旧那份还留着显示，见下面） */
   const docSrcRef = useRef<Uint8Array | null>(null);
   /**
@@ -850,7 +885,9 @@ export const PdfView: React.FC<{
   /* 显示模式按（会话, 文件）记住：换了会话 / 文件就读那一份的 */
   useEffect(() => { if (revision) setDisplayState(getDisplay(revision.sessionId, revision.path)); }, [revision?.sessionId, revision?.path]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Word 类文件：用户选的视图（null = 自动：有未定稿修订就修订视图，否则页面视图）；修订视图渲染不了时的原因 */
-  const [viewPref, setViewPref] = useState<'page' | 'flow' | null>(null);
+  /** 用户自己选的视图（顶部条上切的；null = 按改动多少自动选） */
+  const [viewChoice, setViewPref] = useState<'page' | 'flow' | null>(null);
+  useEffect(() => { if (pageViewSeq) setViewPref('page'); }, [pageViewSeq]);
   /** 整份文档每一页的文字（和文字层同一个口径）—— 修订视图里选字时按它找回位置 */
   const quoteTextsRef = useRef<string[] | null>(null);
   /** 修订视图此刻开着没有（选区回调里读） */
@@ -886,6 +923,9 @@ export const PdfView: React.FC<{
     const api = revRef.current;
     const cur = curRef.current;
     if (!api || !cur) return;
+    /* 这一次算到最后要换上之前：用户在组字就等组字结束（第 21 轮），等完还得是最新的那一次、还是这一份文档才换上 */
+    const gen = ++recomputeGenRef.current;
+    const stillMine = () => mountedRef.current && curRef.current === cur && gen === recomputeGenRef.current;
     const cmp = compareFor(api.sessionId, api.path);
     if (cmp && api.loadVersionPdf) {
       const other = await (async () => {
@@ -896,6 +936,8 @@ export const PdfView: React.FC<{
       })().catch(() => null);
       if (!mountedRef.current || curRef.current !== cur) return;
       if (other) {
+        await afterComposing();
+        if (!stillMine()) return;
         const { items } = attributeChanges([], diffRevisions(other.doc, cur.doc), null);
         setRevView({ items, fallback: [], removed: 0, pageLevel: false, record: null, compare: { when: historyWhen(cmp.at, Date.now()) } });
         setBarOpen(true);
@@ -913,6 +955,12 @@ export const PdfView: React.FC<{
     const gonePagesOf = (r: RevisionRecord) => (r.prints ? removedBasePages(r.prints, cur.prints).filter((q) => !r.base || (r.opaque || []).includes(q)) : []);
     const v = await syncRevision({ sid: api.sessionId, path: api.path, cur: cur.doc, prints: cur.prints, opaque: cur.opaque, baseWhy: cur.baseWhy, pagesOf, gonePagesOf });
     if (!mountedRef.current || curRef.current !== cur) return;
+    /*
+      syncRevision 里还有异步的读 / 写（谁写的、落盘），用户可能在等它的时候开始组字 —— 换上修订结果会让批注列出来、页变窄变矮，
+      页底下 / 讲稿里正在写的框跟着挪：等组字结束再换上
+    */
+    await afterComposing();
+    if (!stillMine()) return;
     const rec = v.record;
     const fallback = v.fallback;
     const removed = rec?.prints ? changedPages(rec.prints, cur.prints).removed : 0;
@@ -955,6 +1003,9 @@ export const PdfView: React.FC<{
         const d = await task.promise;
         loaded = d;
         if (cancelled) return;
+        /* 解析期间用户开始组字了：等组字结束再换上（换上会改页数 / 页高，正在写的框跟着挪）；等的时候又来了新的一份 → 这一份作废 */
+        await afterComposing();
+        if (cancelled) return;
         docSrcRef.current = bytes;
         /* 换上新的一份；之前显示的那份这时才销毁 */
         const prevDoc = shownDocRef.current;
@@ -978,6 +1029,9 @@ export const PdfView: React.FC<{
           if (diff && !diff.changed.length && !diff.removed && curRef.current) { noteDocText(revRef.current.sessionId, revRef.current.path, curRef.current.doc.lines); return; }
           const text = await documentText(d, () => cancelled || !mountedRef.current);
           if (!text || cancelled || seq !== loadSeqRef.current) return;
+          /* 修订标记 / 批注列一出来会改版面（页变窄）：组字中先不出 */
+          await afterComposing();
+          if (cancelled || seq !== loadSeqRef.current) return;
           curRef.current = { ...text, prints };
           noteDocText(revRef.current?.sessionId, revRef.current?.path || '', text.doc.lines);
           await recompute();
@@ -1019,6 +1073,8 @@ export const PdfView: React.FC<{
         if (n % 4 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
       }
       if (!cancelled) quoteTextsRef.current = texts;
+      /* 交给上层会改页底下那一栏（找不到位置的标记列表）、选区框的位置 —— 组字中先不交，组字结束再交（换了文档就作废） */
+      await afterComposing();
       if (!cancelled && src) quoteRef.current?.onTexts(texts, src);
     })();
     return () => { cancelled = true; };
@@ -1219,12 +1275,19 @@ export const PdfView: React.FC<{
     渲染不了 docx 时用页面视图。
   */
   const wordFlow = revOn && !!revision?.loadDocx && !!revView && !revView.pageLevel && !flowWhy;
+  /*
+    没有用户选过的视图时按改动多少自动选 —— **正在写的时候沿用开框时的那个**（`editing`，第 21 轮）：重载后出现了第一处改动也不自动换，
+    不然页底下的页级框、讲稿框会跟着页面视图一起卸掉。框关上之后照常自动选。
+  */
+  const heldModeRef = useRef<'page' | 'flow'>(items.length > 0 ? 'flow' : 'page');
+  if (!editing) heldModeRef.current = items.length > 0 ? 'flow' : 'page';
+  const viewPref = viewChoice ?? (editing ? heldModeRef.current : null);
   const flowMode = viewPref ?? (items.length > 0 ? 'flow' : 'page');
   const flowActive = wordFlow && flowMode === 'flow' && (display === 'all' || display === 'simple');
   flowActiveRef.current = flowActive;
   /*
-    **修订视图里照样能看 / 提批注**：已有的批注按原文 + 上下文在流式正文里标出来、状态标记接在后面；正在写的那一条（带 box 的）
-    的框贴在流式正文里那段字的正下方（正上方），和页面视图同一套规则（`FloatBox`，见 RevisionFlow）。
+    **修订视图里照样能看 / 提批注**：已有的批注按原文 + 上下文在流式正文里标出来、状态标记接在后面；正在写的那一条也标出来
+    （`active`）—— 它的框在 `pv-open-layer` 上，按这里标出来的那段字摆（`OpenBoxLayer`），和页面视图同一套规则。
   */
   const flowQuotes: FlowQuote[] = [];
   if (flowActive && quoteLayer && quoteTextsRef.current) {
@@ -1234,7 +1297,7 @@ export const PdfView: React.FC<{
         const t0 = texts[p - 1] || '';
         flowQuotes.push({
           key: m.key, kind: m.kind, quote: t0.slice(m.start, m.end), before: t0.slice(Math.max(0, m.start - 40), m.start), after: t0.slice(m.end, m.end + 40),
-          active: m.active, ...(m.badge ? { badge: <QuoteInlineBadge spec={m.badge} /> } : {}), ...(m.box ? { box: m.box } : {}),
+          active: m.active, ...(m.badge ? { badge: <QuoteInlineBadge spec={m.badge} /> } : {}),
         });
       }
     }
@@ -1294,11 +1357,27 @@ export const PdfView: React.FC<{
   }, [jumpGen]);
   /* 显示模式不是默认的时候顶部条也留着（改动清空了也能切回来，见 revisionBarShown） */
   const hasRev = revOn && !!revView && revisionBarShown({ total: nav.length + gonePageCount(revView.record?.stored || []), removed: revView.removed, compare: !!revView.compare, display });
+  /**
+   * 每一页上一次画出来多高（页框 `.pv-pdf-box`）—— 文档变短、那一页没了但上面有框开着（`keepPage`）时，占位那一行保持这个高度，
+   * 页底下的框不往上跳。
+   */
+  const pageHeightsRef = useRef<number[]>([]);
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    host.querySelectorAll(':scope > .rv-pdf-row:not(.rv-pdf-probe) > .rv-pdf-cell > .pv-pdf-box').forEach((el, i) => {
+      if (i < pages) pageHeightsRef.current[i] = (el as HTMLElement).offsetHeight;
+    });
+  });
+  /* 顶部条第一次出现正赶上用户在组字：等组字结束再出（已经出来的照常显示、照常更新） */
+  const barShownRef = useRef(false);
+  const showBar = hasRev && (barShownRef.current || !composingIn);
+  barShownRef.current = showBar;
   const snap = revView?.record?.snapshot;
   return (
     <div className="rv-pdf" ref={rootRef} tabIndex={-1}>
       {/* 顶部条：「累计 M 处改动（未定稿）· 本次 N 处 ·（第 x、y 页）↑ ↓ · 接受 / 拒绝 · 定稿 · 全部撤销 · 修订列表 · 显示模式」 */}
-      {hasRev && barOpen && (
+      {showBar && barOpen && (
         <RevisionBar
           className="pv-page-bar"
           items={items} pos={{ i: changeIdx, n: nav.length }} current={currentItem} go={go} focusId={focusId} actions={actions}
@@ -1321,7 +1400,7 @@ export const PdfView: React.FC<{
         />
       )}
       {/* 收起了顶部条（标记还在）：留一个小按钮，点开 */}
-      {hasRev && !barOpen && (
+      {showBar && !barOpen && (
         <button type="button" className="pv-change-btn pv-rev-reopen" onClick={() => setBarOpen(true)}>{t('Tracked changes ({n})', { n: nav.length })}</button>
       )}
       {hasRev && panelOpen && (
@@ -1344,22 +1423,32 @@ export const PdfView: React.FC<{
         /* 宽度用 CSS 变量下发 —— 一行一个把手，改的是同一个值（见 `sideW`） */
         style={sideW ? ({ ['--rv-side-w' as any]: `${sideW}px` }) : undefined}
       >
+        {/*
+          正在写的那个选区框住在这里（`onOpenLayer`，上层 portal 进来）：不在页 / 修订视图的节点下面，
+          换文档、页重画、切视图都不卸载它；零高、不占地方，叠在页上面（盖住高亮动画、修订标记，不被它们盖住）。
+        */}
+        {quoteOn && <div className="pv-open-layer" ref={openLayerRef} />}
         {flowActive && cur && (
           <RevisionFlowView load={revision!.loadDocx!} reloadKey={bytes} items={items} cur={cur.doc} quotes={flowQuotes}
             display={display === 'simple' ? 'simple' : 'all'} actions={readOnly ? null : actions}
             onBar={(id) => { const i = nav.findIndex((n) => n.id === id); if (i >= 0) focusChange(i); }}
             onUnavailable={(why) => setFlowWhy(why)} />
         )}
-        {doc && !flowActive && Array.from({ length: pages }, (_, i) => (
+        {doc && !flowActive && Array.from({ length: Math.max(pages, keepPage || 0) }, (_, i) => (
           <div className="rv-pdf-row" key={i}>
             <div
               /* 这次变了的页：闪一下 + 角标。两个类按批次交替 —— 换了动画名，同一页下次再变也会重新闪（不重挂这一格，免得页重画） */
               className={`rv-pdf-cell${fallbackSet.has(i + 1) && plan.marks ? ` pv-page-flash pv-flash-${(revView?.record?.seq || 0) % 2}` : ''}`}
               style={cellStyle}
             >
-              <PdfPage doc={doc} index={i + 1} width={col.pageW} rev={pageRev(i + 1)}
-                quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
-                quotePins={quoteLayer?.pinsFor?.(i + 1)} />
+              {/* 页没了、但这一页上有框开着（`keepPage`）：页的位置换成一行说明，后面的页底下 / 讲稿那一格位置不变（框不重建） */}
+              {i < pages ? (
+                <PdfPage doc={doc} index={i + 1} width={col.pageW} rev={pageRev(i + 1)}
+                  quoteMarks={quoteLayer ? quoteLayer.marksFor(i + 1) : undefined}
+                  quotePins={quoteLayer?.pinsFor?.(i + 1)} />
+              ) : (
+                <div className="rv-pdf-gone-page" role="status" style={pageHeightsRef.current[i] ? { minHeight: pageHeightsRef.current[i] } : undefined}>{t('Page {n} is no longer in the document (it got shorter); what you are writing is kept', { n: i + 1 })}</div>
+              )}
               {fallbackSet.has(i + 1) && (plan.marks || plan.bars) && <span className="pv-page-badge" title={t('Changed since the baseline (page level: the text of this page could not be compared)')}>{t('Changed')}</span>}
               {overlayFor?.(i + 1)}
               {/* 版面那条通道的入口挂在页底下（`belowFor`） */}

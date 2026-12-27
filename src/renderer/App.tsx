@@ -47,7 +47,7 @@ import { previewTooLarge } from './previewChanges';
 import { FileEventCoalescer, fileChangeAction, loadedVersionAction, pendingMarksIn, REVIEW_MARKS_KEY, type FileChangeOrigin } from './externalChange';
 import { PreviewFind } from './components/PreviewFind';
 import { findOwner, isInPreview, previewSearchable } from './previewFind';
-import { ReadPositionKeeper, scrollHostOf, restoreScroll, restoreToAnchor } from './tabScroll';
+import { ReadPositionKeeper, scrollHostOf, restoreScroll, restoreToAnchor, typingIn } from './tabScroll';
 import { tabKeyOf, tabsForSession, findSessionTab, activeTabOf, withActive, addSessionTab, closeSessionTab, dropSessionsTabs, goneSessionIds, splitGoneSessions, moveSessionTabs, opensInView, serializeSessionTabs, parseSavedSessionTabs, restoreSessionTabs } from './sessionFileTabs';
 import { IconClose, IconLogs, EngineIcon } from './components/Icons';
 import { Toasts, showToast } from './components/Toasts';
@@ -3153,6 +3153,8 @@ const App: React.FC = () => {
     if (!body) return;
     reapplyReadRef.current = () => {
       if (scrollRestoreStopRef.current) return;
+      /* 用户正在预览里的框里打字（第 21 轮）：重载后的就绪事件不滚 —— 立刻滚、停下来补滚都不做，正在写的框不被挪走 */
+      if (typingIn(body, document.activeElement)) return;
       const tab = fileTabsRef.current.find((t) => t.id === activeFileTabIdRef.current);
       const a = tab ? readAnchorRef.current[previewZoomKey(tab.ownerSessionId, tab.path)] : undefined;
       if (a && body.isConnected) applyReadAnchor(scrollHostOf(body), a);

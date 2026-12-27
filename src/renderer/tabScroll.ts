@@ -160,3 +160,14 @@ export class ReadPositionKeeper {
   get pending(): boolean { return this.timer !== null; }
   cancel(): void { if (this.timer) clearTimeout(this.timer); this.timer = null; }
 }
+
+/**
+ * **用户正在预览里打字**（框里的 textarea / input / 可编辑区域有焦点）—— 第 21 轮：「修改过程中会打断正在写的 comment」。
+ * 这时文档重载发的就绪事件**不按阅读位置去滚**（不立刻滚、也不等用户停下来再补滚）：一滚，正在写的框就被挪走了。
+ */
+export function typingIn(root: { contains(node: Node | null): boolean } | null | undefined, active: Element | null | undefined): boolean {
+  if (!root || !active || !root.contains(active)) return false;
+  const tag = active.tagName;
+  return tag === 'TEXTAREA' || (tag === 'INPUT' && !/^(button|checkbox|radio|range|submit|reset|file|color)$/i.test((active as HTMLInputElement).type || ''))
+    || (active as HTMLElement).isContentEditable === true;
+}

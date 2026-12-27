@@ -104,7 +104,7 @@ describe('窄预览栏 + 放大：框不宽过看得见的那一块（审查意�
   test('接线：FloatBox 和工具条都按可见宽度限宽；工具条放不下一排就折行', () => {
     const FB = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/FloatBox.tsx'), 'utf8');
     assert.ok(FB.includes('const maxW = floatMaxWidth({ view, area, margin: 4 });'));
-    assert.ok(FB.includes('maxWidth: maxW,'));
+    assert.ok(FB.includes('maxWidth: shown.maxW,'));
     const RV = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/ReviewPane.tsx'), 'utf8');
     assert.ok(RV.includes("const barMaxW = floatMaxWidth({ view, area: barArea, margin: 4 });"));
     assert.ok(RV.includes("maxWidth: barMaxW, flexWrap: 'wrap'"));
@@ -121,14 +121,17 @@ describe('状态标记放在哪', () => {
 describe('接线：选中文字批注的框跟着选区，不再从页底下（quoteRows / belowFor）出来', () => {
   const RV = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/ReviewPane.tsx'), 'utf8');
   const PV = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/PdfView.tsx'), 'utf8');
-  test('开着的那条的框交给 PdfView，画在这段高亮旁边（QuoteFloat 按 placeQuoteFloat 摆）', () => {
+  test('开着的那条的框贴在这段高亮旁边（第 21 轮：框在 pv-open-layer 上、OpenBoxLayer 量位置，再按 placeQuoteFloat 摆）', () => {
     const marks = RV.slice(RV.indexOf('marksFor: (page) =>'), RV.indexOf('onSelect: setQuoteSel,'));
-    assert.ok(marks.includes('box: quoteOpen === k ? quoteBox(k, hit.page) : undefined,'));
+    assert.ok(!marks.includes('box:'));
     assert.ok(marks.includes('badge: quoteOpen === k ? undefined : quoteBadge(k),'));
+    assert.ok(RV.includes('{openSel.dx ? directEditBox(openPage) : quoteBox(openSel.key, openPage)}'));
     /* 摆法在共用的 FloatBox 里（页面视图、修订视图都用它，第 14 轮）：页面视图把比例坐标换成像素交给它 */
     const FB = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/FloatBox.tsx'), 'utf8');
     assert.ok(FB.includes('const at = placeQuoteFloat({ rects, box: { w: Math.min(size.w, maxW), h: size.h }, area, view, gap: 6, margin: 4 });'));
-    assert.ok(PV.includes('<FloatBox rects={fracToPx(boxes, area)} area={area} containerSel=".pv-pdf-box">{children}</FloatBox>'));
+    const OB = fs.readFileSync(path.join(process.cwd(), 'src/renderer/components/OpenBoxLayer.tsx'), 'utf8');
+    assert.ok(OB.includes('<FloatBox rects={placed.rects} area={placed.area} containerSel=".pv-open-layer" frozen={composing}>'));
+    assert.ok(!PV.includes('QuoteFloat'));
   });
   test('页底下那份列表只列找不到位置的那几条（原文已变 / 页没了 / 还没核对）', () => {
     const rows = RV.slice(RV.indexOf('const quoteRows = '), RV.indexOf('const quoteBar = '));
