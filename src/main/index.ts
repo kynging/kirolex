@@ -227,6 +227,8 @@ import { isKirolexNote, modelFacing, stripKirolexNotes, KIROLEX_NOTE_OPENINGS, N
 import { pickTitleBackfills, displayTitleFor } from './titleBackfill.ts';
 import { newQuestionCard, closeQuestionCard, buildAcceptContent, elicitationResult, questionTailText, type QuestionCard, type QuestionStatus, type QuestionValue } from './elicitation.ts';
 import { ReviewedPaths, remoteReviewKey, pickReviewTarget, writeTextVia, reviewBackupPrefix, reviewBackupsToPrune, type ReviewTarget } from './reviewAccess.ts';
+import { type DocxAnchor } from './docxReplace.ts';
+import { replaceInDocxFile } from './docxReplaceFile.ts';
 import { parseRevised, keepHeading, settlePatchRevision, patchWritten,reviseInSessionPrompt, replyUsable, reviseSlideTextPrompt, parseSlideEdits } from './reviseBlock.ts';
 import { applyRevision, type ReviewApply } from './reviewApply.ts';
 import {
@@ -22733,6 +22735,45 @@ ${hint}` : ''}` };
     }
     try { return fs.readFileSync(t.want, 'utf-8'); } catch { return null; }
   };
+  /**
+   * **✎ 直接改 Word 里的一段字**（第 14 轮）—— 不经模型：按「原文 + 前后文」在 docx 的 document.xml 里精确替换（`docxReplace.ts`）。
+   * 和 `review:write-file` 同一道闸（`reviewTarget`：这条会话读过这份文件）；写前备份 + file-history 快照（`noteKirolexWrite`，
+   * 修订模式据此把这次改动记成 KiroLex 写的那一次 —— 删除线原文 + 新文字，可以逐处接受 / 撤销）；写完读回来再核一遍。
+   * 做不到（跨段落 / 单元格、出现多处分不出、找不到、不是 .docx、远端）给 `code` + 原因，渲染端据此给「交给会话改」。
+   */
+  ipcMain.handle('docx:replace-text', async (_event, sessionId: string | null | undefined, filePath: string, anchor: DocxAnchor, text: string) => {
+    { const advRefused = sessionId ? refuseAdvancedOnly(sessionId, 'docx:replace-text') : null; if (advRefused) return { ok: false, code: 'refused', error: advRefused }; }
+    const t = reviewTarget(sessionId, filePath);
+    if (!t.ok) return { ok: false, code: 'refused', error: t.error };
+    if (t.remote) return { ok: false, code: 'remote', error: tr('This file is on {host}; it cannot be edited in place here', { host: remoteHostLabel(t.remote) }) };
+    const want = t.want;
+    if (!/\.docx$/i.test(want)) return { ok: false, code: 'format', error: tr('Only .docx files can be edited in place (this one is {ext})', { ext: path.extname(want) || '?' }) };
+    const a: DocxAnchor = { quote: String(anchor?.quote ?? ''), before: String(anchor?.before ?? ''), after: String(anchor?.after ?? '') };
+    const next = String(text ?? '');
+    /* 同一份文件的直接保存串行；写之前再读一次盘，读完之后会话 / 外部写过就不写（docxReplaceFile.ts） */
+    const res = await replaceInDocxFile(want, a, next, {
+      backup: (before) => !!saveReviewBackup(want, before),
+      note: (buf) => noteKirolexWrite(want, buf),
+    });
+    if (!res.ok) {
+      const why = res.code === 'not-found' ? tr('The selected text was not found in the document (it may have been changed)')
+        : res.code === 'ambiguous' ? tr('The selected text appears {n} times in the document and the surrounding text does not tell them apart', { n: res.detail || '?' })
+        : res.code === 'cross-paragraph' ? tr('The selection spans more than one paragraph')
+        : res.code === 'cross-cell' ? tr('The selection spans more than one table cell')
+        : res.code === 'special' ? (res.detail === 'newline' ? tr('The new text has a line break') : tr('The selection contains a tab or a line break'))
+        : res.code === 'verify' ? tr('The replacement could not be checked, so nothing was written')
+        : res.code === 'read' ? tr('Cannot read this file: {file}', { file: want })
+        : res.code === 'backup' ? tr('Backup before writing failed: there is no copy to roll back to, so nothing was changed. Check that ~/.kirolex/backups is writable.')
+        : res.code === 'changed' ? tr('The file was changed by something else while saving, so nothing was written. Your text is kept; save again')
+        : res.code === 'write' ? String(res.error || 'write failed')
+        : res.code === 'written-unverified' ? tr('The file was written, but reading it back did not show the new text; check the file (the previous version is in 🕘 History)')
+        : tr('This file could not be read as a Word document');
+      logger.info('review', `docx replace refused (${res.code}) ${path.basename(want)}`);
+      return { ok: false, code: res.code === 'written-unverified' ? 'verify' : res.code, error: why };
+    }
+    logger.info('review', `docx replace ok ${path.basename(want)} (${a.quote.length} → ${next.length} chars) session=${sessionId || '(none)'}`);
+    return { ok: true, path: want };
+  });
   /* `expectBase`（可选）：盘上此刻不是这一份就不写 —— 侧栏撤销「AI 刚改过」那一处用它，不会盖掉预览还没刷出来的改动 */
   ipcMain.handle('review:write-file', async (_event, sessionId: string | null | undefined, filePath: string, text: string, expectBase?: unknown) =>
     writeReviewFile(sessionId, filePath, text, typeof expectBase === 'string' ? expectBase : undefined));

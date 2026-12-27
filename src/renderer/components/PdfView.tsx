@@ -18,7 +18,8 @@ import { RevisionFlowView, type FlowQuote } from './RevisionFlow';
 import { flowSelection, locateText, revAnchor } from '../revisionFlow';
 import { historyWhen } from '../fileHistoryView';
 import { pageTextOfItems, type QuoteKind } from '../pdfQuote';
-import { placeQuoteFloat, quoteBadgeSpot } from '../quoteFloat';
+import { quoteBadgeSpot, fracToPx, type FloatRect } from '../quoteFloat';
+import { FloatBox } from './FloatBox';
 import { usePreviewZoom } from '../previewZoomContext';
 import { signalPreviewJump, signalPreviewReady } from '../zoomAnchor';
 // eslint-disable-next-line import/no-unresolved
@@ -284,55 +285,10 @@ export function quoteSpot(key: string): { page: number; x: number; y: number } |
   return lastQuoteSpot.get(key);
 }
 
-/**
- * **写意见的框，浮在选中的文字下面**（第 11 轮「不要放到这一页的下面」）—— 页这一格里的浮层（跟着页滚），
- * 位置按 `placeQuoteFloat` 算：最后一行底边往下、对齐选区起点，放不下翻到上面，左右不出这一格。量一次框多大再摆。
- */
-const QuoteFloat: React.FC<{ boxes: Array<{ x: number; y: number; w: number; h: number }>; area: { w: number; h: number }; children: React.ReactNode }> = ({ boxes, area, children }) => {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [size, setSize] = useState({ w: 0, h: 0 });
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const measure = () => {
-      const r = el.getBoundingClientRect();
-      setSize((cur) => (Math.abs(cur.w - r.width) > 0.5 || Math.abs(cur.h - r.height) > 0.5 ? { w: r.width, h: r.height } : cur));
-    };
-    measure();
-    /* 写着写着框变高了（换行）也重新摆 —— 翻到上面的那种要往上挪 */
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-  /*
-    这一页看得见的那一段（预览栏放大之后页比栏宽、横着滚）：框夹在它里面，不出预览栏 —— 横着滚的时候跟着重摆
-  */
-  const [view, setView] = useState<{ left: number; right: number } | undefined>(undefined);
-  useLayoutEffect(() => {
-    const el = ref.current;
-    const page = el?.parentElement?.closest('.pv-pdf-box') as HTMLElement | null;
-    const host = el?.closest('.rv-pdf-pages') as HTMLElement | null;
-    if (!page || !host) return;
-    const measure = () => {
-      const p = page.getBoundingClientRect();
-      const h = host.getBoundingClientRect();
-      const next = { left: Math.round(h.left - p.left), right: Math.round(h.left + host.clientWidth - p.left) };
-      setView((cur) => (cur && cur.left === next.left && cur.right === next.right ? cur : next));
-    };
-    measure();
-    host.addEventListener('scroll', measure, { passive: true });
-    return () => host.removeEventListener('scroll', measure);
-  }, [area.w]);
-  const px = boxes.map((b) => ({ x: b.x * area.w, y: b.y * area.h, w: b.w * area.w, h: b.h * area.h }));
-  const at = placeQuoteFloat({ rects: px, box: size, area, view, gap: 6, margin: 4 });
-  return (
-    <div
-      ref={ref}
-      className={`pv-quote-float${at?.above ? ' above' : ''} nopan nodrag`}
-      style={{ left: at?.left ?? 0, top: at?.top ?? 0, visibility: at ? undefined : 'hidden' }}
-    >{children}</div>
-  );
-};
+/** 页面视图：选区是这一页上的比例坐标（文字层量的）—— 按这一页此刻的大小换成像素（缩放、栏宽变了也对得上）再贴 */
+const QuoteFloat: React.FC<{ boxes: FloatRect[]; area: { w: number; h: number }; children: React.ReactNode }> = ({ boxes, area, children }) => (
+  <FloatBox rects={fracToPx(boxes, area)} area={area} containerSel=".pv-pdf-box">{children}</FloatBox>
+);
 
 /** 修订视图（Word 流式）里的批注状态标记：接在那段字后面（行内），悬停或点一下展开同样的小浮层 */
 const QuoteInlineBadge: React.FC<{ spec: QuoteBadgeSpec }> = ({ spec }) => {
@@ -1084,13 +1040,24 @@ export const PdfView: React.FC<{
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed) quoteRef.current?.onSelect(null);
     };
+    /* 选着字滚动（页列表 / 修订视图都在 .rv-pdf-pages 里滚）：选区在屏幕上的位置变了，重新报一次 —— 工具条跟着选区走 */
+    let frame = 0;
+    const onScroll = () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || frame) return;
+      frame = window.requestAnimationFrame(() => { frame = 0; report(); });
+    };
+    const root = rootRef.current;
     document.addEventListener('mouseup', onUp);
     document.addEventListener('keyup', onUp);
     document.addEventListener('selectionchange', onChange);
+    root?.addEventListener('scroll', onScroll, { capture: true, passive: true });
     return () => {
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('keyup', onUp);
       document.removeEventListener('selectionchange', onChange);
+      root?.removeEventListener('scroll', onScroll, true);
+      if (frame) window.cancelAnimationFrame(frame);
     };
   }, [quoteOn]);
 
@@ -1257,10 +1224,9 @@ export const PdfView: React.FC<{
   flowActiveRef.current = flowActive;
   /*
     **修订视图里照样能看 / 提批注**：已有的批注按原文 + 上下文在流式正文里标出来、状态标记接在后面；正在写的那一条（带 box 的）
-    停靠在修订视图顶上（选中的字下面那个浮框在流式视图里没有页可贴）。
+    的框贴在流式正文里那段字的正下方（正上方），和页面视图同一套规则（`FloatBox`，见 RevisionFlow）。
   */
   const flowQuotes: FlowQuote[] = [];
-  let flowOpenBox: React.ReactNode = null;
   if (flowActive && quoteLayer && quoteTextsRef.current) {
     const texts = quoteTextsRef.current;
     for (let p = 1; p <= pages; p += 1) {
@@ -1268,9 +1234,8 @@ export const PdfView: React.FC<{
         const t0 = texts[p - 1] || '';
         flowQuotes.push({
           key: m.key, kind: m.kind, quote: t0.slice(m.start, m.end), before: t0.slice(Math.max(0, m.start - 40), m.start), after: t0.slice(m.end, m.end + 40),
-          active: m.active, ...(m.badge ? { badge: <QuoteInlineBadge spec={m.badge} /> } : {}),
+          active: m.active, ...(m.badge ? { badge: <QuoteInlineBadge spec={m.badge} /> } : {}), ...(m.box ? { box: m.box } : {}),
         });
-        if (m.box) flowOpenBox = m.box;
       }
     }
   }
@@ -1379,7 +1344,6 @@ export const PdfView: React.FC<{
         /* 宽度用 CSS 变量下发 —— 一行一个把手，改的是同一个值（见 `sideW`） */
         style={sideW ? ({ ['--rv-side-w' as any]: `${sideW}px` }) : undefined}
       >
-        {flowActive && flowOpenBox && <div className="rev-flow-quote-dock nopan nodrag">{flowOpenBox}</div>}
         {flowActive && cur && (
           <RevisionFlowView load={revision!.loadDocx!} reloadKey={bytes} items={items} cur={cur.doc} quotes={flowQuotes}
             display={display === 'simple' ? 'simple' : 'all'} actions={readOnly ? null : actions}

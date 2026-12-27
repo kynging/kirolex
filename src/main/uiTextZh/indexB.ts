@@ -319,4 +319,17 @@ export const ZH_INDEX_B: Record<string, string> = {
   // ── 会话交付物的历史版本（fileHistory.ts / index.ts historyBeforeTurn）──
   '🕘 Saving the current version of the files in this chat before the model starts (so any change it makes can be undone)…':
     '🕘 正在保留这条会话里各份文件的当前版本，保留完再让模型开始（这样它改了什么都能恢复回来）…',
+  // ── ✎ 直接改 Word 里的一段字（docx:replace-text / docxReplace.ts）──
+  'This file is on {host}; it cannot be edited in place here': '这份文件在 {host} 上，没法在这里当场改',
+  'Only .docx files can be edited in place (this one is {ext})': '只有 .docx 能当场改（这份是 {ext}）',
+  'The selected text was not found in the document (it may have been changed)': '文档里找不到选中的这段字（可能已经被改过）',
+  'The selected text appears {n} times in the document and the surrounding text does not tell them apart': '选中的这段字在文档里出现了 {n} 处，前后文也分不出是哪一处',
+  'The selection spans more than one paragraph': '选中的字跨了段落',
+  'The file was changed by something else while saving, so nothing was written. Your text is kept; save again': '保存时这份文件被别的改动改过了，这次没写进去。你写的字还在，再保存一次',
+  'The selection spans more than one table cell': '选中的字跨了表格的单元格',
+  'The new text has a line break': '新文字里有换行',
+  'The selection contains a tab or a line break': '选中的字里有制表符或换行',
+  'The replacement could not be checked, so nothing was written': '替换之后核对不上，所以没写',
+  'This file could not be read as a Word document': '这份文件读不出 Word 文档的内容',
+  'The file was written, but reading it back did not show the new text; check the file (the previous version is in 🕘 History)': '已经写进文件，但读回来没看到新文字；请检查一下这份文件（改之前的那一版在 🕘 历史里）',
 };

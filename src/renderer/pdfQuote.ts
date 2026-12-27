@@ -238,3 +238,6 @@ export function restoreQuotes(raw: unknown): Record<string, QuoteMark> {
   }
   return out;
 }
+
+/** 选中的原文压成一行（中文之间的折行直接接上）—— ✎ 直接改的框里预填它 */
+export const quoteOneLine = (s: string): string => oneLine(s);

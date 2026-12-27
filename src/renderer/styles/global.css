@@ -11925,6 +11925,11 @@ body.rv-col-resizing .rv-pdf-grip { background: var(--accent); }
 .rv-quote-bar button:hover { border-color: var(--accent); background: var(--bg-hover); }
 .rv-quote-bar .rv-quote-bar-drop { color: var(--error); }
 .rv-quote-bar .rv-quote-bar-insert { color: var(--success); }
+/* ✎ 直接改；PDF / 别的格式改不了时置灰（title 里写原因） */
+.rv-quote-bar .rv-quote-bar-edit { color: var(--accent); }
+.rv-quote-bar button:disabled { opacity: .45; cursor: not-allowed; }
+/* 输入框上下都放不下时限了高：框内部滚动 */
+.pv-quote-float.capped { overscroll-behavior: contain; }
 /* 每页底下列出的那几条对着原文的标记 */
 .rv-quote-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
 .rv-quote-orig { color: var(--text-secondary); margin-right: 4px; white-space: nowrap; }
@@ -12066,10 +12071,6 @@ mark.rev-quote.active { box-shadow: 0 0 0 2px rgba(214, 158, 0, .9); }
 .rev-quote-status { position: relative; display: inline-block; vertical-align: baseline; margin: 0 2px; }
 .rev-quote-status .pv-quote-pop { left: 0; }
 .rev-quote-status:hover .pv-quote-pop, .rev-quote-status.open .pv-quote-pop { display: block; }
-.rev-flow-quote-dock {
-  position: sticky; top: 0; z-index: 8; margin: 4px 2px 8px; padding: 6px 8px;
-  background: var(--bg-secondary); border: 1px solid var(--border-strong); border-radius: 8px; box-shadow: 0 6px 18px rgba(0, 0, 0, .22);
-}
 /* 悬停 / 点中一处修订：小浮层「✓ 接受 / ↶ 拒绝」 */
 .pv-rev-hover {
   position: fixed; z-index: 1400; display: flex; gap: 4px; padding: 3px;

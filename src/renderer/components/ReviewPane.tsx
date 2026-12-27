@@ -1,11 +1,13 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CommentBox, CommentOpener } from './CommentBox';
+import { placeQuoteFloat, floatMaxWidth } from '../quoteFloat';
+import { checkHandResult, handInstruction, parseHandInstruction } from '../directEditHand';
 import { PdfView, quoteSpot, type QuoteSelection, type QuoteBadgeSpec, type PdfRevisionApi } from './PdfView';
 import { rejectInstruction, rejectStillThere, type RevItem } from '../revisionModel';
 import { docTextSince } from '../revisionClient';
 import {
   anchorFromRange, locateQuote, parseQuoteKey, quoteAlive, quoteHandOffRules, quoteKey, quotePromptLine, quotesToSave, restoreQuotes,
-  liveQuotes, newQuoteId, shortQuote, quoteListPage, type QuoteHit, type QuoteKind, type QuoteMark, type QuoteStatus,
+  liveQuotes, newQuoteId, shortQuote, quoteListPage, type QuoteHit, type QuoteKind, type QuoteMark, type QuoteStatus, quoteOneLine, type QuoteAnchor,
 } from '../pdfQuote';
 import { pageBlocks, lineBlocks, dropSpan, displayGroups, groupAnchorOf, mdLine, spanRange, shouldBumpMark, sliceLines, spliceLines, insertAfterLines, deleteLines, patchReplyOutcome, locateBlock, backupThenSend, clearSent, createSubmitGate, submitFromBox, type ReviewBlock, WORD_LIVE_RE, wordLivePrompt, newWordLiveTag, runWordLiveJob, quoteSendPlan, type WordLiveIo } from '../reviewBlocks';
 import { rewritePatch, singleRange, exactKeep, type EditRange } from '../rewritePatch';
@@ -451,10 +453,21 @@ export const ReviewPane: React.FC<{
     const timer = window.setTimeout(() => setLiveDone((cur) => cur.slice(1)), 15000);
     return () => window.clearTimeout(timer);
   }, [liveDone]);
+  /**
+   * **✎ 直接改**开着的那一处（第 14 轮）：选中的原文锚点 + 框里的字（预填原文）+ 在写 / 没写成的原因；`fallback` = 能「交给会话改」。
+   * 不是标记：「保存」就当场写进 .docx。同一时间只开一个框（`closeBoxes` 也关它）。
+   */
+  const [directEdit, setDirectEdit] = useState<{ key: string; anchor: QuoteAnchor; text: string; busy?: boolean; why?: string; fallback?: boolean } | null>(null);
   /** 哪一条对着原文的框开着（💬 / ＋）。 */
   const [quoteOpen, setQuoteOpen] = useState<string | null>(null);
   /** 此刻选中的那一段字（出浮动工具条）。 */
   const [quoteSel, setQuoteSel] = useState<QuoteSelection | null>(null);
+  /** 工具条自己量出来的大小（贴在选区下方 / 上方、右边往回收都按它算；没量到之前按一个常见宽度） */
+  const [quoteBarSize, setQuoteBarSize] = useState({ w: 330, h: 34 });
+  useLayoutEffect(() => {
+    const el = rootRef.current?.querySelector('.rv-quote-bar') as HTMLElement | null;
+    if (el && (Math.abs(el.offsetWidth - quoteBarSize.w) > 1 || Math.abs(el.offsetHeight - quoteBarSize.h) > 1)) setQuoteBarSize({ w: el.offsetWidth, h: el.offsetHeight });
+  });
   /** 整份文档每一页此刻的文字（PdfView 取完交上来）—— 按原文 + 上下文找回每一条在哪；null = 还没取到。 */
   const [pageTexts, setPageTexts] = useState<string[] | null>(null);
   /**
@@ -580,15 +593,16 @@ export const ReviewPane: React.FC<{
     setEditAt(kind === 'edit' ? at : null);
     setNoteOpenAt(null);
     setQuoteOpen(null);
+    setDirectEdit(null);
   };
-  const closeBoxes = () => { setOpenAt(null); setInsertAt(null); setEditAt(null); setNoteOpenAt(null); setQuoteOpen(null); };
+  const closeBoxes = () => { setOpenAt(null); setInsertAt(null); setEditAt(null); setNoteOpenAt(null); setQuoteOpen(null); setDirectEdit(null); };
 
   /* 换文件时把镜像清掉 —— 不清的话新文件会被"同一份"那个判断当成旧的，于是不重画 */
   useEffect(() => { lastPdfRef.current = null; lastHashRef.current = null; bytesRef.current = null; }, [path]);
   /* ✎ 直接改讲稿的框只属于开它的那份文件 —— 换了文件还开着，「保存」就会把那几行字写进另一份 deck 的同一页 */
   useEffect(() => { setNoteEdit(null); }, [path]);
   /* 页文字、选区、开着的框都属于上一份文件 */
-  useEffect(() => { setPageTexts(null); setQuoteSel(null); setQuoteOpen(null); }, [path]);
+  useEffect(() => { setPageTexts(null); setQuoteSel(null); setQuoteOpen(null); setDirectEdit(null); }, [path]);
 
   useEffect(() => {
     if (!isDeck) return;
@@ -825,6 +839,10 @@ export const ReviewPane: React.FC<{
    * 每一条确认就单独交给会话（`queueWordLive`），没有「提交」、没有「已标记 N 处」。PPT / PDF / 文本照旧积累模式。
    */
   const wordLive = isDeck && on && !!onSubmit && WORD_LIVE_RE.test(path);
+  /** ✎ 直接改：只有 Word 的 .docx / .doc（.doc 主进程会说改不了、给「交给会话改」）；PDF 的原文改不了 */
+  const directEditable = quotable && /\.(docx|doc)$/i.test(path);
+  /** ✎ 那一处此刻在文档里的位置（贴框用；还没取到页文字 / 找不到 = 没法贴在页上，框在那一页底下） */
+  const directHit = useMemo(() => (directEdit && pageTexts ? locateQuote(pageTexts, directEdit.anchor) : null), [directEdit?.anchor, pageTexts]);
   /**
    * 每一条对着原文的标记**此刻**在哪（页号 + 那一页文字里的偏移）—— 按原文 + 上下文找（`locateQuote`）：文档改过、
    * 这句挪了页也找得到；原文出现几次时上下文认出是哪一处；找不到是 null（「原文已变」，不发）。文字还没取到时没有这一项。
@@ -1757,7 +1775,7 @@ export const ReviewPane: React.FC<{
    * 改好了：这条标记摘掉，原位说一句「已改好」（文件那边照常实时重载、高亮改动处）；没改成：标记放回去、写上原因，旁边「重试」。
    * `key` 是这条标记的键（页号 / `+页` / `drop:页` / `qc:…` / `whole`）—— 在队列里时照标记落盘，reload 回来照现有规矩放回。
    */
-  const queueWordLive = (key: string, kind: Job['kind'], page: number, text: string, plan: WordLivePlan, label: string) => {
+  const queueWordLive = (key: string, kind: Job['kind'], page: number, text: string, plan: WordLivePlan, label: string, verify?: () => Promise<string | null>) => {
     if (!sessionId || !onSubmit) return;
     watchFileChanges();
     const send = onSubmit;
@@ -1793,6 +1811,9 @@ export const ReviewPane: React.FC<{
       };
       const res = await runWordLiveJob(io, tag);
       if ('cancelled' in res) return false;
+      /* 改完再核对一次（✎ 交给会话改的那种：新文字确实出现在文档里）—— 没对上就当没改成 */
+      const bad = res.ok && verify ? await verify() : null;
+      if (bad) { putBack(); livePane().setApplyNote((cur) => ({ ...cur, [key]: bad })); return false; }
       if (res.ok) {
         if (isQuote) livePane().setQuotes((cur) => { if (!(key in cur)) return cur; const n = { ...cur }; delete n[key]; return n; });
         livePane().setMarkOrder((cur) => { if (!(key in cur)) return cur; const n = { ...cur }; delete n[key]; return n; });
@@ -1887,7 +1908,7 @@ export const ReviewPane: React.FC<{
    * 先在当前这一版文档里找它：**找不到（原文已变）不发**；还没核对完的，刚选出来的（`fresh`，选区本身就在这一版上）照发，
    * 放回来的那种等核对完再发。
    */
-  const sendQuote = (key: string, fresh?: QuoteMark) => {
+  const sendQuote = (key: string, fresh?: QuoteMark, opts?: { text?: string }) => {
     const m = fresh ?? quotes[key];
     if (!m) return;
     const hit = pageTexts ? locateQuote(pageTexts, m.anchor) : undefined;
@@ -1899,13 +1920,24 @@ export const ReviewPane: React.FC<{
       setApplyNote((cur) => ({ ...cur, [key]: t('Still checking this text against the current version; send it again in a moment') }));
       return;
     }
-    const text = m.kind === 'drop' ? '' : String(draftLive[key] || '').trim();
+    const text = m.kind === 'drop' ? '' : String(opts?.text ?? draftLive[key] ?? '').trim();
     if (m.kind !== 'drop' && !text) return;
     setQuoteOpen((cur) => (cur === key ? null : cur));
     const page = hit?.page ?? m.anchor.page;
     /* 轮到它时再按最新那一版找一次（`quoteSendPlan`）：前面排着的那几条可能把这句话改掉了 */
+    /*
+      ✎「交给会话改」的那种（草稿就是写死的那句指令）：首次发送、重试、恢复后再发都从草稿认出来，改完用同一条规则核对 ——
+      按原文的上下文看目标位置确实换成了新文字（`checkHandResult`）；取不到最新的文字也算没核对上
+    */
+    const handWant = m.kind === 'revise' ? parseHandInstruction(m.anchor.quote, text) : null;
+    const verify = handWant === null ? undefined : async () => {
+      const r = checkHandResult(await freshTexts(() => false), m.anchor, handWant);
+      return r === 'ok' ? null
+        : r === 'unreadable' ? t('Could not check the result: the latest text of the document could not be read')
+        : t('Not changed: after that turn the selected text was not replaced with the new text');
+    };
     queueWordLive(key, m.kind === 'drop' ? 'delete' : m.kind === 'insert' ? 'insert' : 'revise', page, text,
-      async (tag, cancelled) => quoteSendPlan(await freshTexts(cancelled), m, text, path, tag), `${QUOTE_GLYPH[m.kind]}「${shortQuote(m.anchor.quote)}」`);
+      async (tag, cancelled) => quoteSendPlan(await freshTexts(cancelled), m, text, path, tag), `${QUOTE_GLYPH[m.kind]}「${shortQuote(m.anchor.quote)}」`, verify);
   };
   /** Word 实时改：按页的 💬（改这一页）/ ＋（在这一页后面加）/ ✕（删掉这一页）/ 整份的意见，各自一条。 */
   const sendPage = (page: number) => {
@@ -2017,6 +2049,94 @@ export const ReviewPane: React.FC<{
    * 浮动工具条上点了一种 —— 把此刻选中的那段记成一条锚点（页号 + 原文 + 前后各约 40 字，`anchorFromRange`）。
    * ✕ 不用写字，当场就是一条标记；💬 / ＋ 在那一页底下开一个和页级 💬 / ＋ 一样的框。
    */
+  /**
+   * **✎ 直接改**（第 14 轮：「首先没有直接修改文字的选项」）—— 选中的那段字原地变成一个编辑框（预填原文），改完 Enter / 保存：
+   * 不经模型，主进程按「原文 + 前后文」在 .docx 里精确替换（`docx:replace-text`，写前备份 + file-history；修订模式把它记成一处改动，
+   * 删除线原文 + 新文字，可以逐处接受 / 撤销）。做不到（跨段落 / 单元格、出现多处分不出、找不到、不是 .docx）时框里写明原因，
+   * 给「交给会话改」—— 走 💬 那条队列，指令写死为「把『原文』逐字替换成『新文字』，其他一律不动」，改完核对新文字确实在文档里。
+   */
+  const startDirectEdit = () => {
+    const sel = quoteSel;
+    if (!sel) return;
+    const anchor = anchorFromRange(sel.text, sel.start, sel.end, sel.page);
+    window.getSelection()?.removeAllRanges();
+    setQuoteSel(null);
+    if (!anchor) return;
+    closeBoxes();
+    setDirectEdit({ key: `dx:${newQuoteId()}`, anchor, text: quoteOneLine(anchor.quote) });
+  };
+  const saveDirectEdit = async () => {
+    const d = directEdit;
+    if (!d || d.busy || !sessionId) return;
+    const next = d.text;
+    /* 一个字没动：关掉就行 */
+    if (next === quoteOneLine(d.anchor.quote)) { setDirectEdit(null); return; }
+    setDirectEdit({ ...d, busy: true, why: undefined, fallback: false });
+    let res: { ok: boolean; code?: string; error?: string } | undefined;
+    try {
+      res = await window.kiroApi.docxReplaceText?.(sessionId, path, { quote: d.anchor.quote, before: d.anchor.before, after: d.anchor.after }, next);
+    } catch (err: any) { res = { ok: false, error: String(err?.message || err) }; }
+    if (res?.ok) { setDirectEdit((cur) => (cur && cur.key === d.key ? null : cur)); return; }
+    /* 备份没成、没权限写：交给会话也一样不该写 —— 不给那个按钮 */
+    /* 保存时文件被别的改动改过（changed）：保留框里的字，再保存一次就行，不用交给会话 */
+    const canHand = wordLive && res?.code !== 'backup' && res?.code !== 'refused' && res?.code !== 'changed';
+    setDirectEdit((cur) => (cur && cur.key === d.key ? {
+      ...cur, busy: false, fallback: canHand,
+      why: t("Couldn't change it here: {why}", { why: res?.error || t('unknown reason') }),
+    } : cur));
+  };
+  /** 交给会话改：变成一条 💬（同一套排队 / 实时改 / 状态标记），指令写死；改完核对新文字确实出现在文档里 */
+  const handDirectEdit = () => {
+    const d = directEdit;
+    if (!d) return;
+    const key = quoteKey('revise', newQuoteId());
+    const mark: QuoteMark = { kind: 'revise', anchor: d.anchor };
+    const want = d.text;
+    const instruction = handInstruction(d.anchor.quote, want);
+    setQuotes((cur) => ({ ...cur, [key]: mark }));
+    /* 指令就是这条标记的草稿 —— 重试 / 恢复后再发还是这句、还是同一条核对（见 sendQuote） */
+    setDraftLive((cur) => ({ ...cur, [key]: instruction }));
+    setDirectEdit(null);
+    sendQuote(key, mark, { text: instruction });
+  };
+  /** ✎ 的框：贴在选中的那段字正下方（放不下正上方），和 💬 / ＋ 的框同一套（`FloatBox`） */
+  const directEditBox = (page: number) => {
+    const d = directEdit;
+    if (!d) return null;
+    const cancel = () => setDirectEdit(null);
+    return (
+      <div className="rv-note-slot rv-live-slot rv-direct-edit">
+        <div className="rv-box-target">{t('✎ Edit "{quote}" on page {page} directly (no model)', { quote: shortQuote(d.anchor.quote), page })}</div>
+        <div className="rt-note-box" onClick={(e) => e.stopPropagation()}>
+          <textarea
+            className="rt-note rv-live-input nopan nodrag"
+            rows={2}
+            autoFocus
+            value={d.text}
+            disabled={!!d.busy}
+            onChange={(e) => { const v = e.target.value; setDirectEdit((c) => (c && c.key === d.key ? { ...c, text: v, why: undefined, fallback: false } : c)); }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+              else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void saveDirectEdit(); }
+            }}
+          />
+          {d.why && <div className="rt-note-applied">{d.why}</div>}
+          <div className="rt-note-actions">
+            {d.fallback && (
+              <button type="button" className="rt-note-apply nopan nodrag"
+                title={t('Have the session replace the original with your text word for word, changing nothing else')}
+                onClick={handDirectEdit}>{t('Hand it to the session')}</button>
+            )}
+            <button type="button" className="rt-note-apply nopan nodrag" disabled={!!d.busy}
+              title={t('Write it into the file now, no model (Enter)')}
+              onClick={() => void saveDirectEdit()}>{d.busy ? t('Saving…') : t('Save')}</button>
+            <button type="button" className="rt-note-cancel nopan nodrag" title={t('Discard what you just wrote (Esc)')} onClick={cancel}>{t('Cancel')}</button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const startQuote = (kind: QuoteKind) => {
     const sel = quoteSel;
     if (!sel) return;
@@ -2160,12 +2280,23 @@ export const ReviewPane: React.FC<{
    */
   const quoteBar = quotable && quoteSel ? (() => {
     const r = quoteSel.rect;
-    const h = 34;
-    const below = r.bottom + 6 + h < window.innerHeight;
-    const style: React.CSSProperties = {
-      top: Math.max(4, below ? r.bottom + 6 : r.top - 6 - h),
-      left: Math.max(8, Math.min(r.left, window.innerWidth - 300)),
-    };
+    /*
+      和输入框同一套规则（`placeQuoteFloat`）：正好贴在选区下方，下方放不下就正好上方 —— 按**预览栏可见区**判断，不按窗口高度；
+      左边对齐选区起点，超出预览栏右边就往左收。滚动时 PdfView 重新报一次选区，工具条跟着走。
+    */
+    const host = (rootRef.current?.querySelector('.rv-pdf-pages') || rootRef.current) as HTMLElement | null;
+    const pr = host?.getBoundingClientRect();
+    const view = pr ? { left: pr.left, right: pr.left + (host!.clientWidth || pr.width), top: pr.top, bottom: pr.top + (host!.clientHeight || pr.height) } : undefined;
+    const barArea = { w: Math.max(view?.right ?? 0, r.right), h: Math.max(view?.bottom ?? 0, r.bottom) };
+    /* 预览栏比一排按钮还窄：限宽、按钮折成几行（量出来的高度跟着变，再判上下） */
+    const barMaxW = floatMaxWidth({ view, area: barArea, margin: 4 });
+    const at = placeQuoteFloat({
+      rects: [{ x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top }],
+      box: { w: Math.min(quoteBarSize.w, barMaxW), h: quoteBarSize.h },
+      area: barArea,
+      view, gap: 6, margin: 4,
+    });
+    const style: React.CSSProperties = { top: at?.top ?? r.bottom + 6, left: at?.left ?? r.left, maxWidth: barMaxW, flexWrap: 'wrap' };
     return (
       <div className="rv-quote-bar" role="toolbar" style={style} onMouseDown={(e) => e.preventDefault()}>
         <button type="button" className="nopan nodrag"
@@ -2177,6 +2308,12 @@ export const ReviewPane: React.FC<{
         <button type="button" className="nopan nodrag rv-quote-bar-insert"
           title={wordLive ? t('Add something after the selected text (sent to the session right away)') : t('Add something after the selected text (marked now, submitted together)')}
           onClick={() => startQuote('insert')}>{t('+ Add after this')}</button>
+        {/* ✎ 直接改：自己改字、当场写进文件（不经模型）；PDF / 别的格式的原文改不了 —— 置灰，说明为什么 */}
+        <button type="button" className="nopan nodrag rv-quote-bar-edit" disabled={!directEditable}
+          title={directEditable ? t('Edit the selected text yourself; it is written into the file right away (no model)')
+            : /\.pdf$/i.test(path) ? t('The original text of a PDF cannot be edited here; comment on it instead')
+            : t('Only Word .docx files can be edited directly; comment on it instead')}
+          onClick={() => startDirectEdit()}>{t('✎ Edit directly')}</button>
       </div>
     );
   })() : null;
@@ -2231,6 +2368,8 @@ export const ReviewPane: React.FC<{
           </div>
         )}
         {quoteRows(page)}
+        {/* ✎ 那一处在页上找不到位置（页文字还没取到 / 文档刚变过）：框退到这一页底下，不丢 */}
+        {directEdit && !directHit && directEdit.anchor.page === page && directEditBox(page)}
         {submitHerePage(page, false) && submitRow}
         {open && (wordLive ? liveBox(String(page), t('💬 Change page {page}', { page }), t('How should this page change? (sent to the session to do)'), () => sendPage(page), () => setOpenAt(null))
           : markBox(String(page), t('💬 Revise the layout of page {page}', { page }), live ? t('How should the text / boxes on this page change?') : t('How should this page change? (sent to the session to do)'), '💬', () => setOpenAt(null)))}
@@ -2527,7 +2666,10 @@ export const ReviewPane: React.FC<{
             sideFor={showNotes ? (page) => noteCell(page) : undefined}
             /* Word / PDF：能选字，选中一段出工具条；对着原文的标记画在页上（💬 黄、✕ 红删除线、＋ 绿插入符） */
             quoteLayer={quotable ? {
-              marksFor: (page) => Object.keys(quotes).flatMap((k) => {
+              marksFor: (page) => [...(directEdit && directHit && directHit.page === page ? [{
+                /* ✎ 直接改：框贴在选中的那段字正下方（正上方），和 💬 / ＋ 一样 */
+                key: directEdit.key, kind: 'revise' as const, start: directHit.start, end: directHit.end, active: true, box: directEditBox(page),
+              }] : []), ...Object.keys(quotes).flatMap((k) => {
                 const hit = located[k];
                 if (!hit || hit.page !== page || !(quoteAlive(quotes[k], draftLive[k]) || quoteOpen === k || jobs.some((j) => j.persist?.key === k))) return [];
                 return [{
@@ -2536,7 +2678,7 @@ export const ReviewPane: React.FC<{
                   box: quoteOpen === k ? quoteBox(k, hit.page) : undefined,
                   badge: quoteOpen === k ? undefined : quoteBadge(k),
                 }];
-              }),
+              })],
               /* 改好了的那几条（Word 实时改）：原文多半已经变了，「✓ 已改好」钉在它最后在页上的位置，一会儿自己收起 */
               pinsFor: (page) => liveDone.flatMap((d) => {
                 const spot = d.key ? quoteSpot(d.key) : undefined;

@@ -67,7 +67,7 @@ export interface ReadAnchor { page?: number; pages?: number; pf?: number; block?
 const PAGE_SEL = '.pv-pdf-box, section.kx-docx';
 const BLOCK_SEL = 'p, li, h1, h2, h3, h4, h5, h6, pre, blockquote, tr, img, hr';
 /** 不算块的：修订视图插进去的整段删除（最终效果下没有它，算进去块号就错开）、修订条 / 修订线这些界面零件 */
-const SKIP_SEL = '.rev-del-block, .pv-rev-bar, .rev-flow-bars, .pv-change-bar, .pv-rev-panel, .pv-rev-menu, .pv-rev-hover, .rev-flow-quote-dock';
+const SKIP_SEL = '.rev-del-block, .pv-rev-bar, .rev-flow-bars, .pv-change-bar, .pv-rev-panel, .pv-rev-menu, .pv-rev-hover, .pv-quote-float';
 
 const shown = (el: Element) => { const r = el.getBoundingClientRect(); return r.height > 0 || r.width > 0; };
 function visibleAll(host: Element, sel: string): Element[] {

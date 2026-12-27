@@ -786,6 +786,9 @@ contextBridge.exposeInMainWorld('kiroApi', {
   previewDocxBytes: (sessionId: string | null | undefined, filePath: string) =>
     ipcRenderer.invoke('preview:docx-bytes', sessionId, filePath),
   /** 改**一页**的演讲者备注（一页一个 XML part，不重导整份）—— 写前备份。 */
+  /** ✎ 直接改 Word 里的一段字（不经模型，按原文 + 前后文精确替换，见 main/docxReplace.ts） */
+  docxReplaceText: (sessionId: string | null | undefined, filePath: string, anchor: { quote: string; before: string; after: string }, text: string) =>
+    ipcRenderer.invoke('docx:replace-text', sessionId, filePath, anchor, text),
   deckWriteNote: (sessionId: string | null | undefined, filePath: string, page: number, text: string, expect?: string) =>
     ipcRenderer.invoke('deck:write-note', sessionId, filePath, page, text, expect),
   /** 问打开这份 deck 的会话这一页的字该怎么改，KiroLex 按 run 地址写进去（正忙就排队）。 */
