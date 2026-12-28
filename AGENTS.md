@@ -147,6 +147,7 @@ docs/            设计文档（§1）
 | `src/main/hostOps.ts` | `LocalHost`（fs）/ `SshHost`（unix 命令）两种宿主操作 |
 | `index.ts` | `ensureLocalTools`、`releaseLocalTools`、`sweepRemoteExecutors`、`sweepStrayLocalSsh`（本机孤儿 ssh） |
 | 渲染端 | `components/RemoteSettings.tsx`、`hooks/useRemoteTargets.ts`、`remotePick.ts` |
+| `src/main/remoteTerminal.ts`、`terminalTools.ts`、`terminalPreload.ts` | **远程 Linux 会话的独立终端**（2026-12-28）：输入框旁 `>_`（`renderer/terminalEntry.ts` 判显示）→ IPC `terminal:open` 开一个独立 BrowserWindow（`renderer/terminal.html` + `terminal/TerminalApp.tsx`，xterm.js）。本机一条 `ssh -tt -e none`（`buildSshArgs` 原样 + 远端 `stty` 设大小、打 `KIROLEX_TTY` 标记），改大小 = 一次性 ssh `stty rows R cols C < tty`。`term:*` IPC 只认那个终端窗口（`terminalOf(event.sender)`），模型侧没有任何接口、不进 transcript / 同步。「终端工具」配置 `~/.kirolex/terminal-tools.json`（只存本机），安装要凭 `InstallGate` 的一次性票确认后才写进终端。测试 `tests/remoteTerminal.test.ts` |
 
 ### 3.6 排队与插话（steer）
 

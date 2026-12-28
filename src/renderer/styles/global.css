@@ -5338,6 +5338,15 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   cursor: default;
 }
 
+/* 远程 Linux 会话：发送按钮旁的 `>_`（打开那台机器上的终端窗口） */
+.composer-terminal-glyph {
+  font-family: var(--mono-font);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  line-height: 1;
+}
+
 .composer-shortcut {
   /* A nowrap span's min-content IS the whole line, so without min-width:0 it refuses
      to shrink and pushes the send button out instead of ellipsizing. Same treatment

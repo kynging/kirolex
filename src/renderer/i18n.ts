@@ -26,6 +26,7 @@ import { ZH_SETTINGS_PANELS } from './i18nZh/settingsPanels.ts';
 import { ZH_CHAT } from './i18nZh/chat.ts';
 import { ZH_SHELL } from './i18nZh/shell.ts';
 import { ZH_USAGE } from './i18nZh/usage.ts';
+import { ZH_TERMINAL } from './i18nZh/terminal.ts';
 
 export type Lang = 'zh' | 'en';
 
@@ -462,6 +463,7 @@ const ZH_PARTS: Record<string, Record<string, string>> = {
   chat: ZH_CHAT,
   shell: ZH_SHELL,
   usage: ZH_USAGE,
+  terminal: ZH_TERMINAL,
 };
 
 const ZH: Record<string, string> = Object.assign({}, ...Object.values(ZH_PARTS));

@@ -244,6 +244,7 @@ declare global {
       onSessionTitleChanged?: (cb: (d: { sessionId: string; title: string }) => void) => () => void;
       onSessionActivity?: (cb: (d: { sessionId: string; lastActivityAt: number }) => void) => () => void;
       openRunWindow?: (project: string, id: string) => Promise<{ ok: boolean; focused?: boolean }>;
+      terminalOpen?: (sessionId: string) => Promise<{ ok: boolean; focused?: boolean; error?: string }>;
       onRunChanged?: (handler: (payload: { project: string; id: string }) => void) => (() => void);
       focusSession?: (sessionId: string) => Promise<{ ok: boolean; error?: string }>;
       notifySessionIdle?: (payload: { sessionId: string; title: string; body: string }) => Promise<{ shown: boolean; reason?: string }>;

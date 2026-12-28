@@ -115,6 +115,7 @@ import { accentEngine } from '../engineTheme.ts';
 import { modeTone, permissionIcon, toneClass, type PermissionTone } from '../permissionTone';
 import { turnOriginOf, type TurnOrigin } from '../stopSwitchFollowUp';
 import { bottomBarFor } from '../unsentBar';
+import { terminalEntryFor } from '../terminalEntry.ts';
 
 // U+2318 has no glyph in the Windows/Linux font stack and renders as a tofu box,
 // so name the modifier for the actual platform instead of showing both.
@@ -3255,7 +3256,9 @@ export const ChatInputBox = memo<{
    * 只有 `session/request_permission`），所以这些只能从回复文字里认。
    */
   choiceChips: ChoiceChip[];
-}>(({ sessionId, isStreaming, isLooping, status, sessionConnected, permissionMode, onPermissionModeChange, engineMode, enginePlan, permissionPending, onSend, onSteer, canSteer, compacting, onCancel, onStopLoop, onQueueCommand, queuedMessages, restoredDraft, restoredInputDraft, onConsumeRestoredDraft, onConsumeRestoredInputDraft, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, commands, suggestions, onDropFiles, onRemoveFile, attachedFiles, choiceChips, onSlashPicker }) => {
+  /** 远程 Linux 会话：发送按钮旁的 `>_`（在那台机器上开独立终端，`terminalEntry.ts` 判显示不显示）。本机 / 远程 Windows 没有。 */
+  terminalHost?: string;
+}>(({ sessionId, isStreaming, isLooping, status, sessionConnected, permissionMode, onPermissionModeChange, engineMode, enginePlan, permissionPending, onSend, onSteer, canSteer, compacting, onCancel, onStopLoop, onQueueCommand, queuedMessages, restoredDraft, restoredInputDraft, onConsumeRestoredDraft, onConsumeRestoredInputDraft, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, commands, suggestions, onDropFiles, onRemoveFile, attachedFiles, choiceChips, onSlashPicker, terminalHost }) => {
   const t = useT();
   /* 权限模式的风险档和悬停提示（permissionTone.ts）：只管颜色 / 图标 / 提示，不碰模式本身 */
   const currentModeTone = engineMode ? modeTone(engineMode.engine, engineMode.current, engineMode.options.find((o) => o.value === engineMode.current)?.name) : 'normal';
@@ -3960,6 +3963,22 @@ export const ChatInputBox = memo<{
           </span>
         </div>
 
+        {terminalHost && sessionId && (
+          /* 会话没连上也能点：终端自己建 ssh，不借会话的执行器 */
+          <button
+            type="button"
+            className="composer-icon-btn composer-terminal-btn"
+            onClick={() => {
+              void window.kiroApi?.terminalOpen?.(sessionId).then((r) => {
+                if (r && !r.ok && r.error) showToast(r.error);
+              });
+            }}
+            title={t('Open a terminal on {host}', { host: terminalHost })}
+            aria-label={t('Open a terminal on {host}', { host: terminalHost })}
+          >
+            <span className="composer-terminal-glyph" aria-hidden="true">&gt;_</span>
+          </button>
+        )}
         {isLooping ? (
           <button className="composer-send stop" onClick={onStopLoop} title={t('Stop looping')}>
             <span className="stop-btn-square" />
@@ -7539,6 +7558,7 @@ ${t('Click to see what it is doing')}`}
               )}
               <McpUnavailableBadge sessionId={currentSessionId || null} notes={mcpNotes} />
               <ChatInputBox
+                terminalHost={terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host}
                 choiceChips={choiceChips}
                 onSlashPicker={handleSlashPicker}
                 sessionId={currentSessionId}

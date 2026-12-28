@@ -610,6 +610,8 @@ contextBridge.exposeInMainWorld('kiroApi', {
   },
   /** Refused unless that chat is in the run's own project — 「在跑的必须是project里面的会话」. */
   openRunWindow: (project: string, id: string) => ipcRenderer.invoke('window:open-run', project, id),
+  /** 远程 Linux 会话：在那台机器上开一个独立终端窗口（再点 = 聚焦已开的那个）。终端的读写只在终端窗口自己的 preload（terminalPreload.ts）里。 */
+  terminalOpen: (sessionId: string) => ipcRenderer.invoke('terminal:open', sessionId),
   /** From the run window: bring the main window forward on the chat that ran a step. */
   focusSession: (sessionId: string) => ipcRenderer.invoke('window:focus-session', sessionId),
   /** 钉住的会话闲下来了：主进程判断窗口不在前台才弹系统通知；点通知走 `onFocusSessionRequest` 那条路。 */
