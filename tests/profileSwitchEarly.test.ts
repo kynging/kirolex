@@ -28,13 +28,13 @@ describe('三个下拉不再要求「已连接」', () => {
   });
 
   test('还没连上时登记的切换，徽标说「连上后切换到 X」', () => {
-    assert.match(C, /<PendingSwitchBadge target=\{pendingTargetForPeople\(pendingSwitch, \['agent'\]\)\} onCancel=\{\(\) => onCancelPendingSwitch\?\.\('agent'\)\} untilConnected=\{!sessionConnected\} \/>/);
-    assert.match(C, /onCancel=\{\(\) => onCancelPendingSwitch\?\.\(nonKiro \? 'engineModel' : 'model'\)\} untilConnected=\{!sessionConnected\} \/>/);
+    assert.match(C, /<PendingSwitchBadge target=\{pendingTargetForPeople\(pendingSwitch, \['agent'\]\)\} onCancel=\{\(\) => onCancelPendingSwitch\?\.\('agent'\)\} untilConnected=\{!sessionConnected\}( switching=\{switchingNotTurn\})? \/>/);
+    assert.match(C, /onCancel=\{\(\) => onCancelPendingSwitch\?\.\(nonKiro \? 'engineModel' : 'model'\)\} untilConnected=\{!sessionConnected\}( switching=\{switchingNotTurn\})? \/>/);
     assert.match(C, /t\('⏳ Switches to \{target\} once connected', \{ target \}\)/);
     assert.ok(ZH.includes(`'⏳ Switches to {target} once connected': '⏳ 连上后切换到 {target}'`));
     /* 会话里那张「这一轮还在跑…停止这一轮并立即切换」的卡：没连上时没有一轮可停，不画 */
     assert.match(after(C, 'function PendingSwitchCard(', 1200), /if \(connecting\) return null;/);
-    assert.match(after(C, 'const pendingCard = hasPendingSwitch ? {', 400), /connecting: !sessionConnected,/);
+    assert.match(after(C, 'const pendingCard = hasPendingSwitch ? {', 400), /connecting: !sessionConnected( \|\| switchingNotTurn)?,/);
   });
 });
 
@@ -80,7 +80,7 @@ describe('主进程接线', () => {
     assert.match(M, /ipcMain\.handle\('acp:switch-kiro-agent', \(_event, sessionId: string, agentName: string\) =>\s*switchBeforeMounted\(sessionId, 'agent',[^\n]*\{ kiroAgent: agentName\.trim\(\) \}\) \?\? switchKiroAgentImpl\(sessionId, agentName\)\);/);
     const fn = after(M, 'function switchBeforeMounted(', 900);
     assert.match(fn, /const creating = creations\.creating\(sessionId\) && !sessionClients\.get\(sessionId\);/);
-    assert.match(fn, /if \(!creating && !attachingSessions\.has\(sessionId\) && !mountLock\.busy\(sessionId\)\) return null;/);
+    assert.match(fn, /if \(!creating && !attachingSessions\.has\(sessionId\) && !mountLock\.busy\(sessionId\) && !remoteRecovery\.inFlight\(sessionId\)\) return null;/);
     assert.match(fn, /queueSwitchWhileBusy\(sessionId, kind, value, label\)/);
     /* Claude Code / Codex 的模型：新建中也记进这次新建 */
     assert.match(after(M, 'function switchWhileCreating(', 1200), /kind === 'engineModel' && value\?\.category === 'model' \? \{ engineModel: String\(value\?\.value \|\| ''\) \}/);

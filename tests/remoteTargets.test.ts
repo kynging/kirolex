@@ -494,8 +494,9 @@ describe('侧栏那个 🌐 徽标真的到得了界面', () => {
     /* 「点切换了之后没有立刻打上 tag」：真 tag 要等远端探完、执行器起完才来 */
     const at = SB.indexOf('const onSetTarget = async');
     const body = SB.slice(at, at + 900);
-    assert.ok(body.indexOf('setPendingTarget(sessionId, remoteId ?') < body.indexOf('api.setRemoteTarget(sessionId, remoteId, undefined, coldHintFor(sessionId))'), '先挂 tag 再等 IPC');
-    assert.match(body, /\.finally\(\(\) => setPendingTarget\(sessionId, undefined\)\)/);
+    assert.ok(body.indexOf('setPendingTarget(sessionId, shown);') < body.indexOf('api.setRemoteTarget(sessionId, remoteId, undefined, coldHintFor(sessionId))'), '先挂 tag 再等 IPC');
+    /* 回来就撤（只是登记成待切换时留着）—— 第 9 轮审查：只认最新那次点的回复，旧请求晚回来不动（见 switchingView.ts settleSwitchReply） */
+    assert.ok(body.indexOf("if (!settleSwitchReply(sessionId, 'remote', latest, r, shown)) return;") > body.indexOf('api.setRemoteTarget('));
     assert.match(SB, /⏳ \{pendingTarget \|\| t\('Local'\)\}/);
   });
 
@@ -1111,7 +1112,7 @@ describe('切换一条已有会话的机器', () => {
   /* 锚在**那段机械**上，不是 IPC 名字上：换机器和只换目录现在共用它（`applySessionTarget`），
      两个 IPC 都只剩几行解析参数 —— 锚在 IPC 上会切到一段几乎空的代码，然后每条断言都"过了"。 */
   const at = M.indexOf('const applySessionTarget = async (');
-  const body = M.slice(at, at + 7500); /* 英文提示比中文长，窗口放宽一点（10b 往事件里加了 remoteId，又放宽了一点） */
+  const body = M.slice(at, at + 7700); /* 英文提示比中文长，窗口放宽一点（10b 往事件里加了 remoteId，又放宽了一点；第 8 轮预检后加了「被顶掉就停」的检查，再放宽一点） */
 
   test('**右键菜单优先于正在跑的任务**：照切，只是明确说那一轮被打断了', () => {
     assert.ok(at > 0, 'IPC 要存在');

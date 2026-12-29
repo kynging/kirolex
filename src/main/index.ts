@@ -171,7 +171,7 @@ import { localMachineInfo, machineInfoBlock, readGitCommit, type LocalMachineInf
 import { remoteWriteVerdict, strayRemoteDeliverables, blockedWriteNotice, strayWriteNotice, saveRemoteCopy, captureBufferFor } from './remoteWriteGuard.ts';
 import { LOCAL_MARKER, MAX_LOCAL_ACTIONS_PER_TURN, parseLocalActions } from './localAction.ts';
 import { detectScript, detectWindows, whichAll, PROBE_TIMEOUT_SEC, testScript, parseDetect, parseTest, mergeHistory, localProbePath, LOGIN_PATH_SCRIPT, parseLoginShellPath, absolutizeLocal, runLocalDetect, describeLocalRun, detectTried, type DetectResult, type ToolId } from './binDetect.ts';
-import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState } from './localMcp.ts';
+import { probeHttpMcp, releaseSessionTools, startLocalMcp, type LocalMcpServer, type ForwardProxyState, type ToolsSnapshot } from './localMcp.ts';
 import { OriginActivity, OriginTextCache, backgroundRuns, WriteLedger, commandTextOf, contentHash, decideOrigin as decideOriginRaw, editCandidates, hashAndReadStreaming, originLogLine, pathKey, toolEdits, type OriginVerdict } from './writeOrigin.ts';
 import { WriteSources, listenLedger } from './writeSource.ts';
 import { writeViaCopy } from './scriptedWrite.ts';
@@ -192,6 +192,7 @@ import { contextWindow, filterSessionsForSearch, type ContentSearchFilters } fro
 import { blocksQuit, collectBusySessions, queueCounts, type BusySession } from './busySessions.ts';
 import { SessionMountLock, mountDrift, adoptRecordFields, MountDriftError } from './attachGate.ts';
 import { profileAfterReconnect, recordPermission } from './reconnectRecord.ts';
+import { ReconnectGuard, SupersededError, supersedeInto, type ReconnectSwitchRef } from './reconnectSupersede.ts';
 import { trackReplySegments, type ReplySegments } from './replySegments.ts';
 import { attachFailureLine, coldProfileBits, durableRemoteId, type ColdRecordHint, type NewSessionIntent } from './coldRecord.ts';
 import { alignUiStateSessions, profileSyncFieldsOf, profileSyncLogLine, type ProfileSyncEntry } from './profileSync.ts';
@@ -266,7 +267,7 @@ import {
   mcpUnavailableNotice, mcpUnavailableLabel, notForwardedItem, missingCommandItem, failedItem, skippedItem, untrustedItem,
   planMcpNotice, mcpNoticeScope, readMcpNoticeSeen, writeMcpNoticeSeen, splitQuietMcpItems, type McpUnavailable,
 } from './mcpUnavailable.ts';
-import { PendingSwitchBook, PendingSwitchRunner, runPendingSwitches, withEngineOption, shouldQueueSwitch, settlingSource, pendingTargetText, isReconnectKind, PENDING_SWITCH_NOTE_GROUP, type PendingSwitch, type PendingKind } from './pendingSwitch.ts';
+import { PendingSwitchBook, PendingSwitchRunner, runPendingSwitches, withEngineOption, shouldQueueSwitch, settlingSource, reconnectSwitchOwedIn, pendingTargetText, isReconnectKind, PENDING_SWITCH_NOTE_GROUP, type PendingSwitch, type PendingKind } from './pendingSwitch.ts';
 
 // Silence Electron's dev-only "Insecure Content-Security-Policy" console warning.
 // It fires because the Vite dev server is served without a CSP (a strict CSP would
@@ -1027,6 +1028,7 @@ async function connectWithModelFallback(
   const engine = engineOf(profile);
   if (engine !== 'kiro') {
     const client = new AcpClient(profile.model, shellEnv, undefined, profile.permissionMode, profile.remote, localTools, engine);
+    guardClient(client, sessionId);
     await client.connect();
     logger.info('engine', `${label}: ${ENGINE_LABEL[engine]} 适配器起来了（${client.launchedWith || '?'}）`);
     /* 远程 Codex：起来就在后台查一下 Bedrock 权限（不挡连接；缺了就先在会话里说） */
@@ -1156,6 +1158,7 @@ async function connectWithModelFallback(
     */
     if (sessionId) attachCheckpoints.get(sessionId)?.(`model candidate ${i + 1}/${candidates.length}`);
     if (sessionId && deletedSessionIds.has(sessionId)) throw new Error(tr('Session was deleted; not re-attaching.'));
+    if (sessionId) reconnectGuard.throwIfSuperseded(sessionId);   // 这次重连被顶掉了：不再试下一个候选
     const client = new AcpClient(model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
     armKiroModelAlign(client, sessionId);
     try {
@@ -1486,6 +1489,7 @@ async function waitForNetwork(
 
 /** kiro 执行器：每次 session/new 之后把新后端会话设成这个执行器的模型（`AcpClient.alignNewSessionModel`），打 actual / profile 日志。 */
 function armKiroModelAlign(client: AcpClient, sessionId: string | undefined): void {
+  guardClient(client, sessionId);   // 正在进行的重连起的执行器：被顶掉时关掉它（reconnectSupersede.ts）
   if (client.engine !== 'kiro') return;
   client.onNewSessionModel = ({ sessionId: cli, wanted, reported, actual, error }) => {
     if (error) logger.warn('model', `session/new sessionId=${sessionId ?? '-'} cli=${cli}: session/set_model FAILED actual=${actual ?? '?'} profile=${wanted}: ${error}`);
@@ -2323,6 +2327,13 @@ function drainPrimeQueue(): void {
     const entry = sessionClients.get(sessionId);
     // 排队期间情况可能已经变了：执行器没了、你放弃了、或者别人已经重建完了
     if (!entry || entry.primeAbandoned || entry.primeGaveUp || entry.priming || !entry.needsHistoryPrime) continue;
+    /*
+      **还有登记着的重连类切换 / 正在被替换**：这个后端马上要被扔掉，不给它回放历史（第 8 轮：本机 kiro 刚起来就回放、
+      5 秒后被换成 tokyo-graviton 上的，那次回放 FAILED 再重试）。最终那个后端换上时 emitSessionBusy 报 prime-pending 会再排。
+    */
+    if (reconnectSwitchOwed(sessionId)) { logger.info('prime', `auto-start skipped sessionId=${sessionId}：还有重连类切换要做，等最终那个后端`); continue; }
+    /* 一批切换还在收尾（收旧执行器 / 等配置恢复的那几秒里还可能再选位置）：回放由那一批收尾时做（applyPendingSwitchBatch），这里过一会儿再看 */
+    if (pendingSwitchRunner.isApplying(sessionId)) { setTimeout(() => schedulePrime(sessionId), 1000); continue; }
     primeInFlight.add(sessionId);
     logger.info('prime', `auto-start sessionId=${sessionId} (owed rebuild, ${primeWaiting.length} still waiting)`);
     void primeHistoryNow(sessionId)
@@ -2340,6 +2351,11 @@ function drainPrimeQueue(): void {
   }
 }
 
+/** 这条会话还有要换执行器的切换没做完（登记着的 / 正在应用的 / 正在进行的重连）—— 现在的后端马上要被换掉 */
+function reconnectSwitchOwed(sessionId: string): boolean {
+  /* 正在被替换（它收尾时 emitSessionBusy 会再排一次）/ 登记着重连类切换 */
+  return reconnectSwitchOwedIn(pendingSwitches, sessionId, reconfiguringSessions.has(sessionId));
+}
 function schedulePrime(sessionId: string): void {
   if (primeInFlight.has(sessionId) || primeWaiting.includes(sessionId)) return;
   primeWaiting.push(sessionId);
@@ -2579,7 +2595,9 @@ function markContextOwedIfUnverified(sessionId: string, trigger: string): boolea
 function restoreContextAfterExecutorSwap(sessionId: string, trigger: string): void {
   if (store.readRecord(sessionId)?.primeMode === 'full') {
     if (markContextOwedIfUnverified(sessionId, trigger)) {
-      void primeHistoryNow(sessionId).catch(() => {});
+      /* 换上之后还登记着重连类切换（这个后端马上要被换掉）：先只记下欠着，最终那个后端换上时再回放（drainPrimeQueue / 批量应用收尾） */
+      if (reconnectSwitchOwedIn(pendingSwitches, sessionId, false)) logger.info('prime', `rebuild deferred after ${trigger} sessionId=${sessionId}：还有重连类切换要做，等最终那个后端`);
+      else void primeHistoryNow(sessionId).catch(() => {});
     }
     return;
   }
@@ -4097,6 +4115,8 @@ async function ensureLocalTools(
   avoidPorts: number[] = [],
 ): Promise<{ remotePort: number; localPort: number; agentOverride: string; forwarded?: string[]; forwardedHttp?: string[]; mcpServers?: any[] } | undefined> {
   const remote = profile.remote;
+  /* 重连途中：先记下现在的工具登记（这次没换上执行器时还原，见 settleToolsAfterReconnect） */
+  snapshotToolsForReconnect(sessionId);
   /* 本地会话：组合里的 MCP 之外再挂 kirolex-local（定时 / 后台命令，开关开着时还有浏览器，见 `withLocalBrowser`） */
   if (!remote?.sshHost) return withLocalBrowser(sessionId, localComboTools(sessionId, profile));
   localToolsDirBySession.set(sessionId, localDir);
@@ -4625,6 +4645,43 @@ setInterval(() => {
 }, REMOTE_SWEEP_MS).unref?.();
 
 /** 会话的执行器没了：作废 token、放开端口、把远端那份临时 agent 删掉。 */
+/**
+ * **重连准备动了本地工具、最后却没换上执行器时还原**（第 14 轮审查意见）：`ensureLocalTools` 给新执行器登记新 token（`register` 会作废旧的）、
+ * 换转发（`setProxies`）、记隧道。这次重连被顶掉（例如途中选回原来的引擎，下一批发现「没变」就不再重连）或失败、
+ * 旧执行器留着时，它手里那把 token 已经作废 —— local_* 等工具从此调不通。所以准备之前记下（每次重连只记第一次），
+ * 收尾时旧执行器还在就还原（新执行器换上了就作废这份）。
+ */
+interface LocalToolsSnap {
+  entry: SessionEntry | undefined;
+  mcp?: ToolsSnapshot;
+  spec?: { remotePort: number; localPort: number; agentOverride: string };
+  dir?: string;
+  mux?: string;
+}
+const toolsBeforeReconnect = new Map<string, LocalToolsSnap>();
+function snapshotToolsForReconnect(sessionId: string): void {
+  if (toolsBeforeReconnect.has(sessionId) || !reconnectGuard.active(sessionId) || reconnectGuard.currentKind(sessionId) === 'attach') return;
+  toolsBeforeReconnect.set(sessionId, {
+    entry: sessionClients.get(sessionId),
+    mcp: localMcpServer?.snapshotTools(sessionId),
+    spec: localToolsBySession.get(sessionId),
+    dir: localToolsDirBySession.get(sessionId),
+    mux: muxUsers.get(sessionId),
+  });
+}
+function settleToolsAfterReconnect(sessionId: string): void {
+  const snap = toolsBeforeReconnect.get(sessionId);
+  toolsBeforeReconnect.delete(sessionId);
+  /* 换上了新执行器（adoptExecutor 换掉了 entry）/ 旧的早就放掉了（换模型那条先收旧的）：没有要保的 */
+  if (!snap?.entry || sessionClients.get(sessionId) !== snap.entry) return;
+  if (snap.mcp) localMcpServer?.restoreTools(snap.mcp);
+  if (snap.spec) localToolsBySession.set(sessionId, snap.spec); else localToolsBySession.delete(sessionId);
+  if (snap.dir !== undefined) localToolsDirBySession.set(sessionId, snap.dir); else localToolsDirBySession.delete(sessionId);
+  if (snap.mux !== undefined) muxUsers.set(sessionId, snap.mux); else muxUsers.delete(sessionId);
+  const remote = snap.entry.profile.remote;
+  if (!muxSupported()) { if (remote?.sshHost && ssmTunnelApplies(remote)) ssmTunnels.acquire(sessionId, remote); else ssmTunnels.release(sessionId); }
+  logger.info('localmcp', `sessionId=${sessionId} 这次重连没换上执行器：本地工具登记还原成留下的那个执行器的（token / 转发 / 隧道）`);
+}
 function releaseLocalTools(sessionId: string, remote?: RemoteTarget, opts: { keepToken?: boolean } = {}): void {
   const spec = localToolsBySession.get(sessionId);
   localToolsBySession.delete(sessionId);
@@ -6376,6 +6433,8 @@ class SessionDeletedError extends Error {}
  * 不登记，断开这个刚起来的执行器、收掉它的本地工具通道，记 late event，抛 `SessionDeletedError`。
  */
 function adoptExecutor(sessionId: string, entry: SessionEntry, what: string): void {
+  /* 换上执行器的那一刻起，正在进行的那次重连不能再被顶掉（第 11 轮审查：原来 session/new 回来就算，收旧执行器那段等待里再选就只能登记） */
+  reconnectGuard.commit(sessionId);
   if (sessionDeleted(sessionId)) deletedSessionIds.add(sessionId);
   const adopted = adoptUnlessDeleted(lateEvents, sessionId, what, {
     register: () => {
@@ -7152,15 +7211,148 @@ function emitPendingSwitches(sessionId: string): void {
  * 忙时（一轮在跑，或上一批 pending 正在应用）把这次切换记成 pending，返回 `{ ok: true, pending: true }`；
  * 不忙返回 null，调用方照常立即切换。`fromPending` = 正在应用 pending 的那一次调用，不能再记回去。
  */
+/** 正在进行、还能被顶掉的那次重连（`reconnectSupersede.ts`）：顶掉时把它正在起的执行器关掉 */
+const reconnectGuard = new ReconnectGuard<AcpClient>((client) => { void client.disconnect().catch(() => { /* 已经没了 */ }); }, (sessionId) => settleToolsAfterReconnect(sessionId));
+/** 被顶掉时旧执行器已经放掉了（换模型是先放锁再加载）：合并后的那一批做完要把会话重新接上 */
+const supersededDetached = new Set<string>();
+/**
+ * **重连中又来一个重连类切换：立刻改道，不等**（第 8 轮，用户 2026-12-29「切 Claude Code 和本地还得等，不能立刻切」）。
+ * 会话没有一轮在跑、正在进行的重连还没换上执行器：把它顶掉（关掉正在起的执行器，它不写记录、不提示），
+ * 它要切的那一项 + 正在应用的那一批里还没落定的 + 新来的，合并成下一批的**一次**重连，直接去最终目标。
+ * 连点同一个（正在切的就是它）：什么都不做。一轮在跑 / 没在重连 / 已经换上执行器：返回 null，照原口径登记。
+ */
+/**
+ * **在现在的执行器上依次叠这些重连类切换之后的完整目标**（引擎 / 机器 / 目录 / agent / 模型 / 组合），比较用的一个串 ——
+ * 新来的一项叠上去目标不变（例如正在从本机 Claude Code 切到本机 Kiro 时再点「本地」）就不顶掉正在起的那个（supersedeInto 'unchanged'）。
+ */
+function reconnectTargetKey(sessionId: string, entries: ReconnectSwitchRef[]): string {
+  const e = sessionClients.get(sessionId);
+  const rec = e ? undefined : store.readRecord(sessionId);
+  const p = e?.profile || rec?.profile;
+  let engine: string = engineOf(p);
+  let remoteId: string | null = (p?.remote as { id?: string } | undefined)?.id || (p?.remote?.sshHost ? `host:${p.remote.sshHost}` : null);
+  let localDir: string | null = e?.localDir || rec?.localDir || null;
+  let agent = p?.kiroAgent || '';
+  let model = p?.model || '';
+  let combo = p?.mcpCombo || BUILTIN_COMBO_ID;
+  for (const sw of entries) {
+    const v = sw.value || {};
+    if (sw.kind === 'engine') engine = engineOf({ engine: v.engine });
+    else if (sw.kind === 'remote') { remoteId = v.remoteId || null; if (v.localDir) localDir = String(v.localDir); }
+    else if (sw.kind === 'agent') agent = String(v.agentName || '').trim();
+    else if (sw.kind === 'model') model = String(v.model || '');
+    else if (sw.kind === 'combo') combo = v.comboId || BUILTIN_COMBO_ID;
+  }
+  return JSON.stringify([engine, remoteId, localDir, agent, model, combo]);
+}
+function supersedeReconnect(sessionId: string, kind: PendingKind, value: any, label: string, fromPending?: boolean): { ok: true; pending?: true; superseded?: true; unchanged?: true } | null {
+  if (!reconfiguringSessions.has(sessionId)) return null;
+  const e = sessionClients.get(sessionId);
+  const inflight = reconnectGuard.current(sessionId);
+  const outcome = supersedeInto(reconnectGuard, pendingSwitches, sessionId, { kind, value, label, source: 'reconfiguring' as const },
+    { reconnectKind: isReconnectKind(kind), fromPending, busy: !!e?.busy || !!e?.autonomous, targetOf: (entries) => reconnectTargetKey(sessionId, entries) });
+  if (outcome === 'none') return null;
+  if (outcome === 'unchanged') {
+    logger.info('pending-switch', `sessionId=${sessionId} 重连中选了 ${kind} -> ${label}：合并后的目标没变，正在起的那个照常起，不重连`);
+    /* 选的就是现在的值（「⏳ 正在切去 ___」撤掉）；还是正在切去的那个值（⏳ 留着，等那次落定） */
+    const sw: ReconnectSwitchRef = { kind, value, label };
+    return reconnectTargetKey(sessionId, [sw]) === reconnectTargetKey(sessionId, []) ? { ok: true, unchanged: true } : { ok: true, pending: true };
+  }
+  if (outcome === 'duplicate') {
+    logger.info('pending-switch', `连点同一个 sessionId=${sessionId} ${kind} -> ${label}：正在切的就是它，不重连`);
+    return { ok: true, pending: true };
+  }
+  logger.info('pending-switch', `superseded sessionId=${sessionId} ${inflight ? `${inflight.kind}->${inflight.label}` : '?'} -> ${pendingTargetForPeople(sessionId)}（正在起的执行器关掉，合并成一次重连）`);
+  emitPendingSwitches(sessionId);
+  kickPendingWhenSettled(sessionId, kind, label);
+  return { ok: true, pending: true, superseded: true };
+}
+/**
+ * **正在进行的那次重连起的执行器**：登记给 guard（被顶掉时当场关掉；被顶掉之后才起来的也立即关）。
+ * 它的 session/new / session/load 回来时：已经被顶掉 → 抛 SupersededError（这个执行器不用）；没被顶掉 → 算换上了（commit，之后不再顶）。
+ * 没有正在进行的重连（attach / 新建 / 别的）什么都不做。
+ */
+function guardClient(client: AcpClient, sessionId: string | undefined): void {
+  if (!sessionId || !reconnectGuard.active(sessionId)) return;
+  reconnectGuard.track(sessionId, client);
+  if (reconnectGuard.currentKind(sessionId) === 'attach') return;   // 挂载：被顶掉时它的检查点会停（attachLive.superseded）
+  for (const m of ['newSession', 'loadSession'] as const) {
+    const orig = (client as any)[m].bind(client);
+    (client as any)[m] = async (...args: any[]) => {
+      const r = await orig(...args);
+      reconnectGuard.throwIfSuperseded(sessionId);   // 被顶掉了就不用它（「不能再顶」的落点在 adoptExecutor：换上的那一刻）
+      return r;
+    };
+  }
+}
+/**
+ * **收旧执行器那段等待里被顶掉了**（换机器 / 换引擎 / 换组合：先建好新的后端会话、收旧的、再换上）：
+ * 旧的已经放掉了，中间那个不换上、不写记录、不提示 —— 会话先摘下（和换模型被顶掉一样），合并后的那一批做完按最终的记录重新接上。
+ */
+function dropRetiredIfSuperseded(sessionId: string, oldEntry: SessionEntry): void {
+  if (!reconnectGuard.isSuperseded(sessionId)) return;
+  supersededDetached.add(sessionId);
+  if (sessionClients.get(sessionId) === oldEntry) {
+    endCompactWaitForExecutor(sessionId, oldEntry, 'superseded after retire');
+    sessionClients.delete(sessionId);
+  }
+  logger.info('pending-switch', `sessionId=${sessionId} 收旧执行器时被顶掉：中间那个不换上，合并后的那一批做完重新接上`);
+  throw new SupersededError('retire');
+}
+/** 把一批切换写进记录（没有执行器时的样子：下次挂起按它起）—— 在 setup 里赋值（要用 reshapeForEngine 等），退出时 / 挂载中顶掉时都用它 */
+let writeSwitchesToRecord: ((sessionId: string, entries: PendingSwitch[]) => AgentProfile | null) | undefined;
+/** 挂载被顶掉了：这次挂载循环里接下来的失败都当成「重挂」，不报给界面（attachPromise 那个循环） */
+const supersededAttach = new Set<string>();
+/**
+ * **挂载 / 断线恢复中又来重连类切换：立刻改道**（第 8 轮审查意见：恢复会话正在连接时换机器 / 换引擎原来要等那次挂载做完）。
+ * 会话还没有执行器、正在挂（attach 在飞）或断线恢复在跑：这次的选择**直接写进记录**（和没连着时一样），
+ * 正在挂的那次当场放弃（关掉它起的执行器；它在下一个检查点停下、不登记执行器、不写记录、不回放），
+ * 挂载循环按新记录重挂一次 —— 直接去最终目标。断线恢复在两次尝试之间（没有挂载在飞）：只写记录，下一次尝试按它起。
+ */
+function supersedeAttach(sessionId: string, kind: PendingKind, value: any, label: string, fromPending?: boolean): Record<string, unknown> | null {
+  if (fromPending || !isReconnectKind(kind) || sessionClients.get(sessionId) || creations.creating(sessionId)) return null;
+  const attaching = reconnectGuard.currentKind(sessionId) === 'attach' && reconnectGuard.active(sessionId);
+  if (!attaching && !remoteRecovery.inFlight(sessionId)) return null;
+  const keyOf = (r?: { profile: AgentProfile; localDir?: string } | null) => r && JSON.stringify([engineOf(r.profile), r.profile.remote?.sshHost || null, (r.profile.remote as { id?: string } | undefined)?.id || null,
+    r.localDir || null, r.profile.model, r.profile.kiroAgent || null, r.profile.mcpCombo || null]);
+  const before = keyOf(store.readRecord(sessionId));
+  const p = writeSwitchesToRecord?.(sessionId, [{ kind, value, label }]);
+  if (!p) return null;
+  /* 选的就是正在挂的那个（同一个值 / 切回原值）：不重挂 */
+  const unchanged = before === keyOf(store.readRecord(sessionId));
+  if (unchanged) logger.info('pending-switch', `sessionId=${sessionId} 挂载中选了 ${kind}->${label}：和正在挂的一样，不重挂`);
+  else if (attaching) { supersededAttach.add(sessionId); reconnectGuard.supersede(sessionId, `${kind}->${label}`); }
+  if (!unchanged) logger.info('pending-switch', `superseded sessionId=${sessionId} ${attaching ? '正在挂的那次' : '断线恢复（两次尝试之间）'} -> ${kind}->${label}（写进记录，按它重挂）`);
+  /* 界面马上按记录变（侧栏 tag / 引擎徽标，「正在切去 ___」跟着撤） */
+  if (kind === 'engine') mainWindow?.webContents.send('session:engine-changed', { sessionId, engine: engineOf(p) });
+  if (kind === 'remote') {
+    const host = p.remote?.sshHost ? (labelForHost(KIROLEX_CONFIG_PATH, p.remote.sshHost) || p.remote.sshHost) : null;
+    mainWindow?.webContents.send('session:targets-changed', { sessionId, remoteHost: host, remoteId: (p.remote as { id?: string } | undefined)?.id || null, localDir: store.readRecord(sessionId)?.localDir });
+  }
+  logProfileSwitch(sessionId, kind, 'connecting', 'at-create', label);
+  switch (kind) {
+    case 'engine': return { ok: true, engine: engineOf(p), superseded: true };
+    case 'remote': return { ok: true, remoteHost: p.remote?.sshHost ? (labelForHost(KIROLEX_CONFIG_PATH, p.remote.sshHost) || p.remote.sshHost) : null, superseded: true };
+    case 'model': return { ok: true, model: p.model, superseded: true };
+    case 'agent': return { ok: true, kiroAgent: p.kiroAgent || '', superseded: true };
+    default: return { ok: true, current: p.mcpCombo || BUILTIN_COMBO_ID, superseded: true };
+  }
+}
+/** 被顶掉的那次重连收尾：关掉它起的执行器，不写记录、不提示、不改界面；返回给入口的结果（界面按「待切换」等） */
+function quietlySuperseded(sessionId: string, what: string, client?: AcpClient): { ok: true; pending: true; superseded: true } {
+  if (client) void client.disconnect().catch(() => { /* 已经没了 */ });
+  modelFallback.discard(sessionId);
+  logger.info('pending-switch', `superseded sessionId=${sessionId} ${what}：没换上（不写记录、不提示、执行器已关）`);
+  return { ok: true, pending: true, superseded: true };
+}
 function queueSwitchWhileBusy(
   sessionId: string, kind: PendingKind, value: any, label: string, fromPending?: boolean,
-): { ok: true; pending?: true; creating?: true } | null {
-  /* 还在新建（也算占用）：权限 / 模型 / agent 记进 creationSwitches，新建流程建好时应用 */
-  { const creating = switchWhileCreating(sessionId, kind, value, label); if (creating) return creating; }
+): { ok: true; pending?: true; creating?: true; superseded?: true } | null {
+  /* 还在新建：记进 creationSwitches；重连中又来重连类：顶掉、合并成一次（supersedeReconnect） */
+  { const early = switchWhileCreating(sessionId, kind, value, label) || supersedeReconnect(sessionId, kind, value, label, fromPending) || supersedeAttach(sessionId, kind, value, label, fromPending); if (early) return early as any; }
   /* 后端自己起的那一轮（autonomousTurn.ts）在跑也算忙：现在换执行器会截断正在输出的回复，收尾时 kick 再切 */
   const autonomousRunning = !!sessionClients.get(sessionId)?.autonomous && !fromPending;
-  /* 正在重连（换模型 / agent / 机器 / 引擎 / 后端会话，执行器可能已经拿掉）/ 正在挂载：也先登记，落定后立即应用 ——
-     不登记就掉进「没连着只写记录」，被那次重连用它开始时的 profile 盖掉（frp 会话：切的「自动」被盖回「先问」） */
+  /* 正在重连 / 挂载：也先登记、落定后立即应用（不登记会掉进「没连着只写记录」，被那次重连用旧 profile 盖掉） */
   const settling = settlingSource({
     reconfiguring: reconfiguringSessions.has(sessionId),
     attaching: attachingSessions.has(sessionId) || mountLock.busy(sessionId),
@@ -7252,14 +7444,15 @@ const creationSpawned = new Set<string>();
  * 现在登记成 pending（`queueSwitchWhileBusy`：不写记录 —— 不会被那次挂载按开始时的 profile 盖回），挂上后立即应用，
  * 界面上是「连上后切换到 X」。还在新建的走 `switchWhileCreating`（建立时就用）。都不是返回 null，照常走切换入口。
  */
-function switchBeforeMounted(sessionId: string, kind: 'model' | 'agent', value: any, label: string, echo: Record<string, string>): Record<string, unknown> | null {
+function switchBeforeMounted(sessionId: string, kind: 'model' | 'agent' | 'engine' | 'combo', value: any, label: string, echo: Record<string, string>, kiroOnly = true): Record<string, unknown> | null {
   const rec = store.readRecord(sessionId);
-  if (rec && engineOf(rec.profile) !== 'kiro') return null;   // 让切换入口照原来的话报错
+  if (kiroOnly && rec && engineOf(rec.profile) !== 'kiro') return null;   // 让切换入口照原来的话报错
+  if (kind === 'combo' && rec && engineOf(rec.profile) === 'kiro') return null;
   const creating = creations.creating(sessionId) && !sessionClients.get(sessionId);
-  if (!creating && !attachingSessions.has(sessionId) && !mountLock.busy(sessionId)) return null;
+  if (!creating && !attachingSessions.has(sessionId) && !mountLock.busy(sessionId) && !remoteRecovery.inFlight(sessionId)) return null;
   const r = queueSwitchWhileBusy(sessionId, kind, value, label);
   /* 和切换入口一样带上选的值（界面按它回填下拉） */
-  return r ? { ...r, ...echo } : null;
+  return r ? { ...echo, ...r } : null;
 }
 /**
  * **还在新建的会话**（没有执行器、`creations` 里在建；远程要几十秒）切权限 / 模型 / agent ——
@@ -19393,9 +19586,11 @@ ${hint}` : ''}` };
           profile.model = pickRemoteModel(sessionId, firstWantedModel(profile, machineKeyOf(profile), MODEL_FALLBACK_ORDER), models, profile.remote!.sshHost || '');
         }
       }
+      reconnectGuard.throwIfSuperseded(sessionId);   // 预检那几秒里被顶掉了：不备工具、不起执行器
       /* 换机器 = 换进程 = 后端是空的：起一条**新的**后端会话，上下文按既有那条路重建 */
       const cliCwd = sessionCwd(profile, nextLocalDir);
       const localTools = await ensureLocalTools(sessionId, profile, nextLocalDir);
+      reconnectGuard.throwIfSuperseded(sessionId);
       const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
       armKiroModelAlign(client, sessionId);
       try {
@@ -19418,6 +19613,7 @@ ${hint}` : ''}` };
           busy: false,
         };
         try { await retireExecutor(oldEntry.client); } catch { /* 旧的已经没用了 */ }
+        dropRetiredIfSuperseded(sessionId, oldEntry);
         adoptExecutor(sessionId, nextEntry, 'switch remote target');
         wireSession(sessionId, nextEntry);
         /*
@@ -19453,6 +19649,8 @@ ${hint}` : ''}` };
       } catch (err) {
         try { await client.disconnect(); } catch {}
         modelFallback.discard(sessionId);   // 没换成（session/new 等失败）：连上时记下的那句作废
+        /* 被顶掉：安静收尾 —— 旧执行器留着（合并后的那次重连从它换过去），不写记录、不提示 */
+        if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) return quietlySuperseded(sessionId, `remote->${hostLabelOf(target) || 'local'}`, client);
         /*
           **新执行器没起来，旧的工具 token 也已经换掉了**（`ensureLocalTools` 登记新 token 时旧的作废）——
           留着旧执行器就是一条 bg_run / local_* 全部不可用的会话（同切换组合失败那条路）。没在跑一轮就收掉它：
@@ -19464,10 +19662,25 @@ ${hint}` : ''}` };
         }
         throw err;
       }
+    } catch (err) {
+      /* 预检 / 备本地工具那一段被顶掉了（还没起执行器） */
+      if (err instanceof SupersededError) return quietlySuperseded(sessionId, `remote->${hostLabelOf(target) || 'local'}`);
+      throw err;
     } finally {
       reconfiguringSessions.delete(sessionId);
       emitSessionBusy(sessionId);
     }
+  };
+  /**
+   * 换机器那次重连登记成「正在进行、还能被顶掉」的（`reconnectSupersede.ts`）—— 在入口这一层登记：
+   * 真正能被顶掉要等 applySessionTarget 占住会话（supersedeReconnect 看 reconfiguringSessions）。
+   */
+  const guardedRemote = (sessionId: string, target: RemoteTarget | undefined, localDir: string | undefined, hint: ColdRecordHint | undefined): Promise<any> => {
+    const guard = reconnectGuard.begin(sessionId, { kind: 'remote', value: { remoteId: remoteIdOf(target) || null, localDir, hint }, label: String(labelForHost(KIROLEX_CONFIG_PATH, target?.sshHost || '') || target?.sshHost || tr('This computer')) });
+    const run = (): Promise<any> => {
+      return applySessionTarget(sessionId, target, localDir, hint);
+    };
+    return run().finally(() => reconnectGuard.end(guard));
   };
 
   ipcMain.handle('acp:set-remote-target', async (
@@ -19489,7 +19702,7 @@ ${hint}` : ''}` };
       const queued = queueSwitchWhileBusy(sessionId, 'remote', { remoteId: remoteId || null, localDir, hint }, localDir ? `${where} · ${localDir}` : where);
       if (queued) return queued;
     }
-    return applySessionTarget(sessionId, target, localDir, hint);
+    return guardedRemote(sessionId, target, localDir, hint);
   });
 
   ipcMain.handle('acp:engine-models', (_event, sessionId: string) => {
@@ -19711,12 +19924,19 @@ ${hint}` : ''}` };
 
     /* 重连开始时盘上那份：写盘时只覆盖这次改了的字段（`profileAfterReconnect`） */
     const startedRec = store.readRecord(sessionId)?.profile;
+    const guard = reconnectGuard.begin(sessionId, { kind: 'model', value: { model: normalizedModel }, label: normalizedModel });
     endCompactWaitForExecutor(sessionId, oldEntry, 'model switch');
     sessionClients.delete(sessionId); // release the slot + ownership claim
     try { await retireExecutor(oldEntry.client); } catch {}
 
     /* 换执行器 = 换 ssh = 换隧道：本地工具要重新备一次（token 和端口都跟着这次启动） */
     const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
+    /* 备本地工具那一会儿被顶掉了：不起执行器（旧的已经放掉了 —— 合并后的那一批做完重新接上） */
+    if (reconnectGuard.isSuperseded(sessionId)) {
+      supersededDetached.add(sessionId);
+      reconnectGuard.end(guard); reconfiguringSessions.delete(sessionId); emitSessionBusy(sessionId);
+      return quietlySuperseded(sessionId, `model->${normalizedModel}`);
+    }
     const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
     armKiroModelAlign(client, sessionId);
     try {
@@ -19749,10 +19969,13 @@ ${hint}` : ''}` };
       logProfileSwitch(sessionId, 'model', 'connected', 'now', normalizedModel);
       return { ok: true, model: normalizedModel };
     } catch (err) {
+      /* 被顶掉：不回滚到旧模型（那只是又起一个马上要扔的执行器）；合并后的那一批做完把会话重新接上 */
+      if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) { supersededDetached.add(sessionId); return quietlySuperseded(sessionId, `model->${normalizedModel}`, client); }
       try { await client.disconnect(); } catch {}
       await restoreOldExecutor();
       throw err;
     } finally {
+      reconnectGuard.end(guard);
       reconfiguringSessions.delete(sessionId);
       emitSessionBusy(sessionId);
     }
@@ -19842,11 +20065,17 @@ ${hint}` : ''}` };
     await awaitAttachIdle(sessionId);
     reconfiguringSessions.add(sessionId);
     emitSessionBusy(sessionId);
+    const guard = reconnectGuard.begin(sessionId, { kind: 'agent', value: { agentName: normalizedAgent || '' }, label: normalizedAgent || 'kiro_default' });
     const profile: AgentProfile = { ...oldEntry.profile, kiroAgent: normalizedAgent, remote: live.remote };
     /* 重连开始时盘上那份：写盘时只覆盖这次改了的字段（`profileAfterReconnect`） */
     const startedRec = store.readRecord(sessionId)?.profile;
     /* 换执行器 = 换 ssh = 换隧道：本地工具要重新备一次（token 和端口都跟着这次启动） */
     const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
+    /* 备本地工具那一会儿被顶掉了：不起执行器 */
+    if (reconnectGuard.isSuperseded(sessionId)) {
+      reconnectGuard.end(guard); reconfiguringSessions.delete(sessionId); emitSessionBusy(sessionId);
+      return quietlySuperseded(sessionId, `agent->${normalizedAgent || 'kiro_default'}`);
+    }
     const client = new AcpClient(profile.model, shellEnv, profile.kiroAgent, profile.permissionMode, profile.remote, localTools, engineOf(profile));
     armKiroModelAlign(client, sessionId);
     try {
@@ -19886,9 +20115,11 @@ ${hint}` : ''}` };
       logProfileSwitch(sessionId, 'agent', 'connected', 'now', normalizedAgent || '');
       return { ok: true, kiroAgent: normalizedAgent || '' };
     } catch (err) {
+      if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) return quietlySuperseded(sessionId, `agent->${normalizedAgent || 'kiro_default'}`, client);
       try { await client.disconnect(); } catch {}
       throw err;
     } finally {
+      reconnectGuard.end(guard);
       reconfiguringSessions.delete(sessionId);
       emitSessionBusy(sessionId);
     }
@@ -19947,6 +20178,7 @@ ${hint}` : ''}` };
     await awaitAttachIdle(sessionId);
     reconfiguringSessions.add(sessionId);
     emitSessionBusy(sessionId);
+    const guard = reconnectGuard.begin(sessionId, { kind: 'engine', value: { engine, hint }, label });
     const profile = reshape({ ...oldEntry.profile, remote: live.remote });
     /* 重连开始时盘上那份：写盘时只覆盖这次改了的字段（`profileAfterReconnect`） */
     const startedRec = store.readRecord(sessionId)?.profile;
@@ -19962,7 +20194,9 @@ ${hint}` : ''}` };
           profile.model = pickRemoteModel(sessionId, firstWantedModel(profile, machineKeyOf(profile), MODEL_FALLBACK_ORDER), remoteModels, profile.remote.sshHost || '');
         }
       }
+      reconnectGuard.throwIfSuperseded(sessionId);   // 预检那几秒里被顶掉了：不备工具、不起执行器
       const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
+      reconnectGuard.throwIfSuperseded(sessionId);
       const started = await connectWithModelFallback(profile, 'switch-engine', localTools, sessionId, remoteModels);
       client = started.client;
       profile.model = started.model;
@@ -19980,6 +20214,7 @@ ${hint}` : ''}` };
         busy: false,
       };
       try { await retireExecutor(oldEntry.client); } catch { /* 旧的已经没用了 */ }
+      dropRetiredIfSuperseded(sessionId, oldEntry);
       adoptExecutor(sessionId, nextEntry, 'switch engine');
       wireSession(sessionId, nextEntry);
 
@@ -19998,6 +20233,8 @@ ${hint}` : ''}` };
       logger.info('engine', `切换引擎 sessionId=${sessionId} ${ENGINE_LABEL[before]} -> ${label}`);
       return { ok: true, engine };
     } catch (err) {
+      /* 被顶掉：安静收尾（界面不退回原来的引擎，那一项已经并进下一批） */
+      if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) return quietlySuperseded(sessionId, `engine->${label}`, client);
       if (client) { try { await client.disconnect(); } catch {} }
       modelFallback.discard(sessionId);   // 没换成：连上时记下的那句作废
       logger.warn('engine', `切换引擎失败 sessionId=${sessionId} ${ENGINE_LABEL[before]} -> ${label}`, err);
@@ -20013,12 +20250,14 @@ ${hint}` : ''}` };
       }
       throw err;
     } finally {
+      reconnectGuard.end(guard);
       reconfiguringSessions.delete(sessionId);
       emitSessionBusy(sessionId);
     }
   };
   ipcMain.handle('acp:switch-engine', (_event, sessionId: string, engineArg: string, hint?: ColdRecordHint) =>
-    switchEngineImpl(sessionId, engineArg, hint));
+    /* 挂载 / 断线恢复中：不等它，直接改道（supersedeAttach） */
+    switchBeforeMounted(sessionId, 'engine', { engine: engineOf({ engine: engineArg }), hint }, ENGINE_LABEL[engineOf({ engine: engineArg })], {}, false) ?? switchEngineImpl(sessionId, engineArg, hint));
 
   /**
    * **「组合」**（`mcpCombos.ts`）—— Claude Code / Codex 左下角的下拉 + 配置面板里那一页。
@@ -20183,6 +20422,7 @@ ${hint}` : ''}` };
     await awaitAttachIdle(sessionId);
     reconfiguringSessions.add(sessionId);
     emitSessionBusy(sessionId);
+    const guard = reconnectGuard.begin(sessionId, { kind: 'combo', value: { comboId: combo.id }, label: comboDisplayName(combo) });
     const profile: AgentProfile = { ...oldEntry.profile, mcpCombo: nextCombo };
     try {
       await remountWithProfile(sessionId, oldEntry, profile, 'switch-mcp-combo');
@@ -20190,6 +20430,7 @@ ${hint}` : ''}` };
       logger.info('mcp-combo', `切换组合 sessionId=${sessionId} -> ${combo.id}`);
       return { ok: true, current: combo.id };
     } catch (err) {
+      if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) return quietlySuperseded(sessionId, `combo->${combo.id}`);
       logger.warn('mcp-combo', `切换组合失败 sessionId=${sessionId} -> ${combo.id}`, err);
       if ((err as any)?.oldExecutorDetached) {
         /* 同一次失败只说一处：把"仍用原组合、下一条消息重新连接"放进抛出去的错误里（界面显示在组合下拉旁），不再另发状态行 */
@@ -20197,11 +20438,14 @@ ${hint}` : ''}` };
       }
       throw err;
     } finally {
+      reconnectGuard.end(guard);
       reconfiguringSessions.delete(sessionId);
       emitSessionBusy(sessionId);
     }
   };
-  ipcMain.handle('acp:switch-mcp-combo', (_event, sessionId: string, comboId: string) => switchMcpComboImpl(sessionId, comboId));
+  ipcMain.handle('acp:switch-mcp-combo', (_event, sessionId: string, comboId: string) =>
+    /* 挂载 / 断线恢复中：不等它，直接改道（supersedeAttach） */
+    switchBeforeMounted(sessionId, 'combo', { comboId }, comboId, {}, false) ?? switchMcpComboImpl(sessionId, comboId));
 
   /**
    * **按 `profile` 重新准备 MCP、起新执行器、换下旧的** —— 换组合、组合文件改了（`McpComboWatcher`）、
@@ -20222,8 +20466,10 @@ ${hint}` : ''}` };
       const live = liveRemountTarget(sessionId, { ...oldEntry, profile });
       profile = { ...profile, remote: live.remote };
       if (profile.remote?.sshHost) await remoteAdapterCheck(profile.remote, engineOf(profile) as 'claude' | 'codex', sessionId);
+      reconnectGuard.throwIfSuperseded(sessionId);   // 只有换组合那条登记了；别的调用方这句什么都不做
       toolsSwapped = !!profile.remote?.sshHost;
       const localTools = await ensureLocalTools(sessionId, profile, localProjectDirOf(sessionId, oldEntry));
+      reconnectGuard.throwIfSuperseded(sessionId);
       const started = await connectWithModelFallback(profile, trigger, localTools, sessionId);
       client = started.client;
       const created = await client.newSession(live.cwd);
@@ -20240,6 +20486,7 @@ ${hint}` : ''}` };
         busy: false,
       };
       try { await retireExecutor(oldEntry.client); } catch { /* 旧的已经没用了 */ }
+      dropRetiredIfSuperseded(sessionId, oldEntry);
       adoptExecutor(sessionId, nextEntry, 'remount');
       wireSession(sessionId, nextEntry);
 
@@ -20257,6 +20504,8 @@ ${hint}` : ''}` };
     } catch (err) {
       if (client) { try { await client.disconnect(); } catch {} }
       modelFallback.discard(sessionId);   // 没换成：连上时记下的那句作废
+      /* 被顶掉：旧执行器留着（合并后的那次从它换过去），不收工具通道 —— 那次会重新备 */
+      if (err instanceof SupersededError || reconnectGuard.isSuperseded(sessionId)) throw err instanceof SupersededError ? err : new SupersededError('superseded');
       /* 旧执行器还挂着旧的那份：挂上时的指纹退回去，组合文件再变时照样认得出它是旧的 */
       if (sessionClients.get(sessionId) === oldEntry) {
         if (prevFp === undefined) mountedComboFp.delete(sessionId); else mountedComboFp.set(sessionId, prevFp);
@@ -20396,7 +20645,7 @@ ${hint}` : ''}` };
       case 'remote': {
         const target = v.remoteId ? findRemoteTarget(KIROLEX_CONFIG_PATH, v.remoteId) : undefined;
         if (v.remoteId && !target) throw new Error(tr('Remote target {id} not found (was it removed in Settings?). KiroLex did not guess a machine.', { id: v.remoteId }));
-        return applySessionTarget(sessionId, target, v.localDir, v.hint);
+        return guardedRemote(sessionId, target, v.localDir, v.hint);
       }
       case 'engine': return switchEngineImpl(sessionId, v.engine, v.hint, true);
       case 'combo': return switchMcpComboImpl(sessionId, v.comboId, true);
@@ -20438,6 +20687,15 @@ ${hint}` : ''}` };
   };
   applyPendingSwitchBatch = async (sessionId: string, entries: PendingSwitch[]) => {
     if (!entries.length) return;
+    /* 这一批处理的引擎 / 运行位置：结果里带上，界面只撤显示的就是它的那项「正在切去 ___」（之后又点的在下一批里，见 switchingView.settleSwitchResult） */
+    const handled: { engine?: string; remote?: { id: string | null; label: string | null } } = {};
+    for (const e of entries) {
+      if (e.kind === 'engine') handled.engine = engineOf({ engine: e.value?.engine });
+      if (e.kind === 'remote') {
+        const id: string | null = e.value?.remoteId || null;
+        handled.remote = { id, label: id ? (findRemoteTarget(KIROLEX_CONFIG_PATH, id)?.label || null) : null };
+      }
+    }
     /* 删掉的会话不再动它（否则写记录会把目录复活） */
     if (deletedSessionIds.has(sessionId)) { emitPendingSwitches(sessionId); return; }
     /* 用户刚点的一次立即切换可能还没落定 —— 等它，别撞上「另一个切换还没完成」 */
@@ -20466,6 +20724,8 @@ ${hint}` : ''}` };
         const restore = () => { if (carrying && sessionClients.get(sessionId) === entry) entry!.profile = saved!; };
         let r: any;
         try { r = await runReconnectSwitch(sessionId, head); } catch (err) { restore(); throw err; }
+        /* 被顶掉（重连中又来了重连类切换）：这一批到此为止，没做的已经记回 pending，下一批直接去最终目标 */
+        if (r?.superseded) { restore(); return { superseded: true }; }
         if (r?.unchanged) { restore(); return { unchanged: true }; }
         if (carrying && head.kind === 'remote') engineChangedBy = carry.find((c) => c.kind === 'engine')?.value.engine;
         return { carried: carrying };
@@ -20492,6 +20752,10 @@ ${hint}` : ''}` };
     });
     /* 只有重连、没有即时项时也等配置恢复落定：settle 等的是这一整批，下一条消息不能抢在恢复前面发 */
     try { await sessionClients.get(sessionId)?.engineOptionsReady; } catch { /* 已在 applyEngineModel 里记日志 */ }
+    /* 被顶掉了：不说结果（下一批合并着做，它说） */
+    if (report.superseded) { logger.info('pending-switch', `这一批被顶掉 sessionId=${sessionId}，下一批合并着做`); return; }
+    /* 换模型那次被顶掉时旧执行器已经放掉了：合并后的这一批做完，会话还没接上就接上（按最终的记录起） */
+    if (supersededDetached.delete(sessionId) && !sessionClients.get(sessionId) && !deletedSessionIds.has(sessionId)) void reattachSession?.(sessionId);
     /*
       换了执行器 = 新后端是空的：对话历史要交过去。逐段重放（primeMode full）在这里等它做完，失败要说出来；
       快照模式（默认）随下一条消息带过去 —— ✅ 那句里说清。
@@ -20499,7 +20763,9 @@ ${hint}` : ''}` };
     let historyRidesAlong = false;
     if (report.reconnects > 0 && sessionClients.get(sessionId)) {
       const fresh = sessionClients.get(sessionId)!;
-      if (fresh.priming || fresh.needsHistoryPrime || fresh.primePromise) {
+      /* 这一批收尾时（等收旧执行器 / 配置恢复的那几秒里）又选了运行位置 / 引擎：这个后端马上要被换掉，回放留给最终那个后端（下一批收尾时做） */
+      if (reconnectSwitchOwed(sessionId)) logger.info('prime', `batch rebuild skipped sessionId=${sessionId}：还有重连类切换要做，等最终那个后端`);
+      else if (fresh.priming || fresh.needsHistoryPrime || fresh.primePromise) {
         /* 只在这一刻真的在交接时说（逐段重放）；快照模式这一刻什么都没发生，说了反而挂在状态行上误导 */
         sessionNotice(sessionId, tr('Handing the conversation history to the new backend…'));
         const primed = await primeHistoryNow(sessionId).catch((err: any) => ({ ok: false, error: String(err?.message || err) } as any));
@@ -20547,6 +20813,7 @@ ${hint}` : ''}` };
       } : null,
       pending: pendingSwitches.view(sessionId),
       since: pendingSwitches.sinceOf(sessionId) ?? null,
+      handled,
     });
     if (report.applied.includes('combo')) mainWindow?.webContents.send('acp:mcp-combos-changed');
   };
@@ -20583,8 +20850,18 @@ ${hint}` : ''}` };
       const entries = pendingSwitches.takeForQuit(sessionId);
       try {
         if (deletedSessionIds.has(sessionId)) continue;
+        if (!writeSwitchesToRecord!(sessionId, entries)) continue;
+        logger.info('pending-switch', `退出时还欠着的切换写进记录 sessionId=${sessionId} ${entries.map((e) => `${e.kind}->${e.label}`).join(', ')}（下次挂起按记录起）`);
+      } catch (err) {
+        logger.warn('pending-switch', `退出时写记录失败 sessionId=${sessionId}`, err);
+      }
+    }
+  };
+  writeSwitchesToRecord = (sessionId: string, entries: PendingSwitch[]): AgentProfile | null => {
         const rec = store.readRecord(sessionId);
-        if (!rec) continue;
+        if (!rec) return null;
+        /* 换机器 / 换引擎：记录里的后端会话 id 是原来那边发的 —— 先记下它属于谁，下次挂起时就不拿它去新地方 load（同冷路径） */
+        if (entries.some((e) => e.kind === 'remote' || e.kind === 'engine')) pinCliSessionOwnerBeforeRetarget(rec);
         let p: AgentProfile = { ...rec.profile };
         for (const sw of entries) {
           const v = sw.value || {};
@@ -20611,11 +20888,7 @@ ${hint}` : ''}` };
         }
         rec.profile = p;
         store.writeRecord(rec);
-        logger.info('pending-switch', `退出时还欠着的切换写进记录 sessionId=${sessionId} ${entries.map((e) => `${e.kind}->${e.label}`).join(', ')}（下次挂起按记录起）`);
-      } catch (err) {
-        logger.warn('pending-switch', `退出时写记录失败 sessionId=${sessionId}`, err);
-      }
-    }
+        return p;
   };
   app.on('before-quit', () => persistPendingSwitchesOnQuit());
 
@@ -21867,7 +22140,9 @@ ${hint}` : ''}` };
   const attachLive: AttachLiveness = {
     deleted: (id) => deletedSessionIds.has(id),
     archived: (id) => !!store.readRecord(id)?.archived,
-    message: (why) => (why === 'deleted' ? tr('Session was deleted; not re-attaching.') : tr('This chat is archived. Unarchive it to continue chatting.')),
+    /* 挂载途中又选了别的（supersedeAttach）：这次挂载停下，循环按新记录重挂 */
+    superseded: (id) => reconnectGuard.currentKind(id) === 'attach' && reconnectGuard.isSuperseded(id),
+    message: (why) => (why === 'deleted' ? tr('Session was deleted; not re-attaching.') : why === 'superseded' ? 'superseded by a newer choice' : tr('This chat is archived. Unarchive it to continue chatting.')),
   };
   const loadSessionImpl = async (sessionId: string, cwd: string, model: string): Promise<any> => {
     { const advRefused = refuseAdvancedOnly(sessionId, 'attach'); if (advRefused) throw new Error(advRefused); }
@@ -21935,6 +22210,7 @@ ${hint}` : ''}` };
     let attachErr: unknown;
     attachingSessions.add(sessionId);
     emitSessionBusy(sessionId);
+    const attachGuard = reconnectGuard.begin(sessionId, { kind: 'attach', value: {}, label: 'attach' });
     try {
     /* 重起的那一次（MountDriftError）按新记录的目录来：换机器时冷路径会改 localDir */
     resolvedCwd = store.readRecord(sessionId)?.localDir || askedCwd;
@@ -22051,7 +22327,7 @@ ${hint}` : ''}` };
       }
       /* 准备本地工具要等（实测删掉 20 秒后才「本地工具已备好」）：这期间删了 / 归档了 → 释放刚备好的工具，不去选模型起后端 */
       try { attachCheckpoint(attachLive, sessionId, 'local tools'); }
-      catch (err) { releaseLocalTools(sessionId, profile.remote); logger.info('attach', `sessionId=${sessionId} 准备本地工具期间${(err as any)?.why === 'archived' ? '被归档' : '被删除'}了，不再起后端`); throw err; }
+      catch (err) { releaseLocalTools(sessionId, profile.remote); logger.info('attach', `sessionId=${sessionId} 准备本地工具期间${(err as any)?.why === 'archived' ? '被归档' : (err as any)?.why === 'superseded' ? '又选了别的（按新记录重挂）' : '被删除'}了，不再起后端`); throw err; }
       /* 起执行器（逐个候选模型）期间删了 / 归档了 → 不再试下一个，释放刚备好的本地工具 */
       /* 本机 kiro 刚确认过没登录：不再起 kiro-cli，直接给「本机的 kiro-cli 没登录」（渲染层挂登录卡片；登上后闸放开、卡片自动重连） */
       if (engineOf(profile) === 'kiro' && !profile.remote?.sshHost) {
@@ -22310,6 +22586,8 @@ ${hint}` : ''}` };
         日志停在「本地会话挂上 kirolex-local」就没下文了，看着像卡住。只在这一份 attach 里记一次（跟进来的不重复记）。
       */
       /* 漂移不是失败：外面按记录重起，那边记过日志了 */
+      /* 被新的选择顶掉了（supersedeAttach）：不是失败，外面按新记录重挂 */
+      if (supersededAttach.has(sessionId)) { attachErr = err; throw err; }
       noteLocalKiroAuthFailure(sessionId, err);   // 本机 kiro 没登录：关闸、记 [kiro-login]
       if (!(err instanceof MountDriftError)) logger.warn('attach', attachFailureLine(sessionId, store.readRecord(sessionId)?.profile, err));
       attachErr = err;
@@ -22317,6 +22595,7 @@ ${hint}` : ''}` };
     } finally {
       /* 没走到上面那一步（中途失败 / 被删）：记下的那句作废 */
       modelFallback.discard(sessionId);
+      reconnectGuard.end(attachGuard);
       attachingSessions.delete(sessionId);
       eicAttachEnd(sessionId, attachErr);
       emitSessionBusy(sessionId);
@@ -22327,10 +22606,12 @@ ${hint}` : ''}` };
       重起成功后把实际引擎告诉界面 —— 侧栏 tag、模型下拉都跟 `session:engine-changed` 走。
     */
     const attachPromise = (async () => {
+      let supersededRetries = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           /* 阶段标记（mainLag.ts）：这段时间里主进程卡住的话，那一行 [mainlag] 带上「attach <id>」 */
           const result = await lagPhases.run(`attach ${sessionId}`, attachOnce);
+          supersededAttach.delete(sessionId);   // 挂上了：之前那次顶掉留下的标记作废
           /* 挂上了：记录（和实际在跑的引擎）推给界面，ui-state 里的旧快照以它为准（`session:profile-sync`） */
           pushProfileSync([sessionId], 'attach');
           if (attempt > 0) {
@@ -22339,6 +22620,8 @@ ${hint}` : ''}` };
           }
           return result;
         } catch (err) {
+          /* 挂载途中被新的选择顶掉了（supersedeAttach 已经写进记录）：按新记录重挂，不算漂移的次数，也不报失败 */
+          if (supersededAttach.delete(sessionId) && !deletedSessionIds.has(sessionId) && supersededRetries++ < 10) { attempt -= 1; continue; }
           if (!(err instanceof MountDriftError) || attempt >= 2) throw err;
         }
       }

@@ -3111,7 +3111,7 @@ function stashComposerDraft(sessionId: string | null, text: string) {
  * 负责人反馈（2026-10-23）「后台让我在等，但会话没有提示」：原来这里只有一个很小的「⏳ ✕」，不写原因 ——
  * 现在字要看得懂，悬停写全原因；「取消」= 不切了。会话里另有一张提示卡（`PendingSwitchCard`）。
  */
-function PendingSwitchBadge({ target, onCancel, untilConnected }: { target: string; onCancel?: () => void; untilConnected?: boolean }) {
+function PendingSwitchBadge({ target, onCancel, untilConnected, switching }: { target: string; onCancel?: () => void; untilConnected?: boolean; switching?: boolean }) {
   const t = useT();
   const cancel = onCancel && (
     <>
@@ -3119,6 +3119,18 @@ function PendingSwitchBadge({ target, onCancel, untilConnected }: { target: stri
       <button type="button" className="composer-pending-switch-cancel" onClick={onCancel}>{t('Cancel')}</button>
     </>
   );
+  /* 没有一轮在跑、正在换执行器（连点：主进程把还在起的那次顶掉、直接去最终目标，见 main/reconnectSupersede.ts）：说「正在切换」 */
+  if (switching && !untilConnected) {
+    return (
+      <span
+        className="composer-pending-switch"
+        title={t('A switch is in progress; KiroLex goes straight to {target} without stopping at the one before. Click Cancel to stay as you are.', { target })}
+      >
+        {t('⏳ Switching to {target}…', { target })}
+        {cancel}
+      </span>
+    );
+  }
   /* 会话还没连上（新建中 / 连接中 / 断线重连中）：等的是连上，不是这一轮 */
   if (untilConnected) {
     return (
@@ -6351,6 +6363,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     return pendingTargetText(view, pendingKindLabel, t(', '));
   };
   const hasPendingSwitch = !!pendingSwitch && Object.keys(pendingSwitch).length > 0;
+  /* 记下的切换不是在等这一轮（没有一轮在跑、也不在压缩）：在等正在进行的那次切换 —— 不画「这一轮还在跑」那张卡，徽标说「正在切换」 */
+  const switchingNotTurn = hasPendingSwitch && sessionConnected && !isStreaming && !compacting;
   const livePendingId = useMemo(() => (hasPendingSwitch
     ? livePendingNoteId(orderedMessages.map((m) => ({ id: m.id, kirolex: m.role === 'user' && isKirolexNote(m), noteGroup: m.noteGroup, timestamp: m.timestamp })), pendingSwitchSince ?? Date.now())
     : null), [hasPendingSwitch, orderedMessages, pendingSwitchSince]);
@@ -6362,7 +6376,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     onStopNow: onStopAndSwitch ? () => onStopAndSwitch(pendingTarget) : undefined,
     onCancel: () => onCancelPendingSwitch?.(),
     compacting,
-    connecting: !sessionConnected,
+    connecting: !sessionConnected || switchingNotTurn,
   } : null;
   /** 切会话回到原位置用的锚点 id。回复组取**第一段**：流式输出只往后追加段，第一段的 id 不会变。 */
   const groupAnchorId = (g: RenderGroup): string =>
@@ -7622,10 +7636,10 @@ ${t('Click to see what it is doing')}`}
                 <div className="composer-belowbar-left">
                   {/* 引擎 / 运行位置在这一排没有自己的下拉（在侧栏右键菜单里换）：忙时选了就在这里说一声 */}
                   {pendingSwitch?.engine !== undefined && (
-                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['engine'])} onCancel={() => onCancelPendingSwitch?.('engine')} />
+                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['engine'])} onCancel={() => onCancelPendingSwitch?.('engine')} switching={switchingNotTurn} />
                   )}
                   {pendingSwitch?.remote !== undefined && (
-                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['remote'])} onCancel={() => onCancelPendingSwitch?.('remote')} />
+                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['remote'])} onCancel={() => onCancelPendingSwitch?.('remote')} switching={switchingNotTurn} />
                   )}
 
                   {/* kiro 的 agent 只对 Kiro 会话有意义；Claude Code / Codex 会话在这儿显示引擎名 */}
@@ -7669,7 +7683,7 @@ ${t('Click to see what it is doing')}`}
                           <option key={c.id} value={c.id}>{t('MCP profile · {name}', { name: c.name })}</option>
                         ))}
                       </select>
-                      {pendingSwitch?.combo !== undefined && <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['combo'])} onCancel={() => onCancelPendingSwitch?.('combo')} />}
+                      {pendingSwitch?.combo !== undefined && <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['combo'])} onCancel={() => onCancelPendingSwitch?.('combo')} switching={switchingNotTurn} />}
                     </div>
                   ) : (
                   <div
@@ -7717,7 +7731,7 @@ ${t('Click to see what it is doing')}`}
                         ))}
                       </select>
                       {switchingAgent && <span className="composer-agent-spinner">⏳</span>}
-                      {pendingSwitch?.agent !== undefined && <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['agent'])} onCancel={() => onCancelPendingSwitch?.('agent')} untilConnected={!sessionConnected} />}
+                      {pendingSwitch?.agent !== undefined && <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch, ['agent'])} onCancel={() => onCancelPendingSwitch?.('agent')} untilConnected={!sessionConnected} switching={switchingNotTurn} />}
                     </div>
                   )}
 
@@ -7915,7 +7929,7 @@ ${t('Click to see what it is doing')}`}
                   )}
                   {(switchingModel || engineModelBusy) && <span className="composer-agent-spinner">⏳</span>}
                   {(nonKiro ? pendingSwitch?.engineModel : pendingSwitch?.model) !== undefined && (
-                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch!, [nonKiro ? 'engineModel' : 'model'])} onCancel={() => onCancelPendingSwitch?.(nonKiro ? 'engineModel' : 'model')} untilConnected={!sessionConnected} />
+                    <PendingSwitchBadge target={pendingTargetForPeople(pendingSwitch!, [nonKiro ? 'engineModel' : 'model'])} onCancel={() => onCancelPendingSwitch?.(nonKiro ? 'engineModel' : 'model')} untilConnected={!sessionConnected} switching={switchingNotTurn} />
                   )}
                   {/* 切换失败的标记：原因已在状态行说过，这里说「切换失败」、悬停看原因、点一下关掉；之后连上 / 切换成功自动清 */}
                   {engineModelErr && <span className="composer-engine-err"

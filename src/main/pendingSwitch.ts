@@ -116,6 +116,28 @@ export class PendingSwitchBook {
     return ORDER.filter((k) => merged.has(k)).map((k) => merged.get(k)!);
   }
 
+  /**
+   * **被顶掉的那次重连要切的，重新记回来**（`reconnectSupersede.ts`）：只补这条会话 pending 里还没有的那几类 ——
+   * 同一类后来又选过的以后来的为准（最后一次）。正在应用的那一批里的这几类不再算「正在应用」（下一批接着用它们）。
+   */
+  requeue(sessionId: string, entries: PendingSwitch[], now: number = Date.now()): void {
+    let m = this.map.get(sessionId);
+    if (!m) { m = new Map(); this.map.set(sessionId, m); this.started.set(sessionId, now); }
+    const applying = this.applying.get(sessionId);
+    for (const sw of entries) {
+      if (!m.has(sw.kind)) m.set(sw.kind, sw);
+      applying?.delete(sw.kind);
+    }
+    if (applying && !applying.size) this.applying.delete(sessionId);
+  }
+
+  /** 正在应用、还没落定的那一批（被顶掉时要把它们记回来） */
+  applyingList(sessionId: string): PendingSwitch[] {
+    const m = this.applying.get(sessionId);
+    if (!m) return [];
+    return ORDER.filter((k) => m.has(k)).map((k) => m.get(k)!);
+  }
+
   /** 取消某一类；不给 kind 就整条会话都取消。返回是否真的取消了东西。 */
   cancel(sessionId: string, kind?: PendingKind): boolean {
     const m = this.map.get(sessionId);
@@ -144,6 +166,8 @@ export interface ApplyReport {
   failed: Array<{ kind: PendingKind; label: string; error: string }>;
   /** 实际重连了几次执行器 */
   reconnects: number;
+  /** 这一批的重连被新来的重连类切换顶掉了：剩下的没做，已经记回 pending，下一批合并着做（`reconnectSupersede.ts`） */
+  superseded?: boolean;
 }
 
 export interface ApplyHooks {
@@ -152,7 +176,7 @@ export interface ApplyHooks {
    * 返回 `unchanged: true` = 这一类其实没变（什么都没做，carry 也没带）；
    * `carried: false` = 只应用了 head（例如会话没连着，只写了记录），carry 要逐个再来。
    */
-  reconnect(head: PendingSwitch, carry: PendingSwitch[]): Promise<{ unchanged?: boolean; carried?: boolean } | void>;
+  reconnect(head: PendingSwitch, carry: PendingSwitch[]): Promise<{ unchanged?: boolean; carried?: boolean; superseded?: boolean } | void>;
   instant(sw: PendingSwitch): Promise<void>;
   /**
    * 重连之后、即时项之前调一次：等新执行器自己的配置恢复（按 profile 设回模型 / effort / 权限）落定。
@@ -174,6 +198,8 @@ export async function runPendingSwitches(entries: PendingSwitch[], hooks: ApplyH
     const [head, ...rest] = rec;
     try {
       const r = (await hooks.reconnect(head, rest)) || {};
+      /* 被顶掉：这一批到此为止（没做的已经记回 pending，下一批直接去最终目标），也不设即时项 —— 它们也在下一批里 */
+      if (r.superseded) { report.superseded = true; return report; }
       if (r.unchanged) { report.unchanged.push(head.kind); hooks.onDone?.([head.kind]); rec = rest; continue; }
       report.reconnects++;
       report.applied.push(head.kind);
@@ -345,4 +371,14 @@ export function livePendingNoteId(
     return (m.timestamp ?? 0) >= since - 5000 ? m.id : null;
   }
   return null;
+}
+
+/**
+ * **这条会话还有要换执行器的切换没做完**（登记着的重连类 / 正在被替换）—— 现在的后端马上要被换掉，
+ * 不给它自动回放历史（index.ts `drainPrimeQueue`；第 8 轮：本机 kiro 刚起来就回放、5 秒后被换掉，那次回放 FAILED 再重试）。
+ * 最终那个后端换上、重连收尾时 emitSessionBusy 报 prime-pending 会再排一次。
+ */
+export function reconnectSwitchOwedIn(book: Pick<PendingSwitchBook, 'list'>, sessionId: string, reconfiguring: boolean): boolean {
+  if (reconfiguring) return true;
+  return book.list(sessionId).some((e) => isReconnectKind(e.kind));
 }

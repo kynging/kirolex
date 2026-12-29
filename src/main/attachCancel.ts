@@ -12,8 +12,8 @@
 export class AttachCancelled extends Error {
   readonly sessionId: string;
   readonly stage: string;
-  readonly why: 'deleted' | 'archived';
-  constructor(sessionId: string, stage: string, why: 'deleted' | 'archived', message: string) {
+  readonly why: 'deleted' | 'archived' | 'superseded';
+  constructor(sessionId: string, stage: string, why: 'deleted' | 'archived' | 'superseded', message: string) {
     super(message);
     this.name = 'AttachCancelled';
     this.sessionId = sessionId;
@@ -26,14 +26,20 @@ export interface AttachLiveness {
   deleted: (id: string) => boolean;
   /** 归档的会话不 attach（和本机原有归档会话一样只读看记录）；不给 = 不查 */
   archived?: (id: string) => boolean;
-  /** 抛出时的提示（按语言），`why` = 删了 / 归档了 */
-  message: (why: 'deleted' | 'archived') => string;
+  /**
+   * **挂载途中又选了别的引擎 / 机器 / 组合 / agent / 模型**（第 8 轮「立刻改道」，main/reconnectSupersede.ts）：
+   * 这次挂载不再往下做，挂载循环按新记录重挂一次。不给 = 不查。
+   */
+  superseded?: (id: string) => boolean;
+  /** 抛出时的提示（按语言），`why` = 删了 / 归档了 / 被新的选择顶掉了 */
+  message: (why: 'deleted' | 'archived' | 'superseded') => string;
 }
 
 /** 一个检查点：删了 / 归档了就抛 `AttachCancelled`（`stage` 进日志，说清停在哪一步）。 */
 export function attachCheckpoint(live: AttachLiveness, sessionId: string, stage: string): void {
   if (live.deleted(sessionId)) throw new AttachCancelled(sessionId, stage, 'deleted', live.message('deleted'));
   if (live.archived?.(sessionId)) throw new AttachCancelled(sessionId, stage, 'archived', live.message('archived'));
+  if (live.superseded?.(sessionId)) throw new AttachCancelled(sessionId, stage, 'superseded', live.message('superseded'));
 }
 
 /**

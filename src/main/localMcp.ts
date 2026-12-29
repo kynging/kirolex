@@ -1796,6 +1796,14 @@ function retiredReply(
   });
 }
 
+/** 一条会话此刻的工具登记（`snapshotTools` / `restoreTools`）：token、登记的会话、转发配置 */
+export interface ToolsSnapshot {
+  sessionId: string;
+  token: string | null;
+  session: LocalMcpSession | null;
+  specs: ProxySpec[];
+}
+
 export interface LocalMcpServer {
   /** 实际监听的本地端口（只在 127.0.0.1 上）。 */
   port(): number;
@@ -1822,6 +1830,13 @@ export interface LocalMcpServer {
    */
   forget(sessionId: string, reason?: string): void;
   urlPathFor(sessionId: string): string | undefined;
+  /**
+   * 记下这条会话此刻的工具登记 —— 一次重连的准备（`register` 换新 token、`setProxies` 换转发）可能半路被放弃
+   * （第 8 轮「立刻改道」：起新执行器途中又选回原来的），放弃时 `restoreTools` 还原，留下的旧执行器手里那把 token 继续有效。
+   */
+  snapshotTools(sessionId: string): ToolsSnapshot;
+  /** 还原 `snapshotTools` 记下的那份：这期间新登记的 token 作废，旧 token 恢复有效，转发按旧配置（同一份的接着用） */
+  restoreTools(snap: ToolsSnapshot): void;
   stop(): void;
 }
 
@@ -1884,6 +1899,8 @@ export function startLocalMcp(deps: LocalMcpDeps, port = 0): Promise<LocalMcpSer
   const proxyKeys = new WeakMap<ForwardProxy, string>();
   /** 执行器重建期间停放着的 stdio 代理（见 `parkProxies`）。 */
   const parked = new Map<string, { proxy: StdioProxy; timer: NodeJS.Timeout }>();
+  /** 每条会话最后一次 `setProxies` 给的配置（`snapshotTools` 记下、`restoreTools` 还原用） */
+  const lastSpecs = new Map<string, ProxySpec[]>();
   const stopProxies = (sessionId: string): void => {
     for (const [k, v] of proxies) {
       if (k.startsWith(`${sessionId}\u0000`)) { v.stop(); proxies.delete(k); }
@@ -1979,6 +1996,7 @@ export function startLocalMcp(deps: LocalMcpDeps, port = 0): Promise<LocalMcpSer
           return token;
         },
         setProxies(sessionId, specs) {
+          lastSpecs.set(sessionId, [...specs]);
           /*
             同一份配置的 stdio 代理**接着用**（还活着的、或者执行器重建前停放着的）：重连 / 重新准备时
             不再把热着的进程杀掉重起 —— 慢启动的 MCP 每重起一次就是又一次可能的 CONNECT_TIMEOUT。
@@ -2045,6 +2063,17 @@ export function startLocalMcp(deps: LocalMcpDeps, port = 0): Promise<LocalMcpSer
           for (const [t, s] of sessions) if (s.sessionId === sessionId) { sessions.delete(t); retire(t, sessionId, reason || RETIRED_RELEASED); }
           /* 会话没了，那个浏览器也不该继续开着 */
           stopProxies(sessionId);
+          lastSpecs.delete(sessionId);
+        },
+        snapshotTools(sessionId) {
+          for (const [t, s] of sessions) if (s.sessionId === sessionId) return { sessionId, token: t, session: s, specs: [...(lastSpecs.get(sessionId) || [])] };
+          return { sessionId, token: null, session: null, specs: [...(lastSpecs.get(sessionId) || [])] };
+        },
+        restoreTools(snap) {
+          const sid = snap.sessionId;
+          for (const [t, s] of sessions) if (s.sessionId === sid && t !== snap.token) { sessions.delete(t); retire(t, sid, RETIRED_REPLACED); }
+          if (snap.token && snap.session) { retired.delete(snap.token); sessions.set(snap.token, snap.session); }
+          (this as LocalMcpServer).setProxies(sid, snap.specs);
         },
         urlPathFor(sessionId) {
           for (const [t, s] of sessions) if (s.sessionId === sessionId) return `/mcp/${t}`;

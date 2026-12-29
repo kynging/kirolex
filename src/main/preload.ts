@@ -259,7 +259,7 @@ contextBridge.exposeInMainWorld('kiroApi', {
     ipcRenderer.on('acp:pending-switches', handler);
     return () => ipcRenderer.removeListener('acp:pending-switches', handler);
   },
-  onPendingSwitchResult: (cb: (d: { sessionId: string; applied: string[]; failed: Array<{ kind: string; label: string; error: string }>; profile: any; pending: Record<string, string>; since?: number | null }) => void) => {
+  onPendingSwitchResult: (cb: (d: { sessionId: string; applied: string[]; failed: Array<{ kind: string; label: string; error: string }>; profile: any; pending: Record<string, string>; since?: number | null; handled?: { engine?: string; remote?: { id: string | null; label: string | null } } }) => void) => {
     const handler = (_e: any, d: any) => cb(d);
     ipcRenderer.on('acp:pending-switch-result', handler);
     return () => ipcRenderer.removeListener('acp:pending-switch-result', handler);

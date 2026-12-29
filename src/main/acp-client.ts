@@ -180,6 +180,12 @@ export interface EngineSelect { current: string; options: Array<{ value: string;
 
 export class AcpClient extends EventEmitter {
   private process: ChildProcess | null = null;
+  /**
+   * **已经叫它收掉了**（`disconnect`）—— 之后不再起进程、不再发请求。
+   * 第 8 轮：连点换引擎 / 换机器时正在起的那个执行器被顶掉（main/reconnectSupersede.ts），`disconnect` 那一刻它可能还在
+   * `connect` 里等 ssh 准备（`prepareSshFor`）、进程还没 spawn —— 不记这一笔的话，准备完它照样把旧目标起起来、接 session/new。
+   */
+  private disposed = false;
   /** 起 `process` 的那一刻（毫秒）。删除时用它核对「这个 pid 还是不是我们起的那个进程」（Windows 会复用 pid）。 */
   private spawnedAt?: number;
   private nextId = 0;
@@ -298,14 +304,18 @@ export class AcpClient extends EventEmitter {
    * 还不行就把那句 `Session open refused by peer` 换成人话。
    */
   async connect(): Promise<any> {
+    if (this.disposed) throw new Error('Disconnected before the executor started');
     /* Windows 上的 SSM 机器：先把共享隧道拉起来、推好公钥（失败也不挡 —— buildSshArgs 会照旧走 ProxyCommand） */
     await prepareSshFor(this.remote);
+    /* 等 ssh 准备的时候被收掉了（被顶掉的那次重连）：不再起进程 */
+    if (this.disposed) throw new Error('Disconnected before the executor started');
     try {
       return await this.connectOnce();
     } catch (err) {
       if (!this.sessionsFull()) throw err;
       const first = await this.onSessionsFull(false);
       if (!first.retry) throw new Error(first.message);
+      if (this.disposed) throw new Error('Disconnected before the executor started');
       /* 上一次的进程已经退了：清掉它留下的东西，从头再起一次（这次 buildSshArgs 会挑到新那条） */
       this.process = null;
       this.pendingStdout = [];
@@ -571,6 +581,7 @@ export class AcpClient extends EventEmitter {
    * only escalate to a kill if it does not exit in time.
    */
   async disconnect(opts: { killTree?: boolean } = {}) {
+    this.disposed = true;
     const proc = this.process;
     this.process = null;
     if (proc) {
@@ -1043,6 +1054,8 @@ export class AcpClient extends EventEmitter {
 
   /** idleMs <= 0 means the request NEVER expires locally (see sendPrompt). */
   private sendRequest(method: string, params: any, idleMs: number = 120000, onSent?: (id: number) => void): Promise<any> {
+    /* 收掉之后不再发请求（被顶掉的执行器不接 session/new / load） */
+    if (this.disposed) return Promise.reject(new Error('Disconnected'));
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
 

@@ -75,6 +75,7 @@ import { withoutPermissionCard, enqueuePermission, currentPermissions, settlePer
 import { alignSessions, applyProfileEntry, profileSyncEntryFromDiskRow, type ProfileSyncEntry } from '../../main/profileSync.ts';
 import { onEngineSwitchResult } from '../engineSwitch';
 import { isPendingSessionId, pendingCarryOver } from '../pendingSession';
+import { clearCancelledSwitching, setSwitching, settleSwitchEvent, settleSwitchResult, type SwitchBatchHandled } from '../switchingView';
 
 export type { LoopSpec } from '../loopMachine';
 export type { ScheduleSpec } from '../../main/schedule';
@@ -2450,6 +2451,8 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
   useEffect(() => {
     const off = (window as any).kiroApi?.onTargetsChanged?.((d: { sessionId: string; remoteHost: string | null; remoteId?: string | null; localDir?: string }) => {
       if (!d?.sessionId) return;
+      /* 换好了：「正在切去 ___」撤掉（真 tag 下面就换上）—— 只撤就是它的那个；又选了别的（还在路上）就留着 */
+      settleSwitchEvent(d.sessionId, 'remote', { remoteHost: d.remoteHost, remoteId: d.remoteId });
       setSessions((prev) => prev.map((s) => (s.id === d.sessionId
         /* 工作目录也在这个事件里 —— 会话界面上那个 📂 显示的就是它，换完必须当场变 */
         ? { ...s, remoteHost: d.remoteHost || undefined, remoteId: d.remoteId || undefined, remoteMissing: undefined, localDir: d.localDir || s.localDir }
@@ -2470,6 +2473,7 @@ ${messageId}`) && !cur.some((m) => m.id === messageId);
     };
     const off = (window as any).kiroApi?.onEngineChanged?.((d: { sessionId: string; engine: 'kiro' | 'claude' | 'codex' }) => {
       if (!d?.sessionId) return;
+      settleSwitchEvent(d.sessionId, 'engine', d.engine);   // 换好了：「正在切去 ___」就是它才撤（没换成的由请求回复 / pending-switch-result 撤）
       setEngine(d.sessionId, d.engine);
     });
     const offResult = onEngineSwitchResult(setEngine);
@@ -6206,8 +6210,11 @@ ${text}`,
       setPendingSwitches((prev) => ({ ...prev, [d.sessionId]: d.pending || {} }));
       noteSince(d.sessionId, d.since);
     });
-    const offResult = api?.onPendingSwitchResult?.((d: { sessionId: string; profile: any; pending: Record<string, string>; since?: number | null }) => {
+    const offResult = api?.onPendingSwitchResult?.((d: { sessionId: string; profile: any; pending: Record<string, string>; since?: number | null; handled?: SwitchBatchHandled }) => {
       setPendingSwitches((prev) => ({ ...prev, [d.sessionId]: d.pending || {} }));
+      /* 这一批应用完了（成或不成）：不再欠着的那几类，「正在切去 ___」撤掉 —— 只撤显示的就是这一批处理的那个值的（之后又点的在下一批里） */
+      if (!d.pending?.engine) settleSwitchResult(d.sessionId, 'engine', d.handled);
+      if (!d.pending?.remote) settleSwitchResult(d.sessionId, 'remote', d.handled);
       noteSince(d.sessionId, d.since);
       wakePendingSwitchWaiters(d.sessionId, { failed: Array.isArray((d as any).failed) ? (d as any).failed : [] });
       const prof = d.profile;
@@ -6229,6 +6236,8 @@ ${text}`,
     try {
       const r = await (window.kiroApi as any).cancelPendingSwitch(sessionId, kind);
       setPendingSwitches((prev) => ({ ...prev, [sessionId]: r?.pending || {} }));
+      /* 取消掉的引擎 / 运行位置：「正在切去 ___」也撤掉（主进程取消时不发 engine / targets-changed，不撤就一直挂着） */
+      if (r?.ok) clearCancelledSwitching(sessionId, kind, r.pending);
       /* 整段等待都取消了：「停止并切换」那边别再等一个不会来的结果 */
       if (!r?.pending || Object.keys(r.pending).length === 0) wakePendingSwitchWaiters(sessionId, null);
     } catch (err: any) {

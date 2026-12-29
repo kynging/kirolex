@@ -10,6 +10,7 @@ import { CONTENT_SEARCH_KEY, requestReveal, revealMissStore, type ContentHit } f
 import { ContentSearchResults } from './ContentSearchResults';
 import { ContentContextDialog } from './ContentContextDialog';
 import { noteEngineSwitchResult } from '../engineSwitch';
+import { beginSwitchRequest, getSwitching, onSwitchingChange, setSwitching, settleSwitchReply } from '../switchingView';
 import { requestRecovery, showTroubleshootItem } from '../recoveryRequest';
 import { sessionInfoRows, sessionInfoText, type SessionInfo } from '../sessionInfo';
 import { placeMenu, placeSubmenu } from '../menuPlacement';
@@ -302,20 +303,20 @@ interface SidebarProps {
  * 放在模块级而不是层层传 prop：会话行在好几层分组组件下面，这个状态只有这里写、只有行读。
  */
 const ENGINE_NAMES: Record<'kiro' | 'claude' | 'codex', string> = { kiro: 'Kiro', claude: 'Claude Code', codex: 'Codex' };
-const pendingTargets = new Map<string, string | null>();
-const PENDING_TARGET_EVT = 'kirolex:pending-target';
-function setPendingTarget(sessionId: string, label: string | null | undefined): void {
-  if (label === undefined) pendingTargets.delete(sessionId); else pendingTargets.set(sessionId, label);
-  window.dispatchEvent(new Event(PENDING_TARGET_EVT));
+/* 「正在切去 ___」放在 switchingView.ts（会话头部也要读）；这里两个小包装照旧给侧栏用 */
+function setPendingTarget(sessionId: string, label: string | null): void {
+  setSwitching(sessionId, { remote: label });
+}
+/** 侧栏那一行跟着「正在切去 ___」重画 */
+function useSwitchingView(sessionId: string) {
+  const [, bump] = useReducer((x: number) => x + 1, 0);
+  useEffect(() => onSwitchingChange(bump), []);
+  return getSwitching(sessionId);
 }
 /** `undefined` = 没在切；`null` = 正在切回本地；字符串 = 正在切去那台机器。 */
 function usePendingTarget(sessionId: string): string | null | undefined {
-  const [, bump] = useReducer((x: number) => x + 1, 0);
-  useEffect(() => {
-    window.addEventListener(PENDING_TARGET_EVT, bump);
-    return () => window.removeEventListener(PENDING_TARGET_EVT, bump);
-  }, []);
-  return pendingTargets.has(sessionId) ? pendingTargets.get(sessionId) : undefined;
+  const sw = useSwitchingView(sessionId);
+  return 'remote' in sw ? sw.remote : undefined;
 }
 
 // Draggable + selectable session row.
@@ -351,6 +352,8 @@ const SessionItem: React.FC<{
   const runState = sidebarRunState({ busy: sessionStatus === 'streaming' || sessionStatus === 'rebuilding', bgCount, replyWaits: waitCount });
   const crew = subagentTag(subagents, lang);
   const pendingTarget = usePendingTarget(session.id);
+  /* 正在切去的引擎（点了就显示，不等后端起来） */
+  const pendingEngine = useSwitchingView(session.id).engine;
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: session.id });
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -477,6 +480,11 @@ ${t('Click to open the chat')}`}
         常驻：任何时候都不该去猜这一轮在哪台机器上跑 —— 猜错的代价是对着另一台机器的文件下结论。
       */}
       {/* 不挂引擎 tag ——「左侧会话框不要显示 claude 这个 tag，你应该显示的仍然是远程 tag」。引擎在会话界面左下角看 */}
+      {pendingEngine && (
+        <span className="session-remote session-remote-switching" title={t('Switching engine…')}>
+          ⏳ {ENGINE_NAMES[pendingEngine]}
+        </span>
+      )}
       {pendingTarget !== undefined ? (
         <span className="session-remote session-remote-switching" title={t('Switching where this runs…')}>
           ⏳ {pendingTarget || t('Local')}
@@ -1007,10 +1015,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const onSetEngine = async (sessionId: string, engine: 'kiro' | 'claude' | 'codex'): Promise<void> => {
     const api = (window as any).kiroApi;
     if (!api?.switchEngine) return;
+    /* 点了就显示新选的引擎（⏳），不等后端起来；只是登记成待切换（连点 / 一轮在跑）时留着，到主进程说结果再撤 */
+    const latest = beginSwitchRequest(sessionId, 'engine');
+    setSwitching(sessionId, { engine });
     /* 带上项目 / 引擎 / 机器：还没连上过的新会话没有记录，主进程要给它建一份（见 coldHintFor） */
     const r = await api.switchEngine(sessionId, engine, coldHintFor(sessionId)).catch((e: any) => ({ ok: false, error: e?.message || String(e) }));
     /* 返回里生效的引擎（含 unchanged「已经是它」）也写回列表 —— 界面的快照可能是旧的 */
     noteEngineSwitchResult(sessionId, r);
+    /* 之后又点了别的引擎：这个旧请求晚回来，不动「正在切去 ___」、也不弹提示（最新那次说） */
+    if (!settleSwitchReply(sessionId, 'engine', latest, r, engine)) return;
     /* 这一轮还在跑：主进程记下来了，跑完再换（会话输入框下面那一排标「⏳」；等待时不弹"跑完再切"之类的话） */
     if (r?.pending) return;
     if (!r?.ok) showToast(t('✗ Could not switch engine: {reason}', { reason: String(r?.error || t('reason unknown')).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') }));
@@ -1020,10 +1033,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     /* 分叉 / 新开、还没发过消息的会话：只改它首条消息要用的机器（审计 10b：源会话的机器删了就在这里改） */
     if (onRetargetPending?.(sessionId, remoteId, remoteId ? remoteTargets.find((t) => t.id === remoteId)?.label : undefined)) return;
     if (!api?.setRemoteTarget) return;
-    setPendingTarget(sessionId, remoteId ? (remoteTargets.find((t) => t.id === remoteId)?.label || remoteId) : null);
+    const latest = beginSwitchRequest(sessionId, 'remote');
+    const shown = remoteId ? (remoteTargets.find((t) => t.id === remoteId)?.label || remoteId) : null;
+    setPendingTarget(sessionId, shown);
     const r = await api.setRemoteTarget(sessionId, remoteId, undefined, coldHintFor(sessionId))
-      .catch((e: any) => ({ ok: false, error: e?.message || String(e) }))
-      .finally(() => setPendingTarget(sessionId, undefined));
+      .catch((e: any) => ({ ok: false, error: e?.message || String(e) }));
+    /* 回来就撤 ⏳ tag（登记成待切换时留着）；之后又点了别的：旧请求晚回来什么都不动、不弹提示 */
+    if (!settleSwitchReply(sessionId, 'remote', latest, r, shown)) return;
     /* 失败要让人看见：这个动作会换执行器，静悄悄失败的话人只会以为"点了没反应" */
     if (r?.pending) return; // 同上：等待时不弹提示
     if (!r?.ok && !r?.unchanged) showToast(t('✗ Could not switch where this runs: {reason}', { reason: String(r?.error || t('reason unknown')).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') }));
@@ -1588,7 +1604,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     onClick={() => { void onSetEngine(ctxSession.id, eng); setContextMenu(null); }}
                     title={eng === 'kiro' ? t('Run with kiro-cli (kiro’s models and agents)') : t('Run with {engine} (its own login and default model)', { engine: ENGINE_NAMES[eng] })}
                   >
-                    {(ctxSession.engine || 'kiro') === eng ? '✓ ' : '　'}<EngineIcon engine={eng} size={14} className="context-menu-engine-icon" />{ENGINE_NAMES[eng]}
+                    {(getSwitching(ctxSession.id).engine || ctxSession.engine || 'kiro') === eng ? '✓ ' : '　'}<EngineIcon engine={eng} size={14} className="context-menu-engine-icon" />{ENGINE_NAMES[eng]}
                   </div>
                 ))}
               </Submenu>

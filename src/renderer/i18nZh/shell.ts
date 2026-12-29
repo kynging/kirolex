@@ -34,6 +34,7 @@ export const ZH_SHELL: Record<string, string> = {
 
   // ── components/Sidebar.tsx ──
   'Switching where this runs…': '正在切换运行位置…',
+  'Switching engine…': '正在切换运行引擎…',
   'This chat’s {engine} runs on {host}; the files stay on this machine. It reads and writes them by calling local tools over a reverse tunnel (no files are copied).':
     '这条会话的 {engine} 跑在 {host} 上；文件仍然在你这台机器上 ——它通过一条反向隧道调本地工具来读写（不复制文件）。',
   '✗ Could not switch engine: {reason}': '✗ 切换引擎失败：{reason}',

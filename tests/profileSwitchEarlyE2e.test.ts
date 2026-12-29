@@ -17,8 +17,9 @@ import { launchApp, waitFor, sleep, type Cdp } from './helpers/electronCdp.ts';
  * 正好是「执行器还没起」那一段。
  *
  *   A 新建中、执行器还没起：选 agent + 模型 → 执行器只起一次，起出来就是选的那个；记录里是新值。
- *   B 点开一条休眠会话、attach 在路上（session/load 拖 8 s）：选 agent + 模型 → 下拉马上显示「连上后切换到 X」，
- *     连上后只再换一次执行器（agent 和模型合并成一次），记录里是新值、没被那次 attach 按旧 profile 盖回。
+ *   B 点开一条休眠会话、attach 在路上（session/load 拖 8 s）：选 agent + 模型 → 下拉马上就是新值、记录马上写上，
+ *     正在挂的那次当场放弃（第 8 轮「立刻改道」：关掉它起的执行器、不挂上），按新记录重挂 —— 连上的就是新 agent + 新模型，
+ *     连上之后不再换执行器；没被那次 attach 按旧 profile 盖回。
  *   C 恢复会话（备份页恢复：记录落盘 + `kirolex:sessions-restored` → 水化 + 预热，attach 在路上）：同 B。
  * 每次切换主进程记一行 `[profile-switch] field=agent|model phase=… applied=…`。
  */
@@ -179,27 +180,32 @@ if (fs.existsSync('slow-list')) setTimeout(out, 8000); else out();
     assert.ok(switchLines(A).some((l) => /field=model phase=creating applied=at-create/.test(l)));
 
     /* ───── B / C：attach 在路上（session/load 拖 8 s）时选 ───── */
-    /* spawnedBefore：点开 / 预热之前的进程数 —— 之后应该正好多两个：连上那一个 + 连上后切的那一个 */
+    /* spawnedBefore：点开 / 预热之前的进程数 —— 之后起的进程里只有最后那一个活着（之前的是被顶掉的那次挂载起的） */
     const duringConnect = async (id: string, label: string, spawnedBefore: number) => {
       await choose(id, '.composer-agent-select', AGENT);
       await choose(id, '.composer-model-select', MODEL);
       const now = await view(id);
-      assert.ok(now.badges.some((b: string) => /连上后切换到|once connected/.test(b)), `${label}：马上显示「连上后切换到 X」：${JSON.stringify(now)}`);
-      assert.equal(now.turnCard, false, `${label}：不说「这一轮还在跑」（没有一轮在跑，等的是连上）`);
-      assert.equal(readRec(id).profile.kiroAgent, undefined, `${label}：连上之前不写记录（不会被那次 attach 盖回，也不会让它中途作废重来）`);
-      await waitFor(async () => (await connected(id)) && (await view(id)).badges.length === 0, `${label} 连上、待切换应用完`, 90_000);
+      assert.equal(now.agent, AGENT, `${label}：下拉马上是新 agent：${JSON.stringify(now)}`);
+      assert.equal(now.model, MODEL, `${label}：下拉马上是新模型：${JSON.stringify(now)}`);
+      assert.equal(now.turnCard, false, `${label}：不说「这一轮还在跑」（没有一轮在跑）`);
+      assert.equal(readRec(id).profile.kiroAgent, AGENT, `${label}：马上写进记录（按它重挂）`);
+      assert.ok(!(await connected(id)), `${label}：还在连（选的时候 attach 在路上）`);
+      assert.ok(mainLog().includes(`[pending-switch] superseded sessionId=${id} `), `${label}：正在挂的那次被顶掉（日志）`);
+      await waitFor(async () => (await connected(id)) && (await view(id)).badges.length === 0, `${label} 连上`, 90_000);
       await sleep(3000);
       const rec = readRec(id);
       assert.equal(rec.profile.kiroAgent, AGENT, `${label}：记录里是新 agent`);
       assert.equal(rec.profile.model, MODEL, `${label}：记录里是新模型`);
       assert.equal(arg(argvOf(rec), '--agent'), AGENT, `${label}：执行器用的是新 agent`);
       assert.equal(arg(argvOf(rec), '--model'), MODEL, `${label}：执行器用的是新模型`);
-      assert.equal(jsonl('spawned.jsonl').length - spawnedBefore, 2, `${label}：连上（1）+ 连上后切一次（agent 和模型合并成 1）`);
+      const since = jsonl('spawned.jsonl').slice(spawnedBefore);
+      assert.equal(since.filter((s) => alive(s.pid)).length, 1, `${label}：只剩连上的那一个进程（被顶掉的那次起的都关了）`);
+      assert.equal(since[since.length - 1].argv[since[since.length - 1].argv.indexOf('--agent') + 1], AGENT, `${label}：最后起的那个就是连上的（连上之后没再换执行器）`);
       const v = await view(id);
       assert.equal(v.agent, AGENT);
       assert.equal(v.model, MODEL);
-      assert.ok(switchLines(id).some((l) => /field=agent phase=connecting applied=on-connect/.test(l)), `${label} 的日志：${switchLines(id).join(' | ')}`);
-      assert.ok(switchLines(id).some((l) => /field=model phase=connecting applied=on-connect/.test(l)));
+      assert.ok(switchLines(id).some((l) => /field=agent phase=connecting applied=at-create/.test(l)), `${label} 的日志：${switchLines(id).join(' | ')}`);
+      assert.ok(switchLines(id).some((l) => /field=model phase=connecting applied=at-create/.test(l)));
       /* 过一会儿再看：没有被谁按旧 profile 写回去 */
       await sleep(3000);
       assert.equal(readRec(id).profile.kiroAgent, AGENT, `${label}：过一会儿还是新 agent`);

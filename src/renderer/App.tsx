@@ -86,6 +86,7 @@ import { NoSessionState } from './components/NoSessionState';
 import { pickNewChatEngine, kiroListsAllowed, showNoSessionState } from './engineAvailability';
 import { placeholderRows, offloadSummary, offloadFailureText, type OffloadPlaceholderRow, type OffloadedMark } from './offloadView.ts';
 import { noteEngineSwitchResult } from './engineSwitch';
+import { getSwitching, onSwitchingChange, switchingVersion } from './switchingView';
 import { cleanIpcError } from './sessionRequestStatus.ts';
 import type { ContentSearchRequest, ContentSearchReply, IndexProgressView, SearchContextReply } from './contentSearch.ts';
 import { requestReveal } from './contentSearch';
@@ -2371,6 +2372,8 @@ const App: React.FC = () => {
     if (keep.length !== splitSessionIds.length) setSplitSessionIds(keep);
   }, [splitSessionIds, notForSplit]);
 
+  /* 「正在切去 ___」变了：会话头部的引擎 / 运行位置徽标跟着重画（switchingView.ts） */
+  useSyncExternalStore(onSwitchingChange, switchingVersion);
   const toggleSplitSession = useCallback((id: string) => {
     if (notForSplit(id)) return;
     // Everything here runs in an event handler and reads state directly. Do NOT
@@ -5890,12 +5893,32 @@ const App: React.FC = () => {
       >
         <div className="chat-pane-header">
           {/* 引擎徽标：颜色之外同时有图标和引擎名（色弱也分得清） */}
-          {session && (
+          {session && !getSwitching(sid).engine && (
             <span className="engine-badge" title={engineLabel(session.engine)}>
               <EngineIcon engine={session.engine} size={14} />
               <span className="engine-badge-name">{engineLabel(session.engine)}</span>
             </span>
           )}
+          {/* 点了「运行引擎 / 运行位置」就显示新选的那个（⏳ 切换中），不等后端起来（switchingView.ts） */}
+          {session && (() => {
+            const sw = getSwitching(sid);
+            const shownEngine = sw.engine === 'kiro' ? undefined : sw.engine;
+            return (
+              <>
+                {sw.engine && (
+                  <span className="engine-badge engine-badge-switching" title={t('Switching engine…')}>
+                    ⏳ <EngineIcon engine={shownEngine} size={14} />
+                    <span className="engine-badge-name">{engineLabel(shownEngine)}</span>
+                  </span>
+                )}
+                {'remote' in sw && (
+                  <span className="engine-badge engine-badge-switching" title={t('Switching where this runs…')}>
+                    ⏳ {sw.remote ? `🌐 ${sw.remote}` : `💻 ${t('Local')}`}
+                  </span>
+                )}
+              </>
+            );
+          })()}
           <span className="chat-pane-title" title={displayTitle(settings.language, session?.title)}>{displayTitle(settings.language, session?.title) || t('Untitled')}</span>
           {renderOutputsButton(sid, false)}
           <button
