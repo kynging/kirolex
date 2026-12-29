@@ -26,6 +26,7 @@ import {
   type TerminalTool,
 } from '../src/main/terminalTools.ts';
 import { terminalEntryFor } from '../src/renderer/terminalEntry.ts';
+import { t } from '../src/renderer/i18n.ts';
 import { terminalKeyAction } from '../src/renderer/terminalKeys.ts';
 import { setSsmKeyRoot, setProxyFlavorOverride, prepareSsmKey } from '../src/main/sshProxy.ts';
 import { buildSshArgs } from '../src/main/acp-client.ts';
@@ -59,23 +60,64 @@ describe('入口：只在远程 Linux 会话显示', () => {
     assert.deepEqual(terminalEntryFor({ sessionId: 's_1', remoteHost: 'ec2-user@10.0.0.1', remoteOs: 'linux' }), { host: '10.0.0.1' });
     assert.equal(terminalEntryFor({ sessionId: null, remoteHost: 'tokyo-linux' }), null);
   });
-  test('ChatArea 按这个纯函数决定显示 `>_`，不看连没连上', () => {
+  test('ChatArea 按这个纯函数决定显示终端按钮，不看连没连上', () => {
     const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
     assert.ok(src.includes('terminalHost={terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host}'));
-    const btn = src.slice(src.indexOf('className="composer-icon-btn composer-terminal-btn"') - 300, src.indexOf('className="composer-icon-btn composer-terminal-btn"') + 600);
+    const at = src.indexOf('className="composer-terminal-btn"');
+    const btn = src.slice(at - 300, src.indexOf('</button>', at));
     assert.match(btn, /Open a terminal on \{host\}/);
     assert.doesNotMatch(btn, /disabled=\{[^}]*(sessionConnected|status)/, '没连上也能点');
   });
-  test('图标：终端按钮渲染 IconTerminal（不再是 `>_` 文字），配色只跟 .composer-icon-btn 走', () => {
+  test('位置：终端按钮和发送键在同一个右侧容器 .composer-actions 里，终端在发送键前面', () => {
     const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
-    const at = src.indexOf('className="composer-icon-btn composer-terminal-btn"');
+    const at = src.indexOf('<div className="composer-actions">');
+    assert.ok(at > 0);
+    const box = src.slice(at, src.indexOf('</div>', at));
+    const term = box.indexOf('className="composer-terminal-btn"');
+    const send = box.indexOf('{sendControl}');
+    assert.ok(term > 0 && send > term, '终端按钮在发送 / 停止按钮紧左边');
+    /* 发送 / 停止三种状态都在 sendControl 里，没有漏在容器外面的 */
+    const ctl = src.slice(src.indexOf('const sendControl = isLooping ? ('), at);
+    assert.equal((ctl.match(/className=\{?[`"]composer-send/g) || []).length, 3);
+    const css = read('src', 'renderer', 'styles', 'global.css');
+    assert.match(css, /\.composer-actions \{\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n  margin-left: auto;\n\}/);
+  });
+  test('本机会话（没有终端按钮）：不渲染终端按钮和右侧容器，发送键还是工具条的直接子元素', () => {
+    const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
+    assert.ok(src.includes('if (!terminalHost || !sessionId) return sendControl;'));
+    assert.equal(src.split('className="composer-terminal-btn"').length - 1, 1, '终端按钮只在 composer-actions 那一处');
+    assert.ok(src.indexOf('if (!terminalHost || !sessionId) return sendControl;') < src.indexOf('<div className="composer-actions">'));
+  });
+  test('按钮：IconTerminal（18px）+「终端」文字；旧的 `>_` 文字没了；窄栏用 container query 只留图标', () => {
+    const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
+    const at = src.indexOf('className="composer-terminal-btn"');
     const btn = src.slice(at, src.indexOf('</button>', at));
-    assert.match(btn, /<IconTerminal \/>/);
+    assert.match(btn, /<IconTerminal size=\{18\} \/>/);
+    assert.match(btn, /<span className="composer-terminal-label">\{t\('Terminal'\)\}<\/span>/);
+    assert.equal(t('zh', 'Terminal'), '终端');
     assert.ok(/import \{[^}]*\bIconTerminal\b[^}]*\} from '\.\/Icons';/.test(src));
-    for (const f of [src, read('src', 'renderer', 'styles', 'global.css'), read('src', 'renderer', 'terminal', 'TerminalApp.tsx')]) {
+    const css = read('src', 'renderer', 'styles', 'global.css');
+    for (const f of [src, css, read('src', 'renderer', 'terminal', 'TerminalApp.tsx')]) {
       assert.ok(!f.includes('composer-terminal-glyph'), '旧的文字字形和它的 CSS 都删掉');
     }
-    assert.ok(!/\.composer-terminal-btn\b/.test(read('src', 'renderer', 'styles', 'global.css')), '不单独上色：悬停 / 禁用 / 主题都和附件、排队按钮一样');
+    const q = css.slice(css.indexOf('@container pane (max-width: 560px) {'));
+    assert.ok(q.slice(0, q.indexOf('\n}')).includes('.composer-terminal-label { display: none; }'));
+  });
+  test('样子：和发送键同高同圆角、边框 + 淡底 + 主文字色，悬停强调色，有按压态；只用主题变量、不随引擎变色', () => {
+    const css = read('src', 'renderer', 'styles', 'global.css');
+    const rule = (sel: string) => { const i = css.indexOf(`${sel} {`); assert.ok(i >= 0, sel); return css.slice(i, css.indexOf('}', i)); };
+    const base = rule('.composer-terminal-btn');
+    assert.match(rule('.composer-send'), /height: 32px/);
+    assert.match(base, /height: 32px/);
+    assert.match(base, /border: 1px solid var\(--border-strong\)/);
+    assert.match(base, /background: var\(--bg-tertiary\)/);
+    assert.match(base, /color: var\(--text\);/);
+    assert.match(base, /font-size: 13px/);
+    assert.match(rule('.composer-terminal-btn:hover'), /border-color: var\(--accent\)/);
+    assert.match(rule('.composer-terminal-btn:hover svg'), /color: var\(--accent\)/);
+    assert.match(rule('.composer-terminal-btn:active'), /transform/);
+    const all = css.slice(css.indexOf('.composer-terminal-btn {'), css.indexOf('.composer-meta-count,'));
+    assert.doesNotMatch(all, /#[0-9a-f]{3,6}\b|engine-accent/i, '不新造颜色、不跟引擎色');
   });
   test('IconTerminal 和 IconPaperclip / IconQueue 同一套规格', () => {
     const icons = read('src', 'renderer', 'components', 'Icons.tsx');

@@ -40,12 +40,16 @@ export const IconQueue: React.FC<IconProps> = ({ size = 17, className }) => (
   </svg>
 );
 
-/** 远程 Linux 会话的终端（输入框旁那颗按钮）：圆角窗口 + 里面一个 `>` 提示符 + 一条短横光标。 */
+/**
+ * 远程 Linux 会话的终端（输入框旁「终端」按钮）：经典终端窗口 —— 圆角外框 + 顶部一条标题栏分隔线，
+ * 框内左边 `>` 提示符、右边一条短下划线光标（两者在标题栏下面那块里上下居中）。
+ */
 export const IconTerminal: React.FC<IconProps> = ({ size = 17, className }) => (
   <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <rect x="3" y="4" width="18" height="16" rx="2.5" />
-    <path d="m7.5 9 3 3-3 3" />
-    <path d="M13 15h3.5" />
+    <rect x="2.5" y="3.5" width="19" height="17" rx="2.5" />
+    <path d="M2.5 8h19" />
+    <path d="m6.5 11.5 3 2.75-3 2.75" />
+    <path d="M12.5 17h5" />
   </svg>
 );
 

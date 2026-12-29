@@ -3975,23 +3975,8 @@ export const ChatInputBox = memo<{
           </span>
         </div>
 
-        {terminalHost && sessionId && (
-          /* 会话没连上也能点：终端自己建 ssh，不借会话的执行器 */
-          <button
-            type="button"
-            className="composer-icon-btn composer-terminal-btn"
-            onClick={() => {
-              void window.kiroApi?.terminalOpen?.(sessionId).then((r) => {
-                if (r && !r.ok && r.error) showToast(r.error);
-              });
-            }}
-            title={t('Open a terminal on {host}', { host: terminalHost })}
-            aria-label={t('Open a terminal on {host}', { host: terminalHost })}
-          >
-            <IconTerminal />
-          </button>
-        )}
-        {isLooping ? (
+        {(() => {
+        const sendControl = isLooping ? (
           <button className="composer-send stop" onClick={onStopLoop} title={t('Stop looping')}>
             <span className="stop-btn-square" />
           </button>
@@ -4035,7 +4020,32 @@ export const ChatInputBox = memo<{
               </svg>
             )}
           </button>
-        )}
+        );
+        /* 没有终端按钮的会话（本机 / 远程 Windows）：工具条结构和原来一样，发送键直接是工具条的子元素 */
+        if (!terminalHost || !sessionId) return sendControl;
+        /* 远程 Linux 会话：「终端」按钮和发送 / 停止按钮包进同一个右侧容器，紧贴在发送键左边、一起靠右 */
+        return (
+          <div className="composer-actions">
+            {/* 会话没连上也能点：终端自己建 ssh，不借会话的执行器 */}
+            <button
+              type="button"
+              className="composer-terminal-btn"
+              onClick={() => {
+                void window.kiroApi?.terminalOpen?.(sessionId).then((r) => {
+                  if (r && !r.ok && r.error) showToast(r.error);
+                });
+              }}
+              title={t('Open a terminal on {host}', { host: terminalHost })}
+              aria-label={t('Open a terminal on {host}', { host: terminalHost })}
+            >
+              <IconTerminal size={18} />
+              {/* 窄栏（container query，和 composer-shortcut 同一套）只留图标 */}
+              <span className="composer-terminal-label">{t('Terminal')}</span>
+            </button>
+            {sendControl}
+          </div>
+        );
+        })()}
       </div>
     </div>
     </>

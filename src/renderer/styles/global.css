@@ -5457,6 +5457,56 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
 
 /* Icons, spinners and count badges keep their size instead of being squashed. */
 .composer-agent-config-btn,
+/*
+  远程 Linux 会话：「终端」按钮和发送键在同一个右侧容器里，紧贴着靠右（工具条是 space-between，
+  三个子元素时终端按钮会被摆到正中间悬空）。没有终端按钮的会话不渲染这个容器。
+*/
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* 显眼的入口：和发送键同高、同样的全圆角，1px 边框 + 淡底，主文字色；悬停边框和图标变强调色。颜色全用主题变量（高对比度 / 浅色跟着变），不随引擎变色 */
+.composer-terminal-btn {
+  height: 32px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  background: var(--bg-tertiary);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s, transform 0.05s;
+}
+
+.composer-terminal-btn svg { flex-shrink: 0; }
+
+.composer-terminal-btn:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.composer-terminal-btn:hover svg { color: var(--accent); }
+
+.composer-terminal-btn:active {
+  transform: translateY(1px);
+  background: var(--bg-secondary);
+}
+
+.composer-terminal-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .composer-meta-count,
 .composer-agent-spinner,
 .composer-usage-bar { flex: 0 0 auto; }
@@ -5489,6 +5539,9 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   .composer-agent-select { max-width: 88px; }
   .composer-model-select { max-width: 104px; }
   .composer-usage-label { display: none; }     /* keep the context bar itself */
+  /* 「终端」按钮只留图标（title 仍是「在 <机器名> 上打开终端」），变成和发送键一样的圆 */
+  .composer-terminal-label { display: none; }
+  .composer-terminal-btn { width: 32px; padding: 0; justify-content: center; }
   .composer-tool-status { max-width: 96px; }
   .composer-belowbar { gap: 6px; }
 }
@@ -5503,6 +5556,7 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   .composer-toolbar { flex-wrap: wrap; row-gap: 4px; }
   .composer-controls { flex-wrap: wrap; row-gap: 4px; }
   .composer-send { margin-left: auto; }
+  .composer-actions .composer-send { margin-left: 0; }   /* 终端 + 发送整体靠右（容器自己 margin-left:auto），不在中间断开 */
 }
 
 /* 极窄：权限模式那颗按钮只留图标（文字靠 title 提示），下拉框的版本限宽 */
