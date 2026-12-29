@@ -40,6 +40,15 @@ export const IconQueue: React.FC<IconProps> = ({ size = 17, className }) => (
   </svg>
 );
 
+/** 远程 Linux 会话的终端（输入框旁那颗按钮）：圆角窗口 + 里面一个 `>` 提示符 + 一条短横光标。 */
+export const IconTerminal: React.FC<IconProps> = ({ size = 17, className }) => (
+  <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <path d="m7.5 9 3 3-3 3" />
+    <path d="M13 15h3.5" />
+  </svg>
+);
+
 export const IconAppendMessage: React.FC<IconProps> = ({ size = 16, className }) => (
   <svg className={className} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="M7 16.5 3.5 20v-5.2A7 7 0 0 1 7 2h6a7 7 0 0 1 0 14H7Z" />

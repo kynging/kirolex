@@ -78,7 +78,7 @@ import { takeOverDetails, takeOverSections, type ScheduleSummary } from '../sche
 import { ScheduleExpiryPopover, type ScheduleExpiryChange } from './ScheduleExpiryPopover';
 import { bgCardStatus, bgElapsedText, bgEndedText, bgJobTitle, bgMetaItems, bgRerunDetails, bgRunnerLost, type BgJobDetailView, type BgJobRow } from '../bgJobsView';
 import { decidePaste } from '../pasteDecision';
-import { EngineIcon, IconCopy, IconEdit, IconFork, IconPaperclip, IconQueue, IconSteer } from './Icons';
+import { EngineIcon, IconCopy, IconEdit, IconFork, IconPaperclip, IconQueue, IconSteer, IconTerminal } from './Icons';
 import { ConfirmDialog, ConfirmRequest } from './ConfirmDialog';
 import { MemoryCompactActions } from './MemoryCompactActions';
 import { parseMemoryCompactGroup } from '../../main/memoryCompactNote.ts';
@@ -3988,7 +3988,7 @@ export const ChatInputBox = memo<{
             title={t('Open a terminal on {host}', { host: terminalHost })}
             aria-label={t('Open a terminal on {host}', { host: terminalHost })}
           >
-            <span className="composer-terminal-glyph" aria-hidden="true">&gt;_</span>
+            <IconTerminal />
           </button>
         )}
         {isLooping ? (

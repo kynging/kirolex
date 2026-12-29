@@ -66,6 +66,33 @@ describe('入口：只在远程 Linux 会话显示', () => {
     assert.match(btn, /Open a terminal on \{host\}/);
     assert.doesNotMatch(btn, /disabled=\{[^}]*(sessionConnected|status)/, '没连上也能点');
   });
+  test('图标：终端按钮渲染 IconTerminal（不再是 `>_` 文字），配色只跟 .composer-icon-btn 走', () => {
+    const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
+    const at = src.indexOf('className="composer-icon-btn composer-terminal-btn"');
+    const btn = src.slice(at, src.indexOf('</button>', at));
+    assert.match(btn, /<IconTerminal \/>/);
+    assert.ok(/import \{[^}]*\bIconTerminal\b[^}]*\} from '\.\/Icons';/.test(src));
+    for (const f of [src, read('src', 'renderer', 'styles', 'global.css'), read('src', 'renderer', 'terminal', 'TerminalApp.tsx')]) {
+      assert.ok(!f.includes('composer-terminal-glyph'), '旧的文字字形和它的 CSS 都删掉');
+    }
+    assert.ok(!/\.composer-terminal-btn\b/.test(read('src', 'renderer', 'styles', 'global.css')), '不单独上色：悬停 / 禁用 / 主题都和附件、排队按钮一样');
+  });
+  test('IconTerminal 和 IconPaperclip / IconQueue 同一套规格', () => {
+    const icons = read('src', 'renderer', 'components', 'Icons.tsx');
+    const svgOf = (name: string) => {
+      const at = icons.indexOf(`export const ${name}: React.FC<IconProps> = ({ size = 17, className }) => (`);
+      assert.ok(at >= 0, `${name} 默认 17px`);
+      const m = /<svg ([^>]*)>/.exec(icons.slice(at));
+      return m![1];
+    };
+    const term = svgOf('IconTerminal');
+    assert.equal(term, svgOf('IconPaperclip'));
+    assert.equal(term, svgOf('IconQueue'));
+    for (const attr of ['viewBox="0 0 24 24"', 'fill="none"', 'stroke="currentColor"', 'strokeWidth="2"', 'strokeLinecap="round"', 'strokeLinejoin="round"']) assert.ok(term.includes(attr), attr);
+    const body = icons.slice(icons.indexOf('export const IconTerminal'), icons.indexOf('</svg>', icons.indexOf('export const IconTerminal')));
+    assert.match(body, /<rect [^>]*rx="2(\.\d)?"/, '圆角窗口');
+    assert.ok(!/fill="(?!none)/.test(body), '纯线条，不填色');
+  });
 });
 
 describe('ssh 参数：复用会话的连接方式 + -tt + cwd', () => {
