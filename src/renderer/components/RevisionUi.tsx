@@ -17,6 +17,7 @@ import {
 } from '../revisionModel';
 import { getLegendCollapsed, setLegendCollapsed } from '../revisionClient';
 import { revAnchor } from '../revisionFlow';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
 
 export interface RevActions {
   accept: (items: RevItem[]) => void;
@@ -248,7 +249,7 @@ const RevBarMenu: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       if (n && (popRef.current?.contains(n) || btnRef.current?.contains(n))) return;
       setAt(null);
     };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') setAt(null); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape' && !isTerminalKeyEvent(e)) setAt(null); };
     document.addEventListener('pointerdown', away, true);
     document.addEventListener('keydown', esc);
     return () => { document.removeEventListener('pointerdown', away, true); document.removeEventListener('keydown', esc); };

@@ -95,6 +95,7 @@ import { OutputsPopover } from './components/OutputsPopover';
 import { FileHistoryDialog } from './components/FileHistoryDialog';
 import { refreshPending, usePendingRevisions, pendingKey, startCompare, type RevisionRecord } from './revisionClient';
 import { EMPTY_OUTPUTS, outputsCount, showOutputsButton, type OutputsList } from './outputsView';
+import { isTerminalKeyEvent } from './terminalKeys.ts';
 
 /** 已经推过收尾卡的运行（`project\u0000runId`）。落盘去重 —— ref 只管到下次刷新。 */
 const RUN_DONE_CARD_KEY = 'kirolex-run-done-card';
@@ -245,7 +246,6 @@ declare global {
       onSessionTitleChanged?: (cb: (d: { sessionId: string; title: string }) => void) => () => void;
       onSessionActivity?: (cb: (d: { sessionId: string; lastActivityAt: number }) => void) => () => void;
       openRunWindow?: (project: string, id: string) => Promise<{ ok: boolean; focused?: boolean }>;
-      terminalOpen?: (sessionId: string) => Promise<{ ok: boolean; focused?: boolean; error?: string }>;
       onRunChanged?: (handler: (payload: { project: string; id: string }) => void) => (() => void);
       focusSession?: (sessionId: string) => Promise<{ ok: boolean; error?: string }>;
       notifySessionIdle?: (payload: { sessionId: string; title: string; body: string }) => Promise<{ shown: boolean; reason?: string }>;
@@ -3273,6 +3273,7 @@ const App: React.FC = () => {
   useEffect(() => {
     if (fileTabs.length === 0) return;
     const onKey = (event: KeyboardEvent) => {
+      if (isTerminalKeyEvent(event)) return;   // 终端有焦点：Ctrl+W 是删一个词，⌘1–9 也给终端
       if (!(event.metaKey || event.ctrlKey)) return;
       if (event.key.toLowerCase() === 'w') {
         event.preventDefault();

@@ -27,7 +27,8 @@ import {
 } from '../src/main/terminalTools.ts';
 import { terminalEntryFor } from '../src/renderer/terminalEntry.ts';
 import { t } from '../src/renderer/i18n.ts';
-import { terminalKeyAction } from '../src/renderer/terminalKeys.ts';
+import { terminalKeyAction, isTerminalKeyEvent } from '../src/renderer/terminalKeys.ts';
+import { createTerminalPanels, createTerminalHeight, clampTerminalHeight, defaultTerminalHeight, TERMINAL_HEIGHTS_KEY } from '../src/renderer/terminalPanel.ts';
 import { setSsmKeyRoot, setProxyFlavorOverride, prepareSsmKey } from '../src/main/sshProxy.ts';
 import { buildSshArgs } from '../src/main/acp-client.ts';
 import { SESSION_FILES, SESSION_UPLOAD_FILES, SHARED_DIRS } from '../src/main/s3Sync.ts';
@@ -62,8 +63,9 @@ describe('入口：只在远程 Linux 会话显示', () => {
   });
   test('ChatArea 按这个纯函数决定显示终端按钮，不看连没连上', () => {
     const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
-    assert.ok(src.includes('terminalHost={terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host}'));
-    const at = src.indexOf('className="composer-terminal-btn"');
+    assert.ok(src.includes('const terminalPanelHost = terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host;'));
+    assert.ok(src.includes('terminalHost={terminalPanelHost}'));
+    const at = src.indexOf('className={`composer-terminal-btn');
     const btn = src.slice(at - 300, src.indexOf('</button>', at));
     assert.match(btn, /Open a terminal on \{host\}/);
     assert.doesNotMatch(btn, /disabled=\{[^}]*(sessionConnected|status)/, '没连上也能点');
@@ -73,7 +75,7 @@ describe('入口：只在远程 Linux 会话显示', () => {
     const at = src.indexOf('<div className="composer-actions">');
     assert.ok(at > 0);
     const box = src.slice(at, src.indexOf('</div>', at));
-    const term = box.indexOf('className="composer-terminal-btn"');
+    const term = box.indexOf('className={`composer-terminal-btn');
     const send = box.indexOf('{sendControl}');
     assert.ok(term > 0 && send > term, '终端按钮在发送 / 停止按钮紧左边');
     /* 发送 / 停止三种状态都在 sendControl 里，没有漏在容器外面的 */
@@ -85,19 +87,19 @@ describe('入口：只在远程 Linux 会话显示', () => {
   test('本机会话（没有终端按钮）：不渲染终端按钮和右侧容器，发送键还是工具条的直接子元素', () => {
     const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
     assert.ok(src.includes('if (!terminalHost || !sessionId) return sendControl;'));
-    assert.equal(src.split('className="composer-terminal-btn"').length - 1, 1, '终端按钮只在 composer-actions 那一处');
+    assert.equal(src.split('className={`composer-terminal-btn').length - 1, 1, '终端按钮只在 composer-actions 那一处');
     assert.ok(src.indexOf('if (!terminalHost || !sessionId) return sendControl;') < src.indexOf('<div className="composer-actions">'));
   });
   test('按钮：IconTerminal（18px）+「终端」文字；旧的 `>_` 文字没了；窄栏用 container query 只留图标', () => {
     const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
-    const at = src.indexOf('className="composer-terminal-btn"');
+    const at = src.indexOf('className={`composer-terminal-btn');
     const btn = src.slice(at, src.indexOf('</button>', at));
     assert.match(btn, /<IconTerminal size=\{18\} \/>/);
     assert.match(btn, /<span className="composer-terminal-label">\{t\('Terminal'\)\}<\/span>/);
     assert.equal(t('zh', 'Terminal'), '终端');
     assert.ok(/import \{[^}]*\bIconTerminal\b[^}]*\} from '\.\/Icons';/.test(src));
     const css = read('src', 'renderer', 'styles', 'global.css');
-    for (const f of [src, css, read('src', 'renderer', 'terminal', 'TerminalApp.tsx')]) {
+    for (const f of [src, css, read('src', 'renderer', 'components', 'TerminalPanel.tsx')]) {
       assert.ok(!f.includes('composer-terminal-glyph'), '旧的文字字形和它的 CSS 都删掉');
     }
     const q = css.slice(css.indexOf('@container pane (max-width: 560px) {'));
@@ -116,8 +118,10 @@ describe('入口：只在远程 Linux 会话显示', () => {
     assert.match(rule('.composer-terminal-btn:hover'), /border-color: var\(--accent\)/);
     assert.match(rule('.composer-terminal-btn:hover svg'), /color: var\(--accent\)/);
     assert.match(rule('.composer-terminal-btn:active'), /transform/);
-    const all = css.slice(css.indexOf('.composer-terminal-btn {'), css.indexOf('.composer-meta-count,'));
+    /* 按钮这几条（含面板开着时的按下态）：不新造颜色、不跟引擎色 */
+    const all = css.slice(css.indexOf('.composer-terminal-btn {'), css.indexOf('.composer-terminal-btn.on svg'));
     assert.doesNotMatch(all, /#[0-9a-f]{3,6}\b|engine-accent/i, '不新造颜色、不跟引擎色');
+    assert.match(rule('.composer-terminal-btn.on'), /border-color: var\(--accent\)/, '面板开着：按下态');
   });
   test('IconTerminal 和 IconPaperclip / IconQueue 同一套规格', () => {
     const icons = read('src', 'renderer', 'components', 'Icons.tsx');
@@ -411,10 +415,226 @@ describe('终端窗口的按键：除了复制粘贴全部交给远端', () => {
   test('macOS：⌘ 组合键交给系统菜单（⌘C / ⌘V / ⌘W），不发给远端', () => {
     for (const key of ['c', 'v', 'w']) assert.equal(terminalKeyAction(k(key, { metaKey: true }), 'darwin'), 'native');
   });
-  test('终端窗口按这个纯函数拦键', () => {
-    const ui = read('src', 'renderer', 'terminal', 'TerminalApp.tsx');
-    assert.ok(ui.includes('term.attachCustomKeyEventHandler((e) => {\n      const action = terminalKeyAction(e, info.platform);\n      if (action === \'pass\') return true;'));
-    assert.ok(ui.includes('term.onData((d) => api().input(d))'));
+  test('终端面板按这个纯函数拦键', () => {
+    const ui = read('src', 'renderer', 'terminalRegistry.ts');
+    assert.ok(ui.includes('term.attachCustomKeyEventHandler((e) => {\n    const action = terminalKeyAction(e, PLATFORM);\n    if (action === \'pass\') return true;'));
+    assert.ok(ui.includes('term.onData((d) => api?.termInput(sessionId, d))'));
+  });
+});
+
+describe('终端有焦点时 KiroLex 的快捷键不处理', () => {
+  test('isTerminalKeyEvent：按键来自终端画面（.kx-term-screen 里）才算', () => {
+    const inside = { closest: (sel: string) => (sel === '.kx-term-screen' ? {} : null) };
+    const outside = { closest: () => null };
+    assert.equal(isTerminalKeyEvent({ target: inside as any }), true);
+    assert.equal(isTerminalKeyEvent({ target: outside as any }), false);
+    assert.equal(isTerminalKeyEvent({ target: null }), false);
+    assert.equal(isTerminalKeyEvent({ target: {} as any }), false, 'window / document 本身（没有 closest）');
+  });
+  test('挂在 window / document 上的快捷键（⌘F、⌘W / ⌘1–9、⌘A、Esc 关浮层）开头都先问一句', () => {
+    const R = (...p: string[]) => read('src', 'renderer', ...p);
+    const cases: Array<[string, string]> = [
+      [R('App.tsx'), "if (event.key.toLowerCase() === 'w') {"],
+      [R('components', 'ChatArea.tsx'), "if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {\n        event.preventDefault();\n        setFindOpen(true);"],
+      [R('components', 'ChatArea.tsx'), "if ((e.ctrlKey || e.metaKey) && e.key === 'a') {"],
+      [R('components', 'PreviewFind.tsx'), "if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {"],
+      [R('components', 'ReviewPane.tsx'), "if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key !== 'a' || e.defaultPrevented) return;"],
+    ];
+    for (const [src, anchor] of cases) {
+      const at = src.indexOf(anchor);
+      assert.ok(at > 0, anchor);
+      assert.match(src.slice(Math.max(0, at - 260), at), /if \(isTerminalKeyEvent\((event|e)\)\) return;/, anchor);
+    }
+    /* 📦 产出浮层（OutputsPopover）点到终端里就按「点外面」先收起了，Esc 到不了它，不用加 */
+    for (const f of ['OutputsPanel.tsx', 'RevisionUi.tsx', 'ScheduleExpiryPopover.tsx']) {
+      assert.match(R('components', f), /e\.key === 'Escape' && !isTerminalKeyEvent\(e\)/, `${f}：Esc 关浮层`);
+    }
+  });
+  test('主进程：终端有焦点时不拦缩放键；macOS 的 ⌘W 挡住不关主窗口', () => {
+    const M = read('src', 'main', 'index.ts');
+    const at = M.indexOf("mainWindow.webContents.on('before-input-event', (event, input) => {");
+    const body = M.slice(at, at + 700);
+    assert.ok(body.indexOf('if (terminalHasFocus) {') > 0 && body.indexOf('if (terminalHasFocus) {') < body.indexOf('zoomKeyAction('), '先看终端焦点');
+    assert.match(body, /process\.platform === 'darwin'[^\n]*input\.meta[^\n]*'w'\) event\.preventDefault\(\);\n      return;/);
+    assert.ok(M.includes("ipcMain.on('term:focus', (event, focused: unknown) => {\n    if (!fromMainWindow(event)) return;\n    terminalHasFocus = focused === true;"));
+    const reg = read('src', 'renderer', 'terminalRegistry.ts');
+    assert.ok(reg.includes("el.addEventListener('focusin', () => api?.termFocus(true));"));
+    assert.ok(reg.includes("el.addEventListener('focusout', () => api?.termFocus(false));"));
+  });
+});
+
+describe('终端面板：输入框下方、按会话、开关 / 收起 / 关闭、高度', () => {
+  const mk = () => {
+    const saved: Array<Record<string, number>> = [];
+    const p = createTerminalPanels({ loadHeights: () => ({ s_old: 300 }), saveHeights: (h) => saved.push(h) });
+    return { p, saved };
+  };
+  test('按钮切换：没开 → 开（要连）；开着 → 收起；收起 → 原样显示', () => {
+    const { p } = mk();
+    assert.deepEqual(p.get('s1'), { open: false, visible: false, conn: { state: 'closed' } });
+    assert.equal(p.toggle('s1'), 'start');
+    assert.deepEqual(p.get('s1'), { open: true, visible: true, conn: { state: 'connecting' } });
+    assert.equal(p.toggle('s1'), 'hide');
+    assert.equal(p.get('s1').open, true, '收起：连接还在');
+    assert.equal(p.get('s1').visible, false);
+    assert.equal(p.toggle('s1'), 'show');
+    assert.equal(p.get('s1').visible, true);
+  });
+  test('▾ 收起保留（open 还在）；✕ 关闭清掉，再开是新的一条', () => {
+    const { p } = mk();
+    p.toggle('s1');
+    p.setConn('s1', { state: 'connected' });
+    p.collapse('s1');
+    assert.equal(p.get('s1').open, true);
+    assert.deepEqual(p.get('s1').conn, { state: 'connected' });
+    p.close('s1');
+    assert.equal(p.get('s1').open, false);
+    assert.equal(p.toggle('s1'), 'start');
+    assert.deepEqual(p.get('s1').conn, { state: 'connecting' });
+  });
+  test('按会话独立：一条开着不影响别的；没开的会话没有面板', () => {
+    const { p } = mk();
+    p.toggle('a');
+    p.toggle('b');
+    p.collapse('b');
+    p.setConn('a', { state: 'closed', code: 255 });
+    assert.equal(p.get('a').visible, true);
+    assert.equal(p.get('b').visible, false);
+    assert.deepEqual(p.get('b').conn, { state: 'connecting' });
+    assert.equal(p.get('c').open, false);
+    assert.deepEqual(p.openIds().sort(), ['a', 'b']);
+    p.setConn('c', { state: 'connected' });
+    assert.equal(p.get('c').open, false, '没开的会话不因为状态消息凭空出现');
+  });
+  test('高度：默认窗格高度的 35%；消息区 ≥ 160、终端 ≥ 120；按会话记住（存本机）', () => {
+    assert.equal(defaultTerminalHeight(800), 280);
+    assert.equal(defaultTerminalHeight(200), 120);
+    /* space = 消息区 + 终端现在一共的高度 */
+    assert.equal(clampTerminalHeight(50, 600), 120, '终端最少 120');
+    assert.equal(clampTerminalHeight(550, 600), 440, '消息区至少留 160');
+    assert.equal(clampTerminalHeight(300, 600), 300);
+    assert.equal(clampTerminalHeight(300, 200), 120, '地方不够时终端保底 120');
+    assert.equal(clampTerminalHeight(NaN, 600), 120);
+    const { p, saved } = mk();
+    assert.equal(p.height('s_old'), 300);
+    assert.equal(p.height('s_new'), undefined);
+    p.setHeight('s_new', 233.6);
+    assert.equal(p.height('s_new'), 234);
+    assert.deepEqual(saved.at(-1), { s_old: 300, s_new: 234 });
+    assert.equal(TERMINAL_HEIGHTS_KEY, 'kirolex-terminal-heights');
+    const reg = read('src', 'renderer', 'terminalRegistry.ts');
+    assert.ok(reg.includes('saveHeights: (h) => uiSet(TERMINAL_HEIGHTS_KEY, JSON.stringify(h)),'), '存 ui-state（本机，不进 S3）');
+    assert.doesNotMatch(read('src', 'main', 's3Sync.ts'), /terminal-heights/);
+  });
+  test('高度重新夹取：整格、消息区、输入区任何一个变了都重算（拉高输入框时终端让出地方，消息区不低于 160）', () => {
+    const panel = read('src', 'renderer', 'components', 'TerminalPanel.tsx');
+    const at = panel.indexOf('const ro = new ResizeObserver(() => relayout());');
+    assert.ok(at > 0);
+    const body = panel.slice(at, panel.indexOf('}, [visible, relayout]);', at));
+    assert.match(body, /ro\.observe\(pane\);/);
+    assert.ok(body.includes("pane.querySelectorAll(':scope > .chat-messages, :scope > .chat-input-area')"), '消息区和输入区也看着');
+    /* relayout 按「消息区 + 终端」现在的总高度夹 —— 输入框拉高 120 后总高度少 120，终端跟着让 */
+    assert.ok(panel.includes('return { space: (msgs?.offsetHeight || 0) + own, pane: pane?.clientHeight || 0 };'));
+    const before = { msgs: 160, term: 400 };
+    const space = before.msgs + before.term - 120;
+    const term = clampTerminalHeight(400, space);
+    assert.equal(term, 280);
+    assert.equal(space - term, 160, '消息区还是 160');
+  });
+  test('拖动不回弹：pointermove → 消息区 ResizeObserver 重算 → pointerup，重算用的是拖到的高度（第一次拖、再拖都一样）', () => {
+    let stored: number | undefined;
+    const saves: number[] = [];
+    const h = createTerminalHeight(() => stored, (px) => { stored = px; saves.push(px); });
+    const space = 600;      // 消息区 + 终端，拖动时不变
+    const pane = 800;
+    assert.equal(h.current(space, pane), 280, '没记过：窗格的 35%');
+    /* 第一次拖：pointermove 到 400 → 消息区变了 → 观察者回调重算 */
+    assert.equal(h.drag(400, space), 400);
+    assert.equal(h.current(space, pane), 400, '重算不能退回默认的 280');
+    assert.equal(h.drag(420, space), 420);
+    assert.equal(h.current(space, pane), 420);
+    assert.deepEqual(saves, [], '松手之前不存');
+    h.dragEnd();
+    assert.deepEqual(saves, [420]);
+    assert.equal(h.current(space, pane), 420, '松手之后用记下的');
+    /* 再拖一次：记下的是 420，拖到 300 时重算不能回到 420 */
+    assert.equal(h.drag(300, space), 300);
+    assert.equal(h.current(space, pane), 300);
+    h.dragEnd();
+    assert.equal(stored, 300);
+    /* 拖动也受上下限：消息区留 160、终端最少 120 */
+    assert.equal(h.drag(10_000, space), 440);
+    assert.equal(h.current(space, pane), 440);
+    assert.equal(h.drag(5, space), 120);
+    h.dragEnd();
+    /* 没拖动就松手（点了一下把手）：不存 */
+    const n = saves.length;
+    h.dragEnd();
+    assert.equal(saves.length, n);
+    /* 空间变小（拉高输入框）只把显示的夹小，想要的不变：空间回来终端也回来 */
+    stored = 400;
+    assert.equal(h.current(500, pane), 340);
+    assert.equal(h.current(600, pane), 400);
+    /* 面板里接的就是它 */
+    const panel = read('src', 'renderer', 'components', 'TerminalPanel.tsx');
+    assert.ok(panel.includes('setHeight(heightModel.current(space, pane));'));
+    assert.ok(panel.includes('setHeight(heightModel.drag(startH + (startY - ev.clientY), space));'));
+    assert.ok(panel.includes('heightModel.dragEnd();'));
+    assert.doesNotMatch(panel, /terminalPanels\.height\(sessionId\) \?\? defaultTerminalHeight/, 'relayout 不再直接拿记下的旧值');
+  });
+  test('ChatArea：面板渲染在输入框（.chat-input-area）之后、整格宽；按钮开 / 关它并显示按下态', () => {
+    const src = read('src', 'renderer', 'components', 'ChatArea.tsx');
+    const input = src.indexOf('className="chat-input-area"\n');
+    const panel = src.indexOf('<TerminalPanel key={currentSessionId} sessionId={currentSessionId} host={terminalPanelHost} />');
+    assert.ok(input > 0 && panel > input, '终端面板在输入框后面');
+    assert.ok(src.slice(input, panel).includes("{!readOnly && currentSessionId && terminalPanelHost && ("));
+    const at = src.indexOf('className={`composer-terminal-btn');
+    const btn = src.slice(at, src.indexOf('</button>', at));
+    assert.match(btn, /aria-pressed=\{terminalShown\}/);
+    assert.match(btn, /onClick=\{\(\) => toggleTerminal\(sessionId\)\}/);
+    assert.match(src, /composer-terminal-btn\$\{terminalShown \? ' on' : ''\}/);
+    const css = read('src', 'renderer', 'styles', 'global.css');
+    const rule = css.slice(css.indexOf('.kx-term-panel {'), css.indexOf('}', css.indexOf('.kx-term-panel {')));
+    assert.match(rule, /width: 100%/);
+    assert.match(rule, /min-height: 120px/);
+  });
+  test('收起 / 切会话只摘下 xterm（内容、滚动、连接都在）；✕ 关闭才断开 ssh 并扔掉 xterm', () => {
+    const reg = read('src', 'renderer', 'terminalRegistry.ts');
+    const fn = (name: string) => { const i = reg.indexOf(`export function ${name}(`); assert.ok(i > 0, name); return reg.slice(i, reg.indexOf('\n}\n', i)); };
+    for (const name of ['detachTerminal', 'collapseTerminal']) {
+      assert.doesNotMatch(fn(name), /termClose|dispose\(/, `${name} 不断开`);
+    }
+    assert.match(fn('detachTerminal'), /x\.viewportY = buf\.viewportY;/);
+    assert.match(fn('attachTerminal'), /container\.appendChild\(x\.el\);/);
+    assert.match(fn('attachTerminal'), /x\.term\.scrollToLine\(x\.viewportY\)/);
+    const close = fn('closeTerminalSession');
+    assert.match(close, /termClose\(sessionId\)/);
+    assert.match(close, /x\.term\.dispose\(\);/);
+    assert.match(close, /terminalPanels\.close\(sessionId\);/);
+    /* 面板卸载时（切会话 / 收起）只摘下 */
+    const panel = read('src', 'renderer', 'components', 'TerminalPanel.tsx');
+    assert.ok(panel.includes('return () => { ro.disconnect(); detachTerminal(sessionId); };'));
+    assert.ok(panel.includes("onClick={() => collapseTerminal(sessionId)}>▾</button>"));
+    assert.ok(panel.includes("onClick={() => closeTerminalSession(sessionId)}>✕</button>"));
+    /* 主进程：按会话一条，✕ 关闭（term:close）才结束；KiroLex 退出 / 主窗口重新加载时全部断开 */
+    const M = read('src', 'main', 'index.ts');
+    assert.ok(M.includes('const terminals = new Map<string, TerminalSession>();'));
+    assert.match(M, /ipcMain\.handle\('term:close', \(event, sessionId: unknown\) => \{\n    const t = terminalFor\(event, sessionId\);\n    if \(t\) closeTerminal\(t\.sessionId\);/);
+    assert.match(M, /try \{ closeAllTerminals\(\); \} catch/);
+    assert.ok(M.includes("mainWindow.webContents.on('did-finish-load', () => { terminalHasFocus = false; closeAllTerminals(); });"));
+  });
+  test('不再开独立的终端窗口：没有 terminal:open / terminal.html / terminalPreload，vite 只有一个页面', () => {
+    const M = read('src', 'main', 'index.ts');
+    assert.doesNotMatch(M, /'terminal:open'|terminalPreload|terminal\.html|terminalWindows/);
+    const start = M.indexOf('/* ─── 远程会话的终端面板');
+    const end = M.indexOf('/* ─── 远程会话的终端面板：完 ─── */');
+    assert.ok(start > 0 && end > start);
+    assert.doesNotMatch(M.slice(start, end), /new BrowserWindow/);
+    for (const p of [['src', 'main', 'terminalPreload.ts'], ['src', 'renderer', 'terminal.html'], ['src', 'renderer', 'terminal', 'TerminalApp.tsx']]) {
+      assert.equal(fs.existsSync(path.join(ROOT, ...p)), false, p.join('/'));
+    }
+    assert.doesNotMatch(read('vite.config.ts'), /terminal/);
+    assert.doesNotMatch(read('src', 'renderer', 'components', 'ChatArea.tsx'), /terminalOpen/);
   });
 });
 
@@ -515,16 +735,17 @@ describe('安装前必须确认', () => {
     assert.equal(gate.request({ ...tool, installCommand: '' }), null);
   });
 
-  test('接线：终端窗口先弹确认框（安装命令全文），确认了才 installConfirm；主进程凭票执行', () => {
-    const ui = read('src', 'renderer', 'terminal', 'TerminalApp.tsx');
+  test('接线：终端面板先弹确认框（安装命令全文），确认了才 installConfirm；主进程凭票执行', () => {
+    const ui = read('src', 'renderer', 'components', 'TerminalPanel.tsx');
     const at = ui.indexOf('const startInstall');
     assert.ok(at > 0);
     const body = ui.slice(at, at + 1500);
-    assert.match(body, /installRequest\(/);
+    assert.match(body, /termInstallRequest\(sessionId, tool\.id\)/);
     assert.match(body, /setConfirm\(\{/);
     assert.match(body, /detailSections: \[\{ label: [^\]]*text: ticket\.command, code: true \}\]/);
     const confirmAt = body.indexOf('onConfirm');
-    assert.ok(confirmAt > 0 && body.indexOf('installConfirm(') > confirmAt, 'installConfirm 只在 onConfirm 里');
+    assert.ok(confirmAt > 0 && body.indexOf('termInstallConfirm(') > confirmAt, 'installConfirm 只在 onConfirm 里');
+    assert.equal(ui.split('termInstallConfirm(').length - 1, 1, '别处不调');
     const M = read('src', 'main', 'index.ts');
     const h = M.slice(M.indexOf("ipcMain.handle('term:install-confirm'"), M.indexOf("ipcMain.handle('term:install-confirm'") + 400);
     assert.match(h, /\.gate\.confirm\(token\)/);
@@ -542,7 +763,7 @@ describe('只有用户能输入：模型侧没有终端读写接口', () => {
     }
   });
 
-  test('只有 index.ts 用终端模块；term:* 的 handler 都按发送方窗口找终端（主窗口 / 别的窗口调不到）', () => {
+  test('只有 index.ts 用终端模块；term:* 的 handler 都只认主窗口（别的窗口调不到）', () => {
     for (const f of fs.readdirSync(MAIN).filter((n) => n.endsWith('.ts'))) {
       if (['index.ts', 'remoteTerminal.ts', 'terminalTools.ts'].includes(f)) continue;
       assert.doesNotMatch(fs.readFileSync(path.join(MAIN, f), 'utf8'), /from '\.\/(remoteTerminal|terminalTools)/, f);
@@ -552,26 +773,25 @@ describe('只有用户能输入：模型侧没有终端读写接口', () => {
     assert.ok(handlers.length >= 6, `term:* handler 太少：${handlers.length}`);
     for (const h of handlers) {
       const body = M.slice(h.index!, h.index! + 400);
-      assert.match(body, /terminalOf\(\w+\.sender\)/, `term:${h[1]} 要核对发送方`);
+      assert.match(body, /terminalFor\(event, sessionId\)|fromMainWindow\(event\)/, `term:${h[1]} 要核对发送方是主窗口`);
     }
-    /* 输出只发回那个终端窗口自己（`win` 是 terminal:open 里新建的那个 BrowserWindow） */
-    assert.ok(M.includes("const send = (channel: string, payload: unknown) => { if (!win.isDestroyed()) win.webContents.send(channel, payload); };"));
-    assert.ok(M.includes("onData: (data) => send('term:data', data)"));
-    assert.ok(!/mainWindow\??\.webContents\.send\('term:/.test(M), '终端输出不发给主窗口');
+    assert.ok(M.includes('const fromMainWindow = (event: { sender: WebContents }): boolean => !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;'));
+    /* 输出只发给主窗口，带 sessionId（渲染层按会话写进各自的 xterm） */
+    assert.ok(M.includes("onData: (data) => sendTerminal('term:data', { sessionId, data }),"));
+    assert.ok(M.includes('const sendTerminal = (channel: string, payload: unknown) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload); };'));
   });
 
-  test('主窗口的 preload 只有「打开终端」，读写在终端窗口自己的 preload 里', () => {
+  test('preload：终端的读写按会话（sessionId）走，不另开窗口', () => {
     const P = read('src', 'main', 'preload.ts');
-    assert.match(P, /terminalOpen: \(sessionId: string\) => ipcRenderer\.invoke\('terminal:open', sessionId\)/);
-    assert.doesNotMatch(P, /'term:/);
-    const TP = read('src', 'main', 'terminalPreload.ts');
-    assert.match(TP, /exposeInMainWorld\('kiroTerminal'/);
+    assert.match(P, /termOpen: \(sessionId: string, size: \{ cols: number; rows: number \}\) => ipcRenderer\.invoke\('term:open', sessionId, size\)/);
+    assert.match(P, /termInput: \(sessionId: string, data: string, binary\?: boolean\) => ipcRenderer\.send\('term:input', sessionId, data, binary === true\)/);
+    assert.doesNotMatch(P, /terminal:open|terminalOpen/);
   });
 
   test('终端的输入输出不进 transcript / history / 事件日志', () => {
     const M = read('src', 'main', 'index.ts');
-    const start = M.indexOf('/* ─── 远程会话的独立终端');
-    const end = M.indexOf('/* ─── 远程会话的独立终端：完 ─── */');
+    const start = M.indexOf('/* ─── 远程会话的终端面板');
+    const end = M.indexOf('/* ─── 远程会话的终端面板：完 ─── */');
     assert.ok(start > 0 && end > start);
     const section = M.slice(start, end);
     assert.doesNotMatch(section, /appendMessage|appendEvent|rewriteTranscript|writeRecord|patchRecord|sendPromptOnce|history\.md/);

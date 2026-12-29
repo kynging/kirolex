@@ -10,6 +10,7 @@ import { clearPane, rangesIn, setActive, setPaneRanges, textOf } from '../findHi
 import { PREVIEW_FIND_KEY, keepActive } from '../previewFind';
 import { scrollHostOf } from '../tabScroll';
 import { useLang, useT } from '../hooks/useLang';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
 
 /** 正文在哪。路径行、💬 / ◎ 那一行不算正文 —— 搜文件名不该搜出一个命中。 */
 const CONTENT_SELECTOR = '.rv-review-blocks, .workspace-viewer-md, pre.workspace-viewer-content';
@@ -111,6 +112,7 @@ export const PreviewFind: React.FC<{
   useEffect(() => {
     if (!owns) return;
     const onKey = (event: KeyboardEvent) => {
+      if (isTerminalKeyEvent(event)) return;   // 终端有焦点：⌘F / Esc 给终端
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
         setOpen(true);

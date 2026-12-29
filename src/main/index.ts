@@ -13428,6 +13428,11 @@ function getSessionDir(sessionId?: string): string {
 /** Windows / Linux 自己画的标题条有多高（无边框窗口；最大化时它自动隐藏，见渲染层 .win-titlebar）。 */
 const WIN_TITLEBAR_HEIGHT = 32;
 
+/** 输入框下方的终端面板有没有键盘焦点（渲染层经 `term:focus` 报上来）：有的时候主窗口不拦界面缩放快捷键，macOS 上 ⌘W 不关窗口。 */
+let terminalHasFocus = false;
+/** 断开所有终端面板的 ssh（退出时、主窗口重新加载时）；真正的实现在注册终端 IPC 的地方填进来。 */
+let closeAllTerminals: () => void = () => {};
+
 function createWindow() {
   startupMark('createWindow: start');
   mainWindow = new BrowserWindow({
@@ -13519,6 +13524,11 @@ function createWindow() {
     不会绕过设置自己改缩放。真正的值在渲染端的设置里（settings.uiZoom），这里只把「哪一下」告诉它。
   */
   mainWindow.webContents.on('before-input-event', (event, input) => {
+    /* 终端面板有焦点：按键全给终端（缩放快捷键也不拦）；只有 macOS 菜单的 ⌘W 要挡住，不然它关的是整个主窗口 */
+    if (terminalHasFocus) {
+      if (process.platform === 'darwin' && input.type === 'keyDown' && input.meta && !input.control && !input.alt && String(input.key).toLowerCase() === 'w') event.preventDefault();
+      return;
+    }
     const action = zoomKeyAction(input, process.platform);
     if (!action) return;
     event.preventDefault();
@@ -13533,6 +13543,8 @@ function createWindow() {
   /* 启动 / 窗口刷新（含控制入口 /reload）：把记录里的引擎、模型、权限、运行位置等推给渲染层（`session:profile-sync`）。
      监听这时可能还没挂上 —— 渲染层水化时从 list-durable-sessions 按同一套规则再对一遍，丢了也不要紧 */
   mainWindow.webContents.on('did-finish-load', () => pushProfileSync('all', 'did-finish-load'));
+  /* 页面重新加载 = 渲染层的终端面板都没了：后面那些 ssh 也断开（首次加载时一条都没有） */
+  mainWindow.webContents.on('did-finish-load', () => { terminalHasFocus = false; closeAllTerminals(); });
   /**
    * **加载失败要自己重来，不能留一个白屏** ——「现在根本看不到东西」。
    *
@@ -18607,17 +18619,26 @@ ${hint}` : ''}` };
     return { ok: true };
   });
 
-  /* ─── 远程会话的独立终端（输入框旁的 `>_`，remoteTerminal.ts / terminalTools.ts）───
-     一个会话一个独立小窗口（再点 = 聚焦已开的那个），关窗口 = 结束这条 ssh。终端只有用户能输入：
-     读写都只认**那个终端窗口**发来的 IPC（`terminalOf(event.sender)`），输出只发回那个窗口；
+  /* ─── 远程会话的终端面板（输入框下方，remoteTerminal.ts / terminalTools.ts）───
+     终端嵌在主窗口每条会话聊天区的最下方（渲染层 components/TerminalPanel.tsx），不开独立窗口。按会话各一条 ssh：
+     切走会话连接不断，面板收起也不断，✕ 关闭 / KiroLex 退出 / 主窗口重新加载时断开。只有用户能输入：
+     读写只认**主窗口**发来的 IPC（`terminalFor(event, sessionId)`），输出只发给主窗口（带 sessionId）；
      不进 transcript / history / 事件日志 / 同步 / 备份，模型侧没有任何接口碰它（tests/remoteTerminal.test.ts）。 */
   const TERMINAL_TOOLS_FILE = terminalToolsFile(os.homedir());
-  type TerminalWindow = { sessionId: string; win: BrowserWindow; term: RemoteTerminal; gate: InstallGate; remote: RemoteTarget; machine: string; title: string; state: TerminalState };
-  const terminalWindows = new Map<string, TerminalWindow>();
-  const terminalOf = (sender: WebContents): TerminalWindow | undefined => {
-    for (const t of terminalWindows.values()) if (!t.win.isDestroyed() && t.win.webContents === sender) return t;
-    return undefined;
+  type TerminalSession = { sessionId: string; term: RemoteTerminal; gate: InstallGate; remote: RemoteTarget; machine: string; state: TerminalState };
+  const terminals = new Map<string, TerminalSession>();
+  const fromMainWindow = (event: { sender: WebContents }): boolean => !!mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
+  const terminalFor = (event: { sender: WebContents }, sessionId: unknown): TerminalSession | undefined =>
+    (fromMainWindow(event) ? terminals.get(String(sessionId || '')) : undefined);
+  const sendTerminal = (channel: string, payload: unknown) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload); };
+  const closeTerminal = (sessionId: string) => {
+    const t = terminals.get(sessionId);
+    if (!t) return;
+    terminals.delete(sessionId);
+    t.term.close();
+    logger.info('terminal', `终端关闭 sessionId=${sessionId}`);
   };
+  closeAllTerminals = () => { for (const id of [...terminals.keys()]) closeTerminal(id); };
   /** 一次性 ssh（检查工具）：照其它一次性远端命令的做法，先等 prepareSsmTunnel（SSM 临时公钥 / 共享隧道）。 */
   const terminalSshOnce = async (remote: RemoteTarget, remoteCommand: string, timeoutMs = 20_000): Promise<{ code: number | null; stdout: string }> => {
     await prepareSsmTunnel(remote);
@@ -18628,15 +18649,12 @@ ${hint}` : ''}` };
     });
   };
 
-  ipcMain.handle('terminal:open', async (_event, rawSessionId: unknown) => {
+  /* 打开（已经开着就只回报现状）：面板第一次显示时调，带上 xterm 的行列 */
+  ipcMain.handle('term:open', async (event, rawSessionId: unknown, size: unknown) => {
+    if (!fromMainWindow(event)) return { ok: false };
     const sessionId = String(rawSessionId || '');
-    const open = terminalWindows.get(sessionId);
-    if (open && !open.win.isDestroyed()) {
-      if (open.win.isMinimized()) open.win.restore();
-      open.win.show();
-      open.win.focus();
-      return { ok: true, focused: true };
-    }
+    const open = terminals.get(sessionId);
+    if (open) return { ok: true, machine: open.machine, state: open.state };
     let rec: ReturnType<typeof store.readRecord> = null;
     try { rec = store.readRecord(sessionId); } catch { rec = null; }
     if (!rec) return { ok: false, error: tr('Session not found') };
@@ -18648,36 +18666,7 @@ ${hint}` : ''}` };
     const live = sessionClients.get(sessionId);
     const cwd = live?.cwd && live.profile?.remote?.sshHost ? live.cwd : sessionCwd({ ...rec.profile, remote }, rec.localDir || localDirOrSessionDir(sessionId));
     const machine = sessionRemoteLabel(remote) || remote.sshHost.replace(/^[^@]*@/, '');
-    const title = tr('Terminal — {machine} — {title}', { machine, title: rec.title || sessionId });
-    const win = new BrowserWindow({
-      width: 900,
-      height: 560,
-      minWidth: 360,
-      minHeight: 200,
-      backgroundColor: '#1a1a1a',
-      autoHideMenuBar: true,
-      title,
-      ...(process.platform !== 'darwin' && fs.existsSync(dockIconPath(app.getAppPath())) ? { icon: dockIconPath(app.getAppPath()) } : {}),
-      webPreferences: {
-        preload: path.join(__dirname, 'terminalPreload.js'),
-        contextIsolation: true,
-        nodeIntegration: false,
-      },
-    });
-    /* Windows / Linux：不要菜单（菜单的加速键会吃掉 Ctrl+W / Ctrl+R 这些终端要用的键）；macOS 保留默认菜单（⌘W 关窗口、⌘C/⌘V） */
-    if (process.platform !== 'darwin') { win.setMenuBarVisibility(false); win.setMenu(null); }
-    /* 页面的 <title> 不许盖掉窗口标题 */
-    win.on('page-title-updated', (e) => e.preventDefault());
-    win.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/i.test(url)) void shell.openExternal(url);
-      return { action: 'deny' };
-    });
-    win.webContents.on('will-navigate', (event, url) => {
-      if (url === win.webContents.getURL()) return;
-      event.preventDefault();
-    });
-    const send = (channel: string, payload: unknown) => { if (!win.isDestroyed()) win.webContents.send(channel, payload); };
-    let entry: TerminalWindow;
+    let entry: TerminalSession;
     const term = new RemoteTerminal({
       /* 起 ssh 之前先等 prepareSsmTunnel（SSM 临时公钥 / Windows 共享隧道）；只在推公钥被限流用完时抛 → 终端里报断开 + 原因 */
       prepare: () => prepareSsmTunnel(remote).then(() => undefined),
@@ -18696,66 +18685,63 @@ ${hint}` : ''}` };
         else { try { c.kill('SIGTERM'); } catch { /* 已经走了 */ } }
       },
     }, cwd, {
-      onData: (data) => send('term:data', data),
+      onData: (data) => sendTerminal('term:data', { sessionId, data }),
       onState: (s) => {
         entry.state = s;
-        send('term:state', s);
+        sendTerminal('term:state', { sessionId, ...s });
         if (s.state === 'closed') logger.info('terminal', `终端断开 sessionId=${sessionId} code=${s.code}${s.error ? ` ${s.error}` : ''}`);
       },
     });
-    entry = { sessionId, win, remote, machine, title, state: { state: 'closed', code: null }, term, gate: new InstallGate((command) => term.write(command)) };
-    terminalWindows.set(sessionId, entry);
-    win.on('closed', () => {
-      term.close();
-      if (terminalWindows.get(sessionId) === entry) terminalWindows.delete(sessionId);
-      logger.info('terminal', `终端窗口关闭 sessionId=${sessionId}`);
-    });
-    if (IS_DEV) void win.loadURL(`${DEV_SERVER_URL}/terminal.html`);
-    else void win.loadFile(path.join(__dirname, '../renderer/terminal.html'));
+    entry = { sessionId, remote, machine, state: { state: 'connecting' }, term, gate: new InstallGate((command) => term.write(command)) };
+    terminals.set(sessionId, entry);
     logger.info('terminal', `打开终端 sessionId=${sessionId} @ ${remote.sshHost}`);
-    return { ok: true };
+    void term.start(size as any);
+    return { ok: true, machine, state: entry.state };
   });
-
-  ipcMain.handle('term:init', (event) => {
-    const t = terminalOf(event.sender);
-    if (!t) return null;
-    return { sessionId: t.sessionId, machine: t.machine, title: t.title, lang: uiLang(), platform: process.platform, state: t.state };
+  /* ✕ 关闭：断开 ssh（面板收起不调它，连接保留） */
+  ipcMain.handle('term:close', (event, sessionId: unknown) => {
+    const t = terminalFor(event, sessionId);
+    if (t) closeTerminal(t.sessionId);
   });
-  ipcMain.handle('term:start', async (event, size: unknown) => {
-    const t = terminalOf(event.sender);
+  /* 重新连接（断开之后） */
+  ipcMain.handle('term:start', async (event, sessionId: unknown, size: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (!t) return { ok: false };
     await t.term.start(size as any);
     return { ok: true };
   });
-  ipcMain.on('term:input', (event, data: unknown, binary?: unknown) => {
-    const t = terminalOf(event.sender);
+  ipcMain.on('term:input', (event, sessionId: unknown, data: unknown, binary?: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (!t || typeof data !== 'string' || data.length > 1_000_000) return;
     t.term.write(binary === true ? Buffer.from(data, 'latin1') : data);
   });
-  ipcMain.on('term:resize', (event, size: unknown) => {
-    const t = terminalOf(event.sender);
+  ipcMain.on('term:resize', (event, sessionId: unknown, size: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (t) t.term.resize(size as any);
   });
+  /* 终端有没有键盘焦点：有的时候界面缩放快捷键不拦（交给远端），macOS 上 ⌘W 不关窗口（见 createWindow 的 before-input-event） */
+  ipcMain.on('term:focus', (event, focused: unknown) => {
+    if (!fromMainWindow(event)) return;
+    terminalHasFocus = focused === true;
+  });
   ipcMain.handle('term:clipboard-read', (event) => {
-    const t = terminalOf(event.sender);
-    return t ? clipboard.readText() : '';
+    if (!fromMainWindow(event)) return '';
+    return clipboard.readText();
   });
   ipcMain.handle('term:clipboard-write', (event, text: unknown) => {
-    const t = terminalOf(event.sender);
-    if (t && typeof text === 'string') clipboard.writeText(text);
+    if (fromMainWindow(event) && typeof text === 'string') clipboard.writeText(text);
   });
   ipcMain.handle('term:tools-list', (event) => {
-    const t = terminalOf(event.sender);
-    return t ? readTerminalTools(TERMINAL_TOOLS_FILE) : [];
+    if (!fromMainWindow(event)) return [];
+    return readTerminalTools(TERMINAL_TOOLS_FILE);
   });
   ipcMain.handle('term:tools-save', (event, tools: unknown) => {
-    const t = terminalOf(event.sender);
-    if (!t) return { ok: false };
+    if (!fromMainWindow(event)) return { ok: false };
     try { return { ok: true, tools: writeTerminalTools(TERMINAL_TOOLS_FILE, tools) }; } catch (err: any) { return { ok: false, error: String(err?.message || err) }; }
   });
   /* 检查命令另起一条一次性 ssh 跑（静默，不进终端画面） */
-  ipcMain.handle('term:tools-check', async (event) => {
-    const t = terminalOf(event.sender);
+  ipcMain.handle('term:tools-check', async (event, sessionId: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (!t) return { ok: false, statuses: {} };
     const tools = readTerminalTools(TERMINAL_TOOLS_FILE);
     if (!tools.some((x) => x.checkCommand)) return { ok: true, statuses: parseToolChecks('', tools) };
@@ -18767,21 +18753,21 @@ ${hint}` : ''}` };
     }
   });
   /* 安装：先发票（连同安装命令全文，渲染层弹确认框），确认了才凭票写进这个终端 */
-  ipcMain.handle('term:install-request', (event, toolId: unknown) => {
-    const t = terminalOf(event.sender);
+  ipcMain.handle('term:install-request', (event, sessionId: unknown, toolId: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (!t) return null;
     return t.gate.request(readTerminalTools(TERMINAL_TOOLS_FILE).find((x) => x.id === toolId));
   });
-  ipcMain.handle('term:install-confirm', (event, token: unknown) => {
-    const t = terminalOf(event.sender);
+  ipcMain.handle('term:install-confirm', (event, sessionId: unknown, token: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (!t) return { ok: false };
     return { ok: t.gate.confirm(token) };
   });
-  ipcMain.handle('term:install-cancel', (event, token: unknown) => {
-    const t = terminalOf(event.sender);
+  ipcMain.handle('term:install-cancel', (event, sessionId: unknown, token: unknown) => {
+    const t = terminalFor(event, sessionId);
     if (t) t.gate.cancel(token);
   });
-  /* ─── 远程会话的独立终端：完 ─── */
+  /* ─── 远程会话的终端面板：完 ─── */
 
   const approvalLocks = new Map<string, Promise<void>>();
 
@@ -25912,6 +25898,8 @@ app.on('before-quit', () => {
   */
   /* 断线恢复也停掉：退出时被收掉的执行器不该再被拉回来 */
   try { remoteRecovery.stopAll(); } catch { /* 退出路径不抛 */ }
+  /* 输入框下方那些终端面板的 ssh 全部断开（走复用连接 / 共享隧道的，要在它们关掉之前） */
+  try { closeAllTerminals(); } catch { /* 退出路径不抛 */ }
   try { sshMux.closeAll(); } catch { /* 退出路径不抛 */ }
   try { ssmTunnels.closeAll(); } catch { /* 退出路径不抛 */ }
 });

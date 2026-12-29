@@ -1,7 +1,11 @@
-/** 远程会话的独立终端窗口（`terminal/TerminalApp.tsx`）和输入框旁 `>_` 的中文文案。key 是英文原文（约定见 `src/renderer/i18n.ts`）。 */
+/** 远程会话输入框下方的终端面板（`components/TerminalPanel.tsx`）和输入框旁「终端」按钮的中文文案。key 是英文原文（约定见 `src/renderer/i18n.ts`）。 */
 export const ZH_TERMINAL: Record<string, string> = {
   'Open a terminal on {host}': '在 {host} 上打开终端',
   'Terminal': '终端',
+  'Terminal — {machine}': '终端 — {machine}',
+  'Collapse (the connection stays)': '收起（连接保留）',
+  'Close the terminal (disconnects)': '关闭终端（断开连接）',
+  'Drag to resize the terminal': '拖动调整终端高度',
   'Connection closed': '连接已断开',
   'Connection closed: {error}': '连接已断开：{error}',
   'Reconnect': '重新连接',

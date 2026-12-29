@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useLang, useT } from '../hooks/useLang';
 import { EXPIRY_PRESET_DAYS, parseExtendInput, parseUntilInput } from '../scheduleView';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
 
 /** 交给主进程 `schedule:set-expiry` 的具体值（同 main 的 `ScheduleExpiryChange`）。 */
 export type ScheduleExpiryChange = { mode: 'extend'; ms: number } | { mode: 'until'; at: number } | { mode: 'never' };
@@ -31,7 +32,7 @@ export function ScheduleExpiryPopover({ expiresAt, onApply }: {
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => { if (rootRef.current && !rootRef.current.contains(e.target as Node)) close(); };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !isTerminalKeyEvent(e)) { e.stopPropagation(); close(); } };
     document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => { document.removeEventListener('mousedown', onDown, true); document.removeEventListener('keydown', onKey, true); };

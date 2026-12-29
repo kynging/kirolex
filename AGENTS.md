@@ -147,7 +147,7 @@ docs/            设计文档（§1）
 | `src/main/hostOps.ts` | `LocalHost`（fs）/ `SshHost`（unix 命令）两种宿主操作 |
 | `index.ts` | `ensureLocalTools`、`releaseLocalTools`、`sweepRemoteExecutors`、`sweepStrayLocalSsh`（本机孤儿 ssh） |
 | 渲染端 | `components/RemoteSettings.tsx`、`hooks/useRemoteTargets.ts`、`remotePick.ts` |
-| `src/main/remoteTerminal.ts`、`terminalTools.ts`、`terminalPreload.ts` | **远程 Linux 会话的独立终端**（2026-12-28）：输入框旁 `>_`（`renderer/terminalEntry.ts` 判显示）→ IPC `terminal:open` 开一个独立 BrowserWindow（`renderer/terminal.html` + `terminal/TerminalApp.tsx`，xterm.js）。本机一条 `ssh -tt -e none`（`buildSshArgs` 原样 + 远端 `stty` 设大小、打 `KIROLEX_TTY` 标记），改大小 = 一次性 ssh `stty rows R cols C < tty`。`term:*` IPC 只认那个终端窗口（`terminalOf(event.sender)`），模型侧没有任何接口、不进 transcript / 同步。「终端工具」配置 `~/.kirolex/terminal-tools.json`（只存本机），安装要凭 `InstallGate` 的一次性票确认后才写进终端。测试 `tests/remoteTerminal.test.ts` |
+| `src/main/remoteTerminal.ts`、`terminalTools.ts`；渲染端 `terminalPanel.ts`、`terminalRegistry.ts`、`components/TerminalPanel.tsx` | **远程 Linux 会话的终端面板**（2026-12-28 起，2026-12-29 改成嵌在主窗口）：输入框旁「终端」按钮（`renderer/terminalEntry.ts` 判显示）开 / 关聊天区最下方（输入框下面、整格宽）的面板，▾ 收起保留连接、✕ 关闭断开；按会话各一条 ssh，切会话不断，退出 / 主窗口重新加载时全断（`closeAllTerminals`）。xterm 实例在 `terminalRegistry.ts`，面板卸载时只摘下不销毁；高度按会话存 ui-state `kirolex-terminal-heights`（消息区 ≥ 160、终端 ≥ 120）。本机一条 `ssh -tt -e none`（`buildSshArgs` 原样 + 远端 `stty` 设大小、打 `KIROLEX_TTY` 标记），改大小 = 一次性 ssh `stty rows R cols C < tty`。`term:*` IPC 只认主窗口（`terminalFor` / `fromMainWindow`），模型侧没有任何接口、不进 transcript / 同步。终端有焦点时全局快捷键不处理（`terminalKeys.ts` 的 `isTerminalKeyEvent`；主进程 `terminalHasFocus` 不拦缩放键、macOS 挡 ⌘W）。「终端工具」配置 `~/.kirolex/terminal-tools.json`（只存本机），安装要凭 `InstallGate` 的一次性票确认后才写进终端。测试 `tests/remoteTerminal.test.ts` |
 
 ### 3.6 排队与插话（steer）
 

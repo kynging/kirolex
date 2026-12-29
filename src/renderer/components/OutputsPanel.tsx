@@ -10,6 +10,7 @@ import { useT } from '../hooks/useLang';
 import { placeMenu } from '../menuPlacement';
 import { shortWhen, type OutputRow, type OutputsList } from '../outputsView';
 import { FileKindIcon } from './FileKindIcon';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
 
 interface Props {
   list: OutputsList;
@@ -34,7 +35,7 @@ const Menu: React.FC<{ x: number; y: number; onClose(): void; children: React.Re
   }, [x, y]);
   useEffect(() => {
     const close = (e: MouseEvent) => { if (!box.current?.contains(e.target as Node)) onClose(); };
-    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const esc = (e: KeyboardEvent) => { if (e.key === 'Escape' && !isTerminalKeyEvent(e)) onClose(); };
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', esc);
     return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc); };

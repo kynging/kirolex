@@ -332,7 +332,6 @@ export const ZH_INDEX_B: Record<string, string> = {
   'The replacement could not be checked, so nothing was written': '替换之后核对不上，所以没写',
   'This file could not be read as a Word document': '这份文件读不出 Word 文档的内容',
   'The file was written, but reading it back did not show the new text; check the file (the previous version is in 🕘 History)': '已经写进文件，但读回来没看到新文字；请检查一下这份文件（改之前的那一版在 🕘 历史里）',
-  // ── 远程会话的独立终端（terminal:open）──
-  'Terminal — {machine} — {title}': '终端 — {machine} — {title}',
+  // ── 远程会话的终端面板（term:open）──
   'This chat does not run on a remote machine.': '这个会话不在远端机器上跑。',
 };

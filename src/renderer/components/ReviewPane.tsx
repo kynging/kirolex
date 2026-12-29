@@ -25,6 +25,7 @@ import { putReviewItem, patchReviewItem, removeReviewItem, remapReviewLines, liv
 import { forgetRetryTicket, rememberRetryTicket, remapResumable, resumableFrom, resumableTicket, reusableAfterReload, type Resumable } from '../reviewResume';
 import { useLang, useT } from '../hooks/useLang';
 import { noteVariants, t as translate, type Lang } from '../i18n';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
 
 /**
  * 走逐页预览的那些 —— `.pdf` 直接画，其余先由主进程用 LibreOffice 转成 PDF。
@@ -765,6 +766,7 @@ export const ReviewPane: React.FC<{
   const rootRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isTerminalKeyEvent(e)) return;   // 终端有焦点：Ctrl+A 给终端
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key !== 'a' || e.defaultPrevented) return;
       const root = rootRef.current;
       const act = reviewSelectAll({

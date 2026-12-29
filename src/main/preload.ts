@@ -610,8 +610,34 @@ contextBridge.exposeInMainWorld('kiroApi', {
   },
   /** Refused unless that chat is in the run's own project — 「在跑的必须是project里面的会话」. */
   openRunWindow: (project: string, id: string) => ipcRenderer.invoke('window:open-run', project, id),
-  /** 远程 Linux 会话：在那台机器上开一个独立终端窗口（再点 = 聚焦已开的那个）。终端的读写只在终端窗口自己的 preload（terminalPreload.ts）里。 */
-  terminalOpen: (sessionId: string) => ipcRenderer.invoke('terminal:open', sessionId),
+  /**
+   * 远程 Linux 会话输入框下方的终端面板（components/TerminalPanel.tsx）：按会话各一条 ssh -tt。
+   * 主进程只认主窗口发来的这些调用（`terminalFor`），模型侧没有任何接口碰终端。
+   */
+  termOpen: (sessionId: string, size: { cols: number; rows: number }) => ipcRenderer.invoke('term:open', sessionId, size),
+  termStart: (sessionId: string, size: { cols: number; rows: number }) => ipcRenderer.invoke('term:start', sessionId, size),
+  termClose: (sessionId: string) => ipcRenderer.invoke('term:close', sessionId),
+  termInput: (sessionId: string, data: string, binary?: boolean) => ipcRenderer.send('term:input', sessionId, data, binary === true),
+  termResize: (sessionId: string, size: { cols: number; rows: number }) => ipcRenderer.send('term:resize', sessionId, size),
+  termFocus: (focused: boolean) => ipcRenderer.send('term:focus', focused === true),
+  onTermData: (callback: (data: { sessionId: string; data: Uint8Array }) => void) => {
+    const handler = (_event: unknown, data: any) => callback(data);
+    ipcRenderer.on('term:data', handler);
+    return () => { ipcRenderer.removeListener('term:data', handler); };
+  },
+  onTermState: (callback: (data: { sessionId: string; state: string; code?: number | null; error?: string }) => void) => {
+    const handler = (_event: unknown, data: any) => callback(data);
+    ipcRenderer.on('term:state', handler);
+    return () => { ipcRenderer.removeListener('term:state', handler); };
+  },
+  termClipboardRead: () => ipcRenderer.invoke('term:clipboard-read'),
+  termClipboardWrite: (text: string) => ipcRenderer.invoke('term:clipboard-write', text),
+  termToolsList: () => ipcRenderer.invoke('term:tools-list'),
+  termToolsSave: (tools: unknown) => ipcRenderer.invoke('term:tools-save', tools),
+  termToolsCheck: (sessionId: string) => ipcRenderer.invoke('term:tools-check', sessionId),
+  termInstallRequest: (sessionId: string, toolId: string) => ipcRenderer.invoke('term:install-request', sessionId, toolId),
+  termInstallConfirm: (sessionId: string, token: string) => ipcRenderer.invoke('term:install-confirm', sessionId, token),
+  termInstallCancel: (sessionId: string, token: string) => ipcRenderer.invoke('term:install-cancel', sessionId, token),
   /** From the run window: bring the main window forward on the chat that ran a step. */
   focusSession: (sessionId: string) => ipcRenderer.invoke('window:focus-session', sessionId),
   /** 钉住的会话闲下来了：主进程判断窗口不在前台才弹系统通知；点通知走 `onFocusSessionRequest` 那条路。 */

@@ -116,6 +116,9 @@ import { modeTone, permissionIcon, toneClass, type PermissionTone } from '../per
 import { turnOriginOf, type TurnOrigin } from '../stopSwitchFollowUp';
 import { bottomBarFor } from '../unsentBar';
 import { terminalEntryFor } from '../terminalEntry.ts';
+import { terminalPanels, toggleTerminal } from '../terminalRegistry.ts';
+import { isTerminalKeyEvent } from '../terminalKeys.ts';
+import { TerminalPanel } from './TerminalPanel';
 
 // U+2318 has no glyph in the Windows/Linux font stack and renders as a tofu box,
 // so name the modifier for the actual platform instead of showing both.
@@ -3272,6 +3275,11 @@ export const ChatInputBox = memo<{
   terminalHost?: string;
 }>(({ sessionId, isStreaming, isLooping, status, sessionConnected, permissionMode, onPermissionModeChange, engineMode, enginePlan, permissionPending, onSend, onSteer, canSteer, compacting, onCancel, onStopLoop, onQueueCommand, queuedMessages, restoredDraft, restoredInputDraft, onConsumeRestoredDraft, onConsumeRestoredInputDraft, onCancelQueuedMessage, onEditQueuedMessage, onMoveQueuedMessage, commands, suggestions, onDropFiles, onRemoveFile, attachedFiles, choiceChips, onSlashPicker, terminalHost }) => {
   const t = useT();
+  /* 这条会话下方的终端面板开着（显示中）没有：「终端」按钮据此显示按下态 */
+  const terminalShown = useSyncExternalStore(terminalPanels.subscribe, () => {
+    const st = sessionId ? terminalPanels.snapshot().get(sessionId) : undefined;
+    return !!st?.open && !!st.visible;
+  });
   /* 权限模式的风险档和悬停提示（permissionTone.ts）：只管颜色 / 图标 / 提示，不碰模式本身 */
   const currentModeTone = engineMode ? modeTone(engineMode.engine, engineMode.current, engineMode.options.find((o) => o.value === engineMode.current)?.name) : 'normal';
   const riskHint = (tone: PermissionTone, mode?: string) => tone === 'danger'
@@ -3541,6 +3549,7 @@ export const ChatInputBox = memo<{
 
   useEffect(() => {
     const updateModifier = (event: KeyboardEvent) => {
+      if (event.type === 'keydown' && isTerminalKeyEvent(event)) return;   // 在终端里按 Ctrl 不是要排队
       setQueueModifierHeld(event.metaKey || event.ctrlKey);
     };
     const clearModifier = () => setQueueModifierHeld(false);
@@ -4026,15 +4035,12 @@ export const ChatInputBox = memo<{
         /* 远程 Linux 会话：「终端」按钮和发送 / 停止按钮包进同一个右侧容器，紧贴在发送键左边、一起靠右 */
         return (
           <div className="composer-actions">
-            {/* 会话没连上也能点：终端自己建 ssh，不借会话的执行器 */}
+            {/* 开 / 关输入框下方的终端面板（收起时连接保留）。会话没连上也能点：终端自己建 ssh，不借会话的执行器 */}
             <button
               type="button"
-              className="composer-terminal-btn"
-              onClick={() => {
-                void window.kiroApi?.terminalOpen?.(sessionId).then((r) => {
-                  if (r && !r.ok && r.error) showToast(r.error);
-                });
-              }}
+              className={`composer-terminal-btn${terminalShown ? ' on' : ''}`}
+              aria-pressed={terminalShown}
+              onClick={() => toggleTerminal(sessionId)}
               title={t('Open a terminal on {host}', { host: terminalHost })}
               aria-label={t('Open a terminal on {host}', { host: terminalHost })}
             >
@@ -5328,6 +5334,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   /* 会话错误横幅 / 空会话错误卡片「不再提醒」过（这台电脑）就不画 —— 只改显示，错误照旧记着（noticeDismiss.ts） */
   const errorNoticeMuted = isMuted(SESSION_ERROR_GROUP, useSyncExternalStore(noticeHideStore.subscribe, noticeHideStore.get));
   const remoteHostLabel = remoteHost ? remoteHost.replace(/^[^@]*@/, '') : undefined;
+  /* 远程 Linux 会话才有终端（按钮 + 输入框下方的面板） */
+  const terminalPanelHost = terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host;
   /* Codex 缺权限卡认的机器 id：本机 'local'；远程但记录里没有 id → undefined（只认不出是哪台） */
   const noteMachineId = remoteId || (remoteHost ? undefined : 'local');
   const nonKiro = !!engine && engine !== 'kiro';
@@ -6139,6 +6147,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   // Ctrl+A only selects chat messages content
   useEffect(() => {
     const handleSelectAll = (e: KeyboardEvent) => {
+      if (isTerminalKeyEvent(e)) return;   // 终端有焦点：Ctrl+A 是行首
       if ((e.ctrlKey || e.metaKey) && e.key === 'a') {
         // The file side panel (ReviewPane) already took it: last click / focus was there.
         if (e.defaultPrevented) return;
@@ -6624,6 +6633,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   useEffect(() => {
     if (!paneFocused || findSuspended) return;
     const onKey = (event: KeyboardEvent) => {
+      if (isTerminalKeyEvent(event)) return;   // 终端有焦点：⌘F / Esc 都给终端
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
         setFindOpen(true);
@@ -7582,7 +7592,7 @@ ${t('Click to see what it is doing')}`}
               )}
               <McpUnavailableBadge sessionId={currentSessionId || null} notes={mcpNotes} />
               <ChatInputBox
-                terminalHost={terminalEntryFor({ sessionId: currentSessionId, remoteHost: remoteHostLabel })?.host}
+                terminalHost={terminalPanelHost}
                 choiceChips={choiceChips}
                 onSlashPicker={handleSlashPicker}
                 sessionId={currentSessionId}
@@ -7954,6 +7964,11 @@ ${t('Click to see what it is doing')}`}
             </>
           )}
         </div>
+      )}
+
+      {/* 远程 Linux 会话：终端面板在输入框下面、整格宽（「终端」按钮开 / 关，▾ 收起保留连接，✕ 关闭断开） */}
+      {!readOnly && currentSessionId && terminalPanelHost && (
+        <TerminalPanel key={currentSessionId} sessionId={currentSessionId} host={terminalPanelHost} />
       )}
 
       {scheduleSetup && createPortal(

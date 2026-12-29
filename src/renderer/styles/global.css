@@ -5507,6 +5507,148 @@ details.text-tool-call[open] > summary { background: var(--bg-tertiary); }
   outline-offset: 1px;
 }
 
+/* 面板开着（显示中）：「终端」按钮按下态 */
+.composer-terminal-btn.on {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+.composer-terminal-btn.on svg { color: var(--accent); }
+
+/*
+  远程 Linux 会话的终端面板：在这一格聊天区的最下方、输入框下面，整格宽（不跟对话列的宽度）。
+  高度由面板自己按会话算（TerminalPanel.tsx，默认窗格高度的 35%，消息区 ≥ 160px、终端 ≥ 120px）。
+  标题栏用主题颜色；终端画面本身固定深色（xterm 主题）。
+*/
+.kx-term-panel {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 120px;
+  border-top: 1px solid var(--border-strong);
+  background: #1a1a1a;
+  color: var(--text-primary);
+}
+.kx-term-resize {
+  position: absolute;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 8px;
+  cursor: ns-resize;
+  z-index: 2;
+}
+.kx-term-resize:hover,
+body.kx-term-dragging .kx-term-resize { background: var(--accent-soft); }
+body.kx-term-dragging { cursor: ns-resize; user-select: none; }
+.kx-term-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 6px 0 10px;
+  flex-shrink: 0;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  min-width: 0;
+}
+.kx-term-bar > svg { flex-shrink: 0; color: var(--text-secondary); }
+.kx-term-dot { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--text-muted); }
+.kx-term-dot.connected { background: var(--success); }
+.kx-term-dot.connecting { background: var(--warning); }
+.kx-term-dot.closed { background: var(--error); }
+.kx-term-title { font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.kx-term-conn { color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.kx-term-spacer { flex: 1; }
+.kx-term-bar-btn {
+  flex-shrink: 0;
+  min-width: 24px;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.kx-term-bar-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.kx-term-bar-btn.kx-term-reconnect { border: 1px solid var(--accent); color: var(--accent); font-size: 12px; padding: 0 8px; }
+.kx-term-menu-wrap { position: relative; display: flex; }
+.kx-term-menu-backdrop { position: fixed; inset: 0; z-index: 40; }
+.kx-term-menu {
+  position: absolute;
+  top: 24px;
+  right: 0;
+  z-index: 41;
+  min-width: 150px;
+  padding: 4px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+}
+.kx-term-menu button { text-align: left; padding: 6px 10px; border: none; border-radius: 4px; background: transparent; color: var(--text-primary); font-size: 13px; cursor: pointer; white-space: nowrap; }
+.kx-term-menu button:hover:not(:disabled) { background: var(--bg-hover); }
+
+.kx-term-host { flex: 1; min-height: 0; padding: 4px 0 0 8px; background: #1a1a1a; overflow: hidden; }
+.kx-term-screen { width: 100%; height: 100%; }
+.kx-term-screen .xterm { height: 100%; }
+/* 最后一行下面不满一行的那条：xterm 自带的样式是纯黑，跟终端底色对齐 */
+.kx-term-screen .xterm .xterm-viewport { background-color: #1a1a1a; }
+
+/* 终端工具：往上弹（面板可能只有 120px 高），盖在聊天区上面 */
+.kx-term-tools {
+  position: absolute;
+  bottom: calc(100% - 28px);
+  right: 8px;
+  z-index: 41;
+  width: min(440px, calc(100% - 16px));
+  max-height: min(480px, 70vh);
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  font-size: 13px;
+}
+.kx-term-tools-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.kx-term-tools-note { color: var(--text-secondary); font-size: 12px; margin-bottom: 8px; }
+.kx-term-tools-error { color: var(--error); font-size: 12px; margin-bottom: 8px; word-break: break-word; }
+.kx-term-tools-empty { color: var(--text-muted); padding: 10px 0; }
+.kx-term-tools-list { list-style: none; margin: 0; padding: 0; }
+.kx-term-tool { padding: 7px 0; border-top: 1px solid var(--border); }
+.kx-term-tool-main { display: flex; align-items: center; gap: 8px; }
+.kx-term-tool-name { font-weight: 600; }
+.kx-term-tool-status { font-size: 12px; color: var(--text-secondary); }
+.kx-term-tool-status.installed { color: var(--success); }
+.kx-term-tool-status.missing { color: var(--warning); }
+.kx-term-tool-sep { color: var(--text-muted); margin: 0 -4px; }
+.kx-term-tool-hint { margin-top: 3px; color: var(--text-secondary); font-size: 12px; white-space: pre-wrap; }
+.kx-term-link { border: none; background: transparent; padding: 2px 4px; color: var(--accent); font-size: 12px; cursor: pointer; border-radius: 4px; }
+.kx-term-link:hover:not(:disabled) { background: var(--bg-hover); }
+.kx-term-link:disabled { color: var(--text-muted); cursor: default; }
+.kx-term-link.muted { color: var(--text-secondary); }
+.kx-term-x { border: none; background: transparent; color: var(--text-secondary); cursor: pointer; font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+.kx-term-x:hover { background: var(--bg-hover); }
+.kx-term-tool-form { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.kx-term-tool-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--text-secondary); }
+.kx-term-tool-form input, .kx-term-tool-form textarea { padding: 5px 7px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--input-bg); color: var(--text-primary); font-size: 13px; font-family: var(--app-font); resize: vertical; }
+.kx-term-tool-form .mono { font-family: var(--mono-font); font-size: 12px; }
+.kx-term-tool-form .actions { display: flex; justify-content: flex-end; gap: 8px; }
+/* 工具表单的按钮：和确认框同一套样子（.btn 只在 .permission-dialog 里有样式） */
+.kx-term-panel .kx-term-btn { padding: 6px 14px; border: none; border-radius: 6px; font-size: 13px; cursor: pointer; }
+.kx-term-panel .kx-term-btn.allow { background: var(--accent); color: white; }
+.kx-term-panel .kx-term-btn.allow:hover { background: var(--accent-hover); }
+.kx-term-panel .kx-term-btn.deny { background: var(--bg-tertiary); color: var(--text-secondary); }
+
 .composer-meta-count,
 .composer-agent-spinner,
 .composer-usage-bar { flex: 0 0 auto; }
